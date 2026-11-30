@@ -869,10 +869,16 @@ def _shared_sync_montar_pacote_locked(
 
             zf.writestr(AI_CONTEXT_EXTENSION_PATH, ai_context_data)
     bundle = buffer.getvalue()
-    if len(bundle) > _shared_sync_max_bundle_bytes(scope, delta=known_keys is not None):
+    # Sem chaves conhecidas, o vínculo envia a base e ainda registra as chaves incrementais.
+    bundle_limit = _shared_sync_max_bundle_bytes(scope, delta=bool(known_keys))
+    if len(bundle) > bundle_limit:
+        mib = 1024 * 1024
+        bundle_mib = f"{len(bundle) / mib:.2f}".replace(".", ",")
+        limit_mib = f"{bundle_limit / mib:.2f}".replace(".", ",")
+        scope_label = (SHARED_SYNC_SCOPES.get(scope) or {}).get("label") or "sincronização"
         raise HTTPException(
             status_code=413,
-            detail="Pacote maior que o limite de sincronizacao. Reduza arquivos antigos ou aumente JK_SHARED_SYNC_MAX_BUNDLE_BYTES.",
+            detail=f"O pacote de {scope_label} tem {bundle_mib} MiB e ultrapassa o limite de {limit_mib} MiB.",
         )
     # Local-only guard metadata: keep the public ZIP/Firestore manifest and
     # snapshot_hash transport integrity contract unchanged.

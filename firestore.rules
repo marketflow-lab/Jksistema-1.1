@@ -43,6 +43,71 @@ service cloud.firestore {
         && data.pointer_id == pointerId(id) && data.scope == grant().pointers[pointerId(id)]
         && data.bundle_id.matches('^' + pointerId(id) + '__[a-f0-9]{32}$');
     }
+    function receiver(pointer) {
+      return get(/databases/$(database)/documents/jk_sistema_shared_sync_user_receivers/$(pointer)).data;
+    }
+    function activeLinkForReceiver(r) {
+      let link = get(/databases/$(database)/documents/jk_sistema_shared_sync_user_links/$(r.link_id)).data;
+      return link.active == true && r.scope in link.scopes
+        && link.source_username == r.source_username && link.source_client_id == r.source_client_id
+        && link.target_username == r.target_username && link.target_client_id == r.target_client_id;
+    }
+    function enabled(value) {
+      return value == true || value == 1 || (value is string
+        && value.lower().matches('^[ ]*(1|true|sim|verdadeiro|yes|y)[ ]*$'));
+    }
+    function sourceCanShare(r, g) {
+      let source = get(/databases/$(database)/documents/$(g.users_collection)/$(r.source_username)).data;
+      let perms = source.get('permissions', source.get('permissoes', {}));
+      let modules = {'cadastro':'cadastro', 'lojas_integracoes':'integracao', 'vendas':'vendas',
+        'favoritos_historico':'favoritos', 'sku_campos_pesquisa':'favoritos',
+        'favoritos_planilhas':'favoritos', 'anuncios_ml':'favoritos'};
+      return enabled(source.get('active', source.get('ativo', true)))
+        && source.get('client_id', source.get('cliente', source.get('tenant_id', 'default'))) == r.source_client_id
+        && r.scope in modules && (enabled(perms.get('full', false)) || enabled(perms.get(modules[r.scope], false)));
+    }
+    function receiverCanRead(pointer, r) {
+      let g = grant();
+      let pair = ('shared-sync-user-pair|' + r.source_client_id + '|' + r.source_username + '|'
+        + r.target_client_id + '|' + r.target_username + '|' + r.scope).lower();
+      return pointer.matches('^[a-f0-9]{64}$') && pointer == r.pointer_id && !(pointer in g.pointers)
+        && pointer == hashing.sha256(pair.toUtf8()).toHexString().lower()
+        && r.target_username == g.username && r.target_client_id == g.client_id
+        && r.scope in g.scope_pointers && activeLinkForReceiver(r) && sourceCanShare(r, g);
+    }
+    function deliveryMetadata(meta, r) {
+      return meta.schema == 2 && meta.encrypted == true && meta.visibility == 'user-share'
+        && meta.pointer_id == r.pointer_id && meta.link_id == r.link_id && meta.scope == r.scope
+        && meta.client_id == r.source_client_id && meta.source_client_id == r.source_client_id
+        && meta.source_username == r.source_username && meta.target_client_id == r.target_client_id
+        && meta.target_username == r.target_username && meta.sync_direction == 'source_to_target'
+        && meta.snapshot_id.matches('^' + r.pointer_id + '__[a-f0-9]{32}$');
+    }
+    function completedDelivery(snapshotId, meta, r) {
+      return deliveryMetadata(meta, r) && meta.id == snapshotId
+        && meta.snapshot_id == snapshotId && meta.status == 'complete';
+    }
+    function readDeliveryMetadata(id) {
+      let pointer = pointerId(id);
+      let r = receiver(pointer);
+      let isPointer = id == pointer || id == pointer + '__v2_authority';
+      return receiverCanRead(pointer, r) && (
+        (isPointer && (!exists(/databases/$(database)/documents/jk_sistema_shared_sync/$(id))
+          || deliveryMetadata(resource.data, r)))
+        || (!isPointer && completedDelivery(id, resource.data, r)));
+    }
+    function readDeliveryChunk(id, chunk) {
+      let pointer = pointerId(id);
+      let r = receiver(pointer);
+      let snapshotId = chunk.bundle_id;
+      let snapshot = get(/databases/$(database)/documents/jk_sistema_shared_sync/$(snapshotId)).data;
+      return receiverCanRead(pointer, r) && chunk.pointer_id == pointer
+        && snapshotId.matches('^' + pointer + '__[a-f0-9]{32}$')
+        && id.matches('^' + snapshotId + '_[0-9]{5}$')
+        && chunk.index == int(id.split('_')[3]) && chunk.index < snapshot.chunk_count
+        && chunk.client_id == r.source_client_id && chunk.scope == r.scope
+        && completedDelivery(snapshotId, snapshot, r);
+    }
     function ownKey(data) {
       return data.schema == 1 && data.owner_client_hash == grant().owner_client_hash
         && data.owner_user_hash == grant().owner_user_hash
@@ -61,7 +126,7 @@ service cloud.firestore {
       allow list, write: if false;
     }
     match /jk_sistema_shared_sync/{id} {
-      allow get: if connected() && ownPointer(id);
+      allow get: if connected() && (ownPointer(id) || readDeliveryMetadata(id));
       allow list: if connected() && resource.data.pointer_id in grant().pointers
         && resource.data.client_id == grant().client_id;
       allow create: if connected() && ownMetadata(id, request.resource.data);
@@ -80,8 +145,8 @@ service cloud.firestore {
       }
     }
     match /jk_sistema_shared_sync_chunks/{id} {
-      allow get: if connected() && pointerId(id) in grant().pointers
-        && id.matches('^[a-f0-9]{64}__[a-f0-9]{32}_[0-9]{5}$');
+      allow get: if connected() && id.matches('^[a-f0-9]{64}__[a-f0-9]{32}_[0-9]{5}$')
+        && (pointerId(id) in grant().pointers || readDeliveryChunk(id, resource.data));
       allow list: if connected() && resource.data.pointer_id in grant().pointers
         && resource.data.client_id == grant().client_id;
       allow create: if connected() && ownChunk(id, request.resource.data);
@@ -99,6 +164,10 @@ service cloud.firestore {
         && (request.resource.data.kind == 'envelope'
           || (request.resource.data.kind == 'member' && id == grant().member_id));
       allow list, delete: if false;
+    }
+    match /jk_sistema_shared_sync_user_receivers/{pointer} {
+      allow get: if connected() && receiverCanRead(pointer, resource.data);
+      allow list, write: if false;
     }
     match /jk_sistema_shared_sync_user_links/{id} {
       allow get, list: if connected() && (

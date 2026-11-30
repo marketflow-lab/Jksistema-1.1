@@ -86,7 +86,7 @@ def shared_sync_user_shares_status(
 def _shared_sync_user_write_session(authorization: Optional[str], client_id: str) -> dict:
     sessao = _shared_sync_session(authorization, client_id)
     if firebase_user_session.current() is not None:
-        raise HTTPException(status_code=403, detail="Esta sessão permite somente consultar os vínculos entre usuários.")
+        raise HTTPException(status_code=403, detail="Esta ação exige permissão de envio ou de gerenciamento de vínculos.")
     return sessao
 
 
@@ -592,6 +592,11 @@ def _shared_sync_link_bundle_ids(link: dict, sessao: dict, scopes: list[str], di
 
 
 def _shared_sync_validate_existing_link_scopes(sessao: dict, link: dict, requested: Optional[list[str]]) -> list[str]:
+    if firebase_user_session.current() is not None:
+        allowed_scopes = _shared_sync_restricted_import_scopes(sessao, link)
+        if not allowed_scopes or any(scope not in allowed_scopes for scope in requested or []):
+            raise HTTPException(403, "Esta sessão só pode importar os módulos permitidos de um vínculo recebido ativo.")
+        return _shared_sync_resolver_scopes_usuario(requested or allowed_scopes)
     scopes = _shared_sync_resolver_scopes_usuario(requested or link.get("scopes") or [])
     if any(scope not in (link.get("scopes") or []) for scope in scopes):
         raise HTTPException(status_code=403, detail="A operacao pediu um modulo fora deste vinculo.")
@@ -609,17 +614,24 @@ def shared_sync_user_shares_link_preview(
     authorization: Optional[str] = Header(default=None),
     client_id: str = Depends(get_tenant_id),
 ):
-    sessao = _shared_sync_user_write_session(authorization, client_id)
+    sessao = _shared_sync_session(authorization, client_id)
+    restricted = firebase_user_session.current() is not None
+    direction = _shared_sync_operation_direction(payload.direction)
+    if restricted and direction != "pull":
+        raise HTTPException(403, "Esta sessão pode importar vínculos recebidos.")
     link = _shared_sync_get_link(link_id)
     if not bool(link.get("active", True)):
         raise HTTPException(status_code=400, detail="Compartilhamento pausado.")
-    direction = _shared_sync_operation_direction(payload.direction)
     scopes = _shared_sync_validate_existing_link_scopes(sessao, link, payload.scopes)
     bundle_ids = _shared_sync_link_bundle_ids(link, sessao, scopes, direction)
     if direction == "pull":
         missing = [scope for scope, bundle_id in bundle_ids.items() if not _shared_sync_remote_meta_by_id(bundle_id)]
         if missing:
-            raise HTTPException(status_code=404, detail="A outra parte ainda nao publicou snapshot para todos os modulos selecionados.")
+            detail = {
+                "code": "shared_sync_link_waiting_upload",
+                "message": "A origem ainda precisa enviar os dados deste vínculo em uma versão que autorize a importação.",
+            } if restricted else "A outra parte ainda não publicou dados para todos os módulos selecionados."
+            raise HTTPException(status_code=404, detail=detail)
     return _shared_sync_create_preview(
         sessao,
         kind="user-link",
@@ -671,7 +683,7 @@ def shared_sync_user_shares_link_pull(
     authorization: Optional[str] = Header(default=None),
     client_id: str = Depends(get_tenant_id),
 ):
-    sessao = _shared_sync_user_write_session(authorization, client_id)
+    sessao = _shared_sync_session(authorization, client_id)
     link = _shared_sync_get_link(link_id)
     if not bool(link.get("active", True)):
         raise HTTPException(status_code=400, detail="Compartilhamento pausado.")
@@ -719,7 +731,7 @@ def shared_sync_user_shares_link_pull(
         for scope in execution_scopes
     ]
     _shared_sync_audit(sessao, record=operation, results=results, link_id=link_id)
-    return {"success": True, "direction": "pull", "results": results, "link": _shared_sync_link_public(link, sessao)}
+    return {"success": True, "direction": "pull", "results": results, "link": _shared_sync_link_public(link, sessao, restricted=firebase_user_session.current() is not None)}
 
 def shared_sync_user_shares_auto_push(
     payload: SharedSyncUserLinkRunRequest,

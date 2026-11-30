@@ -3410,7 +3410,7 @@ class _FakeDocument:
                 current[key] = item
         self.collection.data[self.id] = current
 
-    def get(self):
+    def get(self, **_kwargs):
         if self.collection.fail_get and self.collection.fail_get(self.id):
             return _FakeSnapshot(self, exists=False)
         return _FakeSnapshot(self, exists=self.id in self.collection.data)
@@ -3450,6 +3450,10 @@ class _FakeFirestore:
 
     def collection(self, name):
         return self.collections.setdefault(name, _FakeCollection())
+
+    def read_shared_sync_chunk(self, collection, document_id, *, timeout):
+        snapshot = self.collection(collection).document(document_id).get()
+        return (snapshot.to_dict() or {}).get("data", "") if snapshot.exists else None
 
 
 def test_base_causal_por_hash_escolhe_apenas_snapshot_v2_completo_do_mesmo_ponteiro(monkeypatch):
@@ -4351,9 +4355,13 @@ def test_cadastro_com_fotos_maior_que_limite_padrao_respeita_override(tmp_path, 
     from backend.services import cadastro_fotos
 
     info, tenant = _configure_integracoes_sync_test(tmp_path)
-    photo = os.urandom(1100000)
+    photos = {
+        "cadastro_fotos/produto.webp": os.urandom(550_000),
+        "cadastro_fotos/produto-2.webp": os.urandom(550_000),
+    }
     (tenant / "cadastro_fotos").mkdir()
-    (tenant / "cadastro_fotos" / "produto.webp").write_bytes(photo)
+    for relative_path, photo in photos.items():
+        (tenant / relative_path).write_bytes(photo)
     for module in (shared_sync_collect_files, shared_sync_bundle, cadastro_fotos):
         monkeypatch.setattr(module, "get_tenant_path", lambda _: str(tenant), raising=False)
     monkeypatch.setattr(cadastro_fotos, "PASTA_INFO", str(info), raising=False)
@@ -4362,14 +4370,69 @@ def test_cadastro_com_fotos_maior_que_limite_padrao_respeita_override(tmp_path, 
 
     bundle, _, _ = shared_sync_bundle._shared_sync_montar_pacote_locked("000002", "cadastro", "operador")
     assert len(bundle) > shared_sync_common._shared_sync_max_bundle_bytes("vendas")
-    assert len(bundle) > shared_sync_common._shared_sync_max_bundle_bytes("cadastro", delta=True)
     _, files = shared_sync_apply_scope._shared_sync_read_validated_bundle(bundle, "cadastro")
-    assert dict(files)["cadastro_fotos/produto.webp"] == photo
+    assert all(dict(files)[path] == photo for path, photo in photos.items())
+
+    link_bundle, link_manifest, _ = shared_sync_bundle._shared_sync_montar_pacote_locked(
+        "000002", "cadastro", "operador", user_only=True, known_keys=set(),
+    )
+    assert len(link_bundle) > shared_sync_common._shared_sync_max_bundle_bytes("cadastro", delta=True)
+    assert link_manifest["delta"] is True
+    assert {f"cadastro:file:{path}" for path in photos} <= set(link_manifest["item_keys"])
+    _, link_files = shared_sync_apply_scope._shared_sync_read_validated_bundle(link_bundle, "cadastro")
+    assert all(dict(link_files)[path] == photo for path, photo in photos.items())
+
+    with pytest.raises(HTTPException) as delta_error:
+        shared_sync_bundle._shared_sync_montar_pacote_locked(
+            "000002", "cadastro", "operador", user_only=True,
+            known_keys={"cadastro:file:cadastro_fotos/anterior.webp"},
+        )
+    assert delta_error.value.status_code == 413
 
     monkeypatch.setenv("JK_SHARED_SYNC_MAX_BUNDLE_BYTES", str(1024 * 1024))
+    for known_keys in (None, set()):
+        with pytest.raises(HTTPException) as error:
+            shared_sync_bundle._shared_sync_montar_pacote_locked(
+                "000002", "cadastro", "operador", user_only=True, known_keys=known_keys,
+            )
+        assert error.value.status_code == 413
+        assert error.value.detail == (
+            "O pacote de Cadastro de produtos tem 1,05 MiB e ultrapassa o limite de 1,00 MiB."
+        )
+
+
+def test_destinatario_restrito_abre_pacote_publicado_sem_segredo_da_origem(monkeypatch):
+    from backend.services import firebase_user_session
+
+    db = _FakeFirestore()
+    scope = "cadastro"
+    payload = b"conteudo-sintetico-do-cadastro" * 8
+    _configure_remote_push_for_test(monkeypatch, db, payload)
+    pointer = shared_sync_common._shared_sync_pair_doc_id("empresa-a", "origem", "empresa-b", "destino", scope)
+    extra = {
+        "visibility": "user-share", "sync_direction": "source_to_target",
+        "source_username": "origem", "source_client_id": "empresa-a",
+        "target_username": "destino", "target_client_id": "empresa-b", "link_id": "a" * 64,
+    }
+    sent = shared_sync_remote._shared_sync_push_scope(
+        "empresa-a", scope, {"username": "origem"}, bundle_id=pointer, extra_meta=extra,
+    )
+    meta = db.collection("shared_sync").data[pointer]
+    assert sent["success"] and "fernet_key" not in sent and "fernet_key" not in meta
+    opened, _ = shared_sync_remote._shared_sync_obter_bundle_por_id(pointer, meta)
+    assert opened == payload
+
+    def forbidden_secret():
+        pytest.fail("The recipient cannot need the origin's encryption secret.")
+
+    monkeypatch.setattr(shared_sync_remote, "_shared_sync_encryption_secret", forbidden_secret)
+    monkeypatch.setattr(shared_sync_remote, "_firebase_call_timeout_seconds", lambda: 5, raising=False)
+    monkeypatch.setattr(firebase_user_session, "current", lambda: object())
+    opened, _ = shared_sync_remote._shared_sync_obter_bundle_por_id(pointer, meta)
+    assert opened == payload
     with pytest.raises(HTTPException) as error:
-        shared_sync_bundle._shared_sync_montar_pacote_locked("000002", "cadastro", "operador")
-    assert error.value.status_code == 413
+        shared_sync_remote._shared_sync_obter_bundle_por_id(pointer, dict(meta, target_client_id="empresa-c"))
+    assert error.value.status_code == 403
 
 
 def test_upload_interrompido_preserva_ultimo_snapshot_valido(monkeypatch):

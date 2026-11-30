@@ -40,6 +40,7 @@ from backend.services.shared_sync_context import configure_shared_sync_context, 
 
 _SHARED_SYNC_POINTER_CAS_FALLBACK_LOCK = threading.RLock()
 _SHARED_SYNC_V2_AUTHORITY_SUFFIX = "__v2_authority"
+_SHARED_SYNC_USER_RECEIVERS_COLLECTION = "jk_sistema_shared_sync_user_receivers"
 
 
 def configure_shared_sync_remote_runtime(runtime_module=None, peer_globals: dict[str, object] | None = None):
@@ -75,7 +76,7 @@ def _shared_sync_encryption_secret() -> bytes:
     return secret.encode("utf-8")
 
 
-def _shared_sync_fernet(bundle_id: str, secret: Optional[bytes] = None) -> Fernet:
+def _shared_sync_fernet_key(bundle_id: str, secret: Optional[bytes] = None) -> bytes:
     salt = hashlib.sha256(("jk-shared-sync-v2|" + str(bundle_id or "")).encode("utf-8")).digest()
     key = PBKDF2HMAC(
         algorithm=hashes.SHA256(),
@@ -83,7 +84,48 @@ def _shared_sync_fernet(bundle_id: str, secret: Optional[bytes] = None) -> Ferne
         salt=salt,
         iterations=210_000,
     ).derive(secret if isinstance(secret, bytes) and secret else _shared_sync_encryption_secret())
-    return Fernet(base64.urlsafe_b64encode(key))
+    return base64.urlsafe_b64encode(key)
+
+
+def _shared_sync_fernet(bundle_id: str, secret: Optional[bytes] = None) -> Fernet:
+    return Fernet(_shared_sync_fernet_key(bundle_id, secret))
+
+
+def _shared_sync_user_receiver_document(pointer_id: str, info: Optional[dict], scope: str) -> Optional[dict]:
+    fields = ("link_id", "source_username", "source_client_id", "target_username", "target_client_id")
+    if not info or info.get("visibility") != "user-share" or info.get("sync_direction") != "source_to_target":
+        return None
+    document = {field: str(info.get(field) or "").strip() for field in fields}
+    if not all(document.values()) or not re.fullmatch(r"[a-f0-9]{32}(?:[a-f0-9]{32})?", document["link_id"]):
+        return None
+    canonical_id = _shared_sync_pair_doc_id(
+        document["source_client_id"], document["source_username"],
+        document["target_client_id"], document["target_username"], scope,
+    )
+    if pointer_id != canonical_id or scope not in SHARED_SYNC_SCOPES:
+        return None
+    return {**document, "pointer_id": pointer_id, "scope": scope}
+
+
+def _shared_sync_received_fernet(db, pointer_id: str, meta: dict) -> Fernet:
+    from google.api_core.exceptions import Forbidden
+
+    expected = _shared_sync_user_receiver_document(pointer_id, meta, str(meta.get("scope") or ""))
+    if expected is None:
+        raise HTTPException(403, "Este pacote não está autorizado para a conta destinatária.")
+    try:
+        snapshot = db.collection(_SHARED_SYNC_USER_RECEIVERS_COLLECTION).document(pointer_id).get(
+            retry=None, timeout=_firebase_call_timeout_seconds()
+        )
+    except Forbidden:
+        raise HTTPException(403, "O Firebase recusou a importação para esta conta ou módulo.") from None
+    receiver = snapshot.to_dict() if snapshot.exists else None
+    if not receiver or any(receiver.get(name) != value for name, value in expected.items()):
+        raise HTTPException(403, "Este pacote não está autorizado para a conta destinatária.")
+    try:
+        return Fernet(str(receiver.get("fernet_key") or "").encode("ascii"))
+    except (UnicodeError, ValueError):
+        raise HTTPException(502, "Chave de importação do vínculo inválida. Peça à origem para enviar novamente.") from None
 
 
 def _shared_sync_encrypt_bundle(bundle_id: str, bundle: bytes, secret: Optional[bytes] = None) -> bytes:
@@ -392,6 +434,17 @@ def _shared_sync_push_scope(
     include_ai_context: bool = False,
 ) -> dict:
     db = _shared_sync_firestore_required()
+    bundle_id = str(bundle_id or _shared_sync_doc_id(client_id, scope)).strip()
+    receiver = _shared_sync_user_receiver_document(bundle_id, extra_meta, scope) if key_context is None else None
+    receiver_ref = db.collection(_SHARED_SYNC_USER_RECEIVERS_COLLECTION).document(bundle_id) if receiver else None
+    if receiver_ref is not None and (known_keys or skip_if_remote_hash_matches):
+        previous_receiver = receiver_ref.get(retry=None, timeout=_firebase_call_timeout_seconds())
+        previous_data = previous_receiver.to_dict() if previous_receiver.exists else {}
+        if any(previous_data.get(name) != value for name, value in receiver.items()):
+            # Rebuild data published by an older client with its recipient authorization.
+            if known_keys:
+                known_keys = set()
+            skip_if_remote_hash_matches = False
     bundle, manifest, warnings = _shared_sync_montar_pacote(
         client_id,
         scope,
@@ -414,7 +467,6 @@ def _shared_sync_push_scope(
             status_code=409,
             detail="Os dados locais mudaram depois da previa; confira novamente.",
         )
-    bundle_id = str(bundle_id or _shared_sync_doc_id(client_id, scope)).strip()
     encryption_secret: Optional[bytes] = None
     encryption_key_id = ""
     if isinstance(key_context, dict):
@@ -513,7 +565,11 @@ def _shared_sync_push_scope(
             return_guard_revision=True,
             client_id=client_id,
         )
-    encrypted_bundle = _shared_sync_encrypt_bundle(bundle_id, bundle, encryption_secret)
+    receiver_key = _shared_sync_fernet_key(bundle_id) if receiver is not None else None
+    encrypted_bundle = (
+        Fernet(receiver_key).encrypt(bundle)
+        if receiver_key is not None else _shared_sync_encrypt_bundle(bundle_id, bundle, encryption_secret)
+    )
     del bundle
     bundle_sha256 = _shared_sync_bytes_sha256(encrypted_bundle)
     encrypted_size = len(encrypted_bundle)
@@ -589,6 +645,13 @@ def _shared_sync_push_scope(
     # Um candidato ainda nao publicado nunca pode ser coletado como historico.
     snapshot_meta["status"] = "pending"
     db.collection(_firebase_shared_sync_collection_name()).document(snapshot_id).set(snapshot_meta, merge=False)
+    if receiver_ref is not None:
+        # The grant is usable only for complete snapshots validated against the active link by Firestore Rules.
+        try:
+            receiver_ref.set({**receiver, "fernet_key": receiver_key.decode("ascii")}, merge=False, retry=None, timeout=8)
+        except Exception as exc:
+            logger.warning("[SHARED-SYNC] Falha ao autorizar o destinatário: %s", type(exc).__name__)
+            raise HTTPException(503, "Não foi possível autorizar o destinatário. Tente enviar novamente.") from None
     try:
         if guard_pointer:
             _shared_sync_publicar_pointer_cas(
@@ -648,6 +711,13 @@ def _shared_sync_push_scope(
 def _shared_sync_remote_meta(client_id: str, scope: str) -> Optional[dict]:
     return _shared_sync_remote_meta_by_id(_shared_sync_doc_id(client_id, scope))
 
+def _shared_sync_read_snapshot_ref(collection, document_id: str):
+    if re.fullmatch(r"[a-f0-9]{64}__[a-f0-9]{32}", document_id):
+        return collection.document(document_id).get()
+    authority = collection.document(_shared_sync_v2_authority_id(document_id)).get()
+    return authority if authority.exists else collection.document(document_id).get()
+
+
 def _shared_sync_remote_meta_by_id(bundle_id: str, *, strict: bool = False) -> Optional[dict]:
     db = _firebase_db() if _firebase_deve_usar() else None
     if db is None:
@@ -657,14 +727,7 @@ def _shared_sync_remote_meta_by_id(bundle_id: str, *, strict: bool = False) -> O
     try:
         coll = db.collection(_firebase_shared_sync_collection_name())
         logical_id = str(bundle_id or "").strip()
-        authority_snap = coll.document(
-            _shared_sync_v2_authority_id(logical_id)
-        ).get()
-        snap = (
-            authority_snap
-            if authority_snap.exists
-            else coll.document(logical_id).get()
-        )
+        snap = _shared_sync_read_snapshot_ref(coll, logical_id)
         if not snap.exists:
             return None
         data = snap.to_dict() or {}
@@ -826,14 +889,7 @@ def _shared_sync_obter_bundle_remoto_para_guard(
     try:
         coll = db.collection(_firebase_shared_sync_collection_name())
         logical_id = str(bundle_id or "").strip()
-        authority_snap = coll.document(
-            _shared_sync_v2_authority_id(logical_id)
-        ).get()
-        snap = (
-            authority_snap
-            if authority_snap.exists
-            else coll.document(logical_id).get()
-        )
+        snap = _shared_sync_read_snapshot_ref(coll, logical_id)
     except Exception as exc:
         raise HTTPException(
             status_code=503,
@@ -967,15 +1023,46 @@ def _shared_sync_obter_bundle_por_id(
     chunk_count = int(meta.get("chunk_count") or 0)
     if chunk_count <= 0:
         raise HTTPException(status_code=404, detail="Backup remoto sem chunks.")
-    coll = db.collection(_firebase_shared_sync_chunks_collection_name())
+    from backend.services.firebase_user_session import current
+    received_fernet = (
+        _shared_sync_received_fernet(db, pointer_id, meta)
+        if meta.get("visibility") == "user-share" and current() is not None else None
+    )
+    encoded_limit = None
+    if received_fernet is not None:
+        size = int(meta.get("bundle_bytes") or 0)
+        max_zip = _shared_sync_max_bundle_bytes(str(meta.get("scope") or ""))
+        max_encrypted = 4 * ((57 + 16 * (max_zip // 16 + 1) + 2) // 3)
+        if size <= 0 or size > max_encrypted:
+            raise HTTPException(413, "O pacote criptografado excede o limite de importação.")
+        chunk_bytes = max(3, SHARED_SYNC_CHUNK_CHARS // 4 * 3)
+        if chunk_count != (size + chunk_bytes - 1) // chunk_bytes:
+            raise HTTPException(502, "Contagem de partes inválida no pacote publicado.")
+        encoded_limit = 4 * ((size + 2) // 3)
+    chunks_collection = _firebase_shared_sync_chunks_collection_name()
+    coll = db.collection(chunks_collection)
     with io.BytesIO() as encoded:
         for idx in range(chunk_count):
-            snap = coll.document(f"{snapshot_id}_{idx:05d}").get()
-            if not snap.exists:
+            doc_id = f"{snapshot_id}_{idx:05d}"
+            if received_fernet is not None:
+                from google.api_core.exceptions import Forbidden, GoogleAPICallError
+
+                try:
+                    data = db.read_shared_sync_chunk(chunks_collection, doc_id, timeout=_firebase_call_timeout_seconds())
+                except Forbidden:
+                    raise HTTPException(403, "O acesso ao pacote do vínculo precisa ser confirmado novamente.") from None
+                except GoogleAPICallError:
+                    raise HTTPException(503, "Não foi possível carregar o pacote. Tente importar novamente.") from None
+            else:
+                snap = coll.document(doc_id).get()
+                data = str((snap.to_dict() or {}).get("data") or "") if snap.exists else None
+            if data is None:
                 raise HTTPException(status_code=502, detail=f"Backup remoto incompleto: parte {idx + 1}/{chunk_count}.")
-            data = snap.to_dict() or {}
             try:
-                encoded.write(str(data.get("data") or "").encode("ascii"))
+                chunk = data.encode("ascii")
+                if encoded_limit is not None and encoded.tell() + len(chunk) > encoded_limit:
+                    raise HTTPException(502, "Tamanho inválido nas partes do pacote publicado.")
+                encoded.write(chunk)
             except UnicodeEncodeError as exc:
                 raise HTTPException(status_code=502, detail="Backup remoto corrompido.") from exc
         try:
@@ -985,6 +1072,13 @@ def _shared_sync_obter_bundle_por_id(
     expected_hash = str(meta.get("bundle_sha256") or "")
     if not expected_hash or _shared_sync_bytes_sha256(encrypted_bundle) != expected_hash:
         raise HTTPException(status_code=502, detail="Hash do pacote remoto invalido.")
+    if received_fernet is not None:
+        if len(encrypted_bundle) != size:
+            raise HTTPException(502, "Tamanho divergente no pacote criptografado.")
+        try:
+            return received_fernet.decrypt(encrypted_bundle), meta
+        except InvalidToken:
+            raise HTTPException(502, "Não foi possível abrir o pacote. Peça à origem para enviar novamente.") from None
     encryption_secret: Optional[bytes] = None
     encryption_key_id_raw = str(meta.get("encryption_key_id") or "").strip().lower()
     encryption_key_id = (

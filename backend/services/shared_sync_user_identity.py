@@ -288,6 +288,22 @@ def _shared_sync_get_invite(invite_id: str) -> dict:
 
 def _shared_sync_get_link(link_id: str) -> dict:
     link_id = str(link_id or "").strip()
+    if firebase_user_session.current() is not None:
+        from google.api_core.exceptions import Forbidden
+        if re.fullmatch(r"[a-f0-9]{32}(?:[a-f0-9]{32})?", link_id):
+            db = _firebase_db()
+            if db is None:
+                raise HTTPException(503, "Não foi possível consultar o vínculo no Firebase.")
+            try:
+                snap = db.collection(_firebase_shared_sync_user_links_collection_name()).document(link_id).get(
+                    retry=None, timeout=_firebase_call_timeout_seconds()
+                )
+            except Forbidden:
+                pass
+            else:
+                if snap.exists:
+                    return {**snap.to_dict(), "id": snap.id}
+        raise HTTPException(404, "Vínculo de compartilhamento não encontrado para esta conta.")
     for item in _shared_sync_links_all():
         if str(item.get("id") or "") == link_id:
             return _shared_sync_marcar_admin_origem(item)

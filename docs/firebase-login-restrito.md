@@ -24,8 +24,15 @@ Receber a credencial e as permissões após o login não aplica automaticamente 
 snapshot ao banco local: Enviar agora e Importar agora continuam sendo ações
 manuais. Na aba Compartilhar, o usuário pode consultar os vínculos em que figura
 como remetente ou destinatário. O Firestore confere o usuário e o cliente do mesmo
-participante nas consultas. As ações de criar vínculo, enviar e importar entre
-usuários exigem o acesso de compartilhamento do modo legado.
+participante nas consultas. O destinatário pode usar **Importar agora** nos
+módulos permitidos de um vínculo ativo. O remetente publica a autorização do
+pacote ao enviar. A prévia identifica a versão do pacote e a importação vale
+para a confirmação daquele destinatário. Se a origem usou uma versão anterior
+para enviar, ela pode reenviar o pacote após atualizar o JK.
+
+A sessão de compartilhamento do modo legado permite gerenciar e enviar vínculos.
+O Firestore verifica o vínculo ativo e as permissões a cada leitura do pacote
+pelo destinatário.
 
 As regras dos canais administrativos de presença em tempo real exigem a sessão
 administrativa.
