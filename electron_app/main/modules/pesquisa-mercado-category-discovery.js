@@ -1,6 +1,7 @@
 'use strict';
 
 const { departmentPermalink } = require('./pesquisa-mercado-category-navigation');
+const HOME_URL = 'https://www.mercadolivre.com.br/';
 const SEARCH_ACTION = 'https://www.mercadolivre.com.br/jm/search';
 const ID = /^MLB\d+$/;
 const label = value => String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -162,7 +163,7 @@ function exactSeeds(page, categoryIds) {
 const noRoute = Object.freeze({ outcome: 'unconfirmed', route: null });
 const ambiguous = Object.freeze({ outcome: 'ambiguous', route: null });
 
-async function discoverCategoryRouteResult({ browser, scripts, expected, ancestry, seedCategoryIds = [], wait, signal, assertNavigation }) {
+async function discoverCategoryRouteResult({ browser, scripts, expected, ancestry, seedCategoryIds = [], useHomeSearch = false, wait, signal, assertNavigation }) {
     if (!expected || !ID.test(expected.key || '') || typeof expected.nome !== 'string' || !expected.nome.trim() || expected.nome.length > 400
         || !Array.isArray(ancestry) || !ancestry.length || ancestry.length > 32
         || ancestry.some(node => !node || !ID.test(node.key || '') || typeof node.nome !== 'string' || !node.nome.trim())
@@ -174,7 +175,7 @@ async function discoverCategoryRouteResult({ browser, scripts, expected, ancestr
     const categoryIds = new Set([expected.key, ...seedCategoryIds.filter(key => ID.test(key))]);
     const parentName = ancestors.at(-1).nome;
     // Use the published search form. The public directory is unnecessary for a search.
-    const searchEntry = departmentPermalink(ancestors[0].url) || 'https://www.mercadolivre.com.br/';
+    const searchEntry = useHomeSearch === true ? HOME_URL : departmentPermalink(ancestors[0].url) || HOME_URL;
     const entryKey = entryPageKey(searchEntry);
     const domainName = (ancestors[1] || ancestors[0]).nome;
     const contextualTerm = names => {
@@ -204,30 +205,47 @@ async function discoverCategoryRouteResult({ browser, scripts, expected, ancestr
         finally { controller.signal.removeEventListener('abort', rejectAbort); }
     };
     const pause = () => step(() => wait ? wait(350, controller.signal) : new Promise(resolve => setTimeout(resolve, 350)));
-    const pageState = async () => {
+    const checkAccess = () => {
         assertNavigation?.();
+        const status = browser.getNavigationStatus?.();
+        if (!status || ![401, 403, 429].includes(status.statusCode)) return;
+        const url = publicUrl(status.url);
+        if (!url || !status.didNotCommit && url !== publicUrl(browser.getURL())) return;
+        if (status.statusCode === 401) {
+            throw Object.assign(new Error('ml_login_required'), { waitingLogin: true, reason: 'ml_login_required', status: 401 });
+        }
+        throw Object.assign(new Error('O Mercado Livre bloqueou temporariamente a pagina de descoberta.'), {
+            code: 'category_access_denied', categoryUnavailable: true, navigationDependencyKey: expected.key, status: status.statusCode
+        });
+    };
+    const pageState = async () => {
+        checkAccess();
         let page;
         try { page = await step(() => browser.executeJavaScript(scripts.discoveryScript())); }
         catch (error) { if (navigationContextChanged(error)) return { page: {}, url: '', settled: false }; throw error; }
-        assertNavigation?.();
+        checkAccess();
         if (!page || typeof page !== 'object') return { page: {}, url: '', settled: false };
         if (page.authRequired || page.avantAuthRequired) {
             const reason = page.authReason || (page.authRequired ? 'ml_login_required' : 'avant_login_required');
             throw Object.assign(new Error(reason), { waitingLogin: true, reason });
         }
         const actual = publicUrl(browser.getURL()), observed = publicUrl(page.url);
-        const status = typeof browser.getNavigationStatus === 'function' && browser.getNavigationStatus();
-        if (status && [403, 429].includes(status.statusCode) && publicUrl(status.url) === actual) {
-            throw Object.assign(new Error('O Mercado Livre bloqueou temporariamente a pagina de descoberta.'), {
-                code: 'category_access_denied', categoryUnavailable: true, navigationDependencyKey: expected.key
-            });
-        }
         return { page, url: actual, settled: !!actual && actual === observed && page.readyState !== 'loading'
             && !(typeof browser.isLoading === 'function' && browser.isLoading()) };
     };
     try {
+        check();
+        if (useHomeSearch === true) {
+            // An independent form is for route failures. A pending account check or HTTP denial still owns the current page.
+            const current = browser.getURL();
+            if (current && current !== 'about:blank' && entryPageKey(current) !== entryKey) {
+                checkAccess();
+                if (!publicUrl(current) || !(await pageState()).settled) return noRoute;
+            }
+        }
         let seeds = [];
         for (const term of terms.slice(0, 2)) {
+            checkAccess();
             if (entryPageKey(browser.getURL()) !== entryKey) await step(() => browser.navigate(searchEntry, controller.signal));
             let submitted = false;
             for (let poll = 0; poll < 20; poll += 1) {

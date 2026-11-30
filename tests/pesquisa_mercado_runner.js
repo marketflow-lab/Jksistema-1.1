@@ -796,6 +796,104 @@ async function motorcycleChassisHandles() {
     }
 }
 
+function categoryRouteFixture(path, documents, store, httpStatus = 200) {
+    const leaf = path.at(-1);
+    const offer = salesListing('MLB1000001801', { vendas: 20, media_mensal: 5, rankable: true });
+    const owner = seller('111');
+    const h = harness({ [offer.url]: owner, [owner.perfilUrl]: owner, [owner.allAdsUrl]: { atBottom: true },
+        ...documents(offer) }, async () => ({ anuncios: [offer], reason: 'complete' }), { categoryRouteStore: store });
+    h.runner.taxonomy = { load: async () => ({ complete: true, updatedAt: '2026-11-30T12:00:00Z',
+        children: () => [], get: key => path.find(node => node.key === key), pathFromRoot: () => copy(path) }) };
+    h.runner.browser.getNavigationStatus = () => ({ url: h.runner.browser.getURL(),
+        statusCode: typeof httpStatus === 'function' ? httpStatus(h.runner.browser.getURL()) : httpStatus });
+    return { h, leaf, offer, run: async () => { await h.runner.start(leaf); await h.runner.task; } };
+}
+
+function memoryCategoryRoutes() {
+    const routes = new Map();
+    return { get: async path => routes.get(path.join('/')) || null,
+        put: async (path, url) => routes.set(path.join('/'), url),
+        forget: async (path, url) => { if (routes.get(path.join('/')) === url) routes.delete(path.join('/')); } };
+}
+
+async function publishedSkateBrakeListingReachesItsSeller() {
+    const root = { key: 'MLB1276', nome: 'Esportes e Fitness', url: base + '/c/esportes-e-fitness' };
+    const alias = (key, nome) => ({ key, nome, url: 'https://lista.mercadolivre.com.br/_CatId_' + key });
+    const leaf = alias('MLB417840', 'Freios para Patins');
+    const path = [root, alias('MLB1293', 'Patins e Skates'), alias('MLB455558', 'Peças'), leaf];
+    const listing = 'https://lista.mercadolivre.com.br/esportes-fitness/patin-skateboard/pecas/freios-patins/';
+    const store = memoryCategoryRoutes();
+    const { h, offer, run } = categoryRouteFixture(path, seed => ({
+        [listing]: { effectiveCategoryId: leaf.key, categoryDocumentIdentity: true, readyState: 'complete', anuncios: [seed] }
+    }), store);
+    await run();
+    assert.equal(h.saved().status, 'completed');
+    assert.equal(h.visited[0], listing, 'the published leaf must be the first navigation on an empty route cache');
+    assert(!h.visited.includes(root.url));
+    assert.equal(await store.get(path.map(node => node.key)), listing);
+    assert(h.visited.includes(offer.url));
+    assert.equal(h.vendors.get('id:111')?.anuncios[0].categoria_key, leaf.key);
+    assert.equal(h.saved().counters.sellers, 1);
+    for (const status of [403, 429]) {
+        const emptyStore = memoryCategoryRoutes();
+        const denied = categoryRouteFixture(path, seed => ({
+            [listing]: { effectiveCategoryId: leaf.key, categoryDocumentIdentity: true, readyState: 'complete', anuncios: [seed] }
+        }), emptyStore, status);
+        await denied.run();
+        assert.equal(denied.h.saved().status, 'paused');
+        assert.deepEqual(denied.h.visited, [listing], 'a marketplace denial must not open another address');
+        assert.equal(await emptyStore.get(path.map(node => node.key)), null);
+        assert.equal(denied.h.vendors.size, 0);
+    }
+}
+
+async function recoveredCategoryListingIsRevalidatedBeforeReuse() {
+    const listings = 'https://lista.mercadolivre.com.br/';
+    const leaf = { key: 'MLB122194', nome: 'Elastômeros', url: listings + 'fixture-rota-anterior/' };
+    const path = [{ key: 'MLB1276', nome: 'Esportes e Fitness', url: base + '/c/esportes-e-fitness' },
+        { key: 'MLB1292', nome: 'Ciclismo', url: listings + 'esportes-fitness/ciclismo/' }, leaf];
+    const pathIds = path.map(node => node.key);
+    const home = base + '/', results = listings + 'elastomeros?sb=all_mercadolibre';
+    const recovered = listings + 'esportes-fitness/ciclismo/pecas/elastomeros/';
+    const unrelated = salesListing('MLB1000001888');
+    const start = async (store, { documentId = leaf.key, status = 200 } = {}) => {
+        const fixture = categoryRouteFixture(path, seed => ({
+            [leaf.url]: { categoryNotFound: true, empty: true, readyState: 'complete' },
+            [home]: { readyState: 'complete' },
+            [results]: { readyState: 'complete', anuncios: [unrelated],
+                categories: [{ key: leaf.key, nome: leaf.nome, url: recovered + 'elastomeros_NoIndex_True' }] },
+            [recovered]: { categoryDocumentIdentity: true, effectiveCategoryId: documentId, readyState: 'complete', anuncios: [seed] }
+        }), store, url => url === recovered ? status : 200);
+        const { browser } = fixture.h.runner, execute = browser.executeJavaScript.bind(browser);
+        browser.executeJavaScript = async script => {
+            if (!script.includes('function submitObservedSearch(')) return execute(script);
+            assert.equal(browser.getURL(), home, 'the fallback queries the observed home form after the original route fails');
+            await browser.navigate(results);
+            return true;
+        };
+        await fixture.run();
+        assert(!fixture.h.visited.includes(unrelated.url), 'a keyword hit is not a seller seed');
+        return fixture;
+    };
+    const store = memoryCategoryRoutes();
+    const cold = await start(store);
+    assert.deepEqual(cold.h.visited.slice(0, 4), [leaf.url, home, results, recovered]);
+    assert.equal(cold.h.saved().status, 'completed');
+    assert.equal(cold.h.vendors.get('id:111')?.anuncios[0].categoria_key, leaf.key);
+    assert.equal(await store.get(pathIds), recovered);
+    const warm = await start(store);
+    assert.equal(warm.h.visited[0], recovered);
+    assert(!warm.h.visited.includes(leaf.url) && !warm.h.visited.includes(home));
+    assert.equal(warm.h.vendors.size, 1);
+    const mismatch = await start(store, { documentId: 'MLB999999' });
+    assert(!mismatch.h.visited.includes(mismatch.offer.url), 'an outdated cache cannot expose another category’s offers');
+    assert.equal(mismatch.h.vendors.size, 0);
+    assert.equal(await store.get(pathIds), null);
+    const unconfirmedStore = memoryCategoryRoutes();
+    await start(unconfirmedStore, { status: 0 });
+    assert.equal(await unconfirmedStore.get(pathIds), null, 'a candidate without a correlated successful HTTP response is not cached');
+}
+
 async function gateAutomationParts() {
     const alias = (key, nome) => ({ key, nome, url: 'https://lista.mercadolivre.com.br/_CatId_' + key });
     const department = { key: 'MLB1574', nome: 'Casa, Móveis e Decoração', url: base + '/c/casa-moveis-e-decoracao' };
@@ -890,8 +988,8 @@ async function officialDirectoryAndRescueSettles() {
     wrongDestination.runner.taxonomy = taxonomy();
     await wrongDestination.runner.start(scope); await wrongDestination.runner.task;
     assert.equal(wrongDestination.saved().status, 'failed', 'a directory tree from another destination is never consumed');
-    assert.deepEqual(wrongDestination.visited, [publishedDepartment, index, base + '/'],
-        'without a department permalink, independent discovery can use the public search form but never links from the wrong document');
+    assert.deepEqual(wrongDestination.visited, [publishedDepartment, index],
+        'a mismatched directory document cannot start a home search or supply category links');
     assert.equal(wrongDestination.saved().counters.pages, 0);
     assert.deepEqual(wrongDestination.saved().checkpoint.scope.category, scope);
 
@@ -3425,6 +3523,8 @@ async function manualChromeOpenPausesWithoutLosingScope() {
     await categoryNavigationSettles();
     await officialTaxonomyScope();
     await motorcycleChassisHandles();
+    await publishedSkateBrakeListingReachesItsSeller();
+    await recoveredCategoryListingIsRevalidatedBeforeReuse();
     await gateAutomationParts();
     await nauticalOfficialNavigation();
     await officialDirectoryAndRescueSettles();

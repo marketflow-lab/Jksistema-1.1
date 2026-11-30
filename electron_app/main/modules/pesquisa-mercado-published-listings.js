@@ -9,7 +9,8 @@ const listingPaths = new Map([
     ['MLB1196/MLB437616', '/livros-revistas-comics/livros-fisicos/'],
     ['MLB1574', '/casa-moveis-decoracao/'],
     ['MLB5672', '/acessorios-veiculos/'],
-    ['MLB1368', '/arte-papelaria-armarinho/']
+    ['MLB1368', '/arte-papelaria-armarinho/'],
+    ['MLB1276/MLB1293/MLB455558/MLB417840', '/esportes-fitness/patin-skateboard/pecas/freios-patins/']
 ]);
 
 function publishedCategoryListing(pathIds) {

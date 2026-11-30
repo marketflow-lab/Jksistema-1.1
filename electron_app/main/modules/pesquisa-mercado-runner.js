@@ -1378,12 +1378,12 @@ class PesquisaMercadoRunner {
         return this.officialNavigation.resolve(category.key);
     }
 
-    async discoverOfficialCategoryRoute(category, primaryError, seedCategoryIds = []) {
+    async discoverOfficialCategoryRoute(category, primaryError, seedCategoryIds = [], { useHomeSearch = false } = {}) {
         const ancestry = officialTaxonomyPath(this.checkpoint, category.key).map(node => ({ ...node,
             url: this.officialNavigation && this.officialNavigation.routes.get(node.key) || node.url }));
         if (!ancestry.length) return null;
         const result = await this.nameStep(() => discoverCategoryRouteResult({ browser: this.browser, scripts: this.scripts,
-            expected: category, ancestry, seedCategoryIds, wait: this.wait, signal: this.controller.signal,
+            expected: category, ancestry, seedCategoryIds, useHomeSearch, wait: this.wait, signal: this.controller.signal,
             assertNavigation: () => assertMarketplaceNavigation(this.browser, 'category') }), this.controller.signal);
         const route = result.route && this.officialNavigation?.route(result.route, category);
         if (primaryError) primaryError.discoveryOutcome = result.route && !route ? 'unconfirmed' : result.outcome;
@@ -1396,7 +1396,7 @@ class PesquisaMercadoRunner {
         if (!navigation || this.ancestorRecovery.has(ancestor.key)) return false;
         const children = this.checkpoint.officialTaxonomy.children[ancestor.key] || [];
         const seedCategoryIds = [category.key, ...children.map(child => child.key)];
-        const route = await this.discoverOfficialCategoryRoute(ancestor, null, seedCategoryIds);
+        const route = await this.discoverOfficialCategoryRoute(ancestor, null, seedCategoryIds, { useHomeSearch: true });
         this.ancestorRecovery.set(ancestor.key, false);
         if (!route) return false;
         const page = await this.read(route.url, 'category-transport', ancestor.key);
@@ -1608,15 +1608,23 @@ class PesquisaMercadoRunner {
                         if (this.ancestorRecovery.get(ancestor.key)) error = ancestorError;
                     }
                 }
-                if (page) return { ...page, categories: [], hasChildren: false };
-                const discovered = await this.discoverOfficialCategoryRoute(category, error);
+                if (page) {
+                    await this.rememberCategoryRoute(category.key, url, page);
+                    return { ...page, categories: [], hasChildren: false };
+                }
+                // The previous department or listing already failed. Use the
+                // independent official search form to find evidence of this ID.
+                const discovered = await this.discoverOfficialCategoryRoute(category, error, [], { useHomeSearch: true });
                 if (!discovered || attemptedRoutes.has(discovered.url)) throw error;
                 try { page = await readRoute(discovered.url, true); }
                 catch (routeError) {
                     if (error.discoveryOutcome) routeError.discoveryOutcome = error.discoveryOutcome;
                     throw routeError;
                 }
-                this.officialNavigation.routes.set(category.key, discovered.url);
+                if (page.categoryDocumentIdentity && page.effectiveCategoryId === category.key && !page.categoryItemScope) {
+                    this.officialNavigation.routes.set(category.key, page.url || discovered.url);
+                    await this.rememberCategoryRoute(category.key, discovered.url, page);
+                }
             }
             return { ...page, categories: [], hasChildren: false };
         }

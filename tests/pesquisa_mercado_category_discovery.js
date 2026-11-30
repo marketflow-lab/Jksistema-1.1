@@ -77,6 +77,7 @@ async function fixture(browser, options = {}) {
     };
     const discover = options.reportOutcome ? discoverCategoryRouteResult : discoverCategoryRoute;
     const run = signal => discover({ browser: adapter, scripts, expected: target, ancestry: options.ancestry || ancestry,
+        useHomeSearch: options.useHomeSearch,
         seedCategoryIds: options.seedCategoryIds || [],
         assertNavigation: options.reportOutcome ? () => assertMarketplaceNavigation(adapter, 'category') : undefined,
         read: () => { throw new Error('The helper must not validate the final category.'); },
@@ -92,6 +93,33 @@ async function fixture(browser, options = {}) {
 async function main() {
     const browser = await chromium.launch({ headless: true });
     try {
+        const brake = { key: 'MLB417840', nome: 'Freios para Patins' };
+        const skatingPath = [ancestry[0], { key: 'MLB1293', nome: 'Patín e Skateboard' }, { key: 'MLB455558', nome: 'Peças' }, brake];
+        const brakeUrl = 'https://lista.mercadolivre.com.br/fixture-patins/fixture-freios/';
+        const filteredBrake = { ...brake, url: brakeUrl + 'fixture-public-search_NoIndex_True' };
+        const skate = { expected: brake, ancestry: skatingPath, initialUrl: DEPARTMENT, useHomeSearch: true, reportOutcome: true, rows: [] };
+        await fixture(browser, { ...skate, categories: [filteredBrake], check: async ({ run, terms, navigations }) => {
+            assert.deepEqual(await run(), { outcome: 'candidate', route: { ...brake, url: brakeUrl } });
+            assert.deepEqual(navigations, [HOME], 'a public search can start independently of the department that failed');
+            assert.deepEqual(terms, ['Freios para Patins Peças Patín e Skateboard']);
+        } });
+        await fixture(browser, { ...skate, categories: [{ ...filteredBrake, key: 'MLB47097' }], check: async ({ run, navigations }) => {
+            assert.deepEqual(await run(), { outcome: 'unconfirmed', route: null }, 'a matching label cannot replace the leaf ID');
+            assert.deepEqual(navigations, [HOME, HOME]);
+        } });
+        for (const status of [401, 403, 429]) {
+            for (const initialUrl of [DEPARTMENT, 'about:blank']) {
+                await fixture(browser, { ...skate, status, initialUrl, check: async ({ run, terms, navigations }) => {
+                    await assert.rejects(run(), error => status === 401 ? error.waitingLogin && error.status === 401 : error.code === 'marketplace_http_' + status);
+                    assert.deepEqual(terms, []);
+                    assert.deepEqual(navigations, initialUrl === DEPARTMENT ? [] : [HOME], 'a denied document must stop discovery before any further navigation');
+                } });
+            }
+        }
+        await fixture(browser, { ...skate, login: true, check: async ({ run, navigations }) => {
+            await assert.rejects(run(), error => error.waitingLogin === true);
+            assert.deepEqual(navigations, []);
+        } });
         await fixture(browser, { hydrationDelay: 35, check: async ({ run, terms, navigations, searchReads, diagnostics }) => {
             assert.deepEqual(await run(), { ...expected, url: LEAF }, JSON.stringify(diagnostics()));
             assert.deepEqual(terms, [contextualTerms[0]]);
