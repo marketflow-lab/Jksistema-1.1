@@ -1092,7 +1092,7 @@
     let usuariosCompartilhamentoCarregando = false;
     let compartilhamentoUsuariosRestrito = false;
     let compartilhamentoUsuariosCache = null;
-    let sincronizacaoMaquinasCache = null;
+    let sincronizacaoMaquinasCache; // undefined antes da primeira consulta, null após uma falha.
     let firebaseProvisioningStatus = {
         loaded: false,
         unavailable: false,
@@ -1114,6 +1114,7 @@
     let hiddenPermissionsState = { full: false, configuracoes: false };
     let secaoAtual = modoCompartilharEmbutido ? 'compartilhar' : (usuarioPodeVerPresenca ? 'visao-geral' : 'compartilhar');
     const MACHINE_SYNC_STATUS_INTERVAL_MS = 60 * 1000;
+    const MACHINE_SYNC_STATUS_TIMEOUT_MS = 15000;
 
     function atualizarBalaoSincronizacaoMaquinas(ativo, mensagem) {
         const texto = String(mensagem || 'Processando a sincronização...');
@@ -2684,9 +2685,16 @@
             notice.hidden = pronto && !firebaseProvisioningStatus.user_session;
             notice.classList.toggle('is-connected', pronto && firebaseProvisioningStatus.user_session);
             if (!notice.hidden) {
-                if (firebaseProvisioningStatus.user_session) {
+                if ((firebaseProvisioningStatus.user_session && !firebaseProvisioningStatus.ready)
+                    || ['server_setup_required', 'connection_failed'].includes(firebaseProvisioningStatus.code)) {
                     notice.textContent = mensagemSeguraProvisionamentoFirebase(firebaseProvisioningStatus);
-                } else if (firebaseProvisioningStatus.code === 'server_setup_required') {
+                } else if (!sincronizacaoMaquinasCache?.backend) {
+                    notice.textContent = sincronizacaoMaquinasCache === null
+                        ? 'Não foi possível confirmar o status da sincronização. Clique em Atualizar status para tentar novamente.'
+                        : 'Conferindo se o Firebase está pronto nesta máquina...';
+                } else if (sincronizacaoMaquinasCache.backend === 'firebase' && !firebaseProvisioningStatus.loaded && !firebaseProvisioningStatus.code) {
+                    notice.textContent = 'Conferindo se o Firebase está pronto nesta máquina...';
+                } else if (firebaseProvisioningStatus.user_session) {
                     notice.textContent = mensagemSeguraProvisionamentoFirebase(firebaseProvisioningStatus);
                 } else if (!usuarioPodeGerenciarUsuarios) {
                     notice.textContent = 'Esta máquina está usando somente o armazenamento local. Peça ao administrador para configurar o Firebase antes de enviar ou importar dados entre computadores.';
@@ -2766,7 +2774,7 @@
         if (!silencioso) setFirebaseProvisioningStatus('Conferindo a configuração segura do Firebase...');
         try {
             const sessionResp = await fetch('/api/firebase/session/status', {
-                headers: obterAuthHeaders(), cache: 'no-store'
+                headers: obterAuthHeaders(), cache: 'no-store', signal: AbortSignal.timeout(MACHINE_SYNC_STATUS_TIMEOUT_MS)
             });
             const sessionData = await sessionResp.json().catch(() => ({}));
             if (sessionData.source === 'user_session') {
@@ -2780,8 +2788,7 @@
                 return false;
             }
             const resp = await fetch('/api/admin/firebase-provisioning/status', {
-                headers: obterAuthHeaders(),
-                cache: 'no-store'
+                headers: obterAuthHeaders(), cache: 'no-store', signal: AbortSignal.timeout(MACHINE_SYNC_STATUS_TIMEOUT_MS)
             });
             const data = await resp.json().catch(() => ({}));
             firebaseProvisioningStatus = normalizarStatusProvisionamentoFirebase(data, resp.ok, resp.status === 404);
@@ -2908,7 +2915,6 @@
         if (centralNotice) centralNotice.hidden = !window.jkCentralManualMode?.();
         const summary = document.getElementById('machineSyncSummary');
         const grid = document.getElementById('machineSyncScopes');
-        const machinesEl = document.getElementById('machineSyncMachines');
         const keyringEl = document.getElementById('machineSyncKeyringStatus');
         const config = (payload && payload.config) || {};
         const keyring = (payload && payload.keyring) || {};
@@ -2987,24 +2993,49 @@
                 }).join('');
             }
         }
-        if (machinesEl) {
-            const machines = Array.isArray(payload && payload.machines) ? payload.machines : [];
-            if (!machines.length) {
-                machinesEl.innerHTML = '<div class="machine-sync-empty">Nenhuma máquina recente registrada.</div>';
-            } else {
-                machinesEl.innerHTML = machines.slice(0, 6).map(machine => {
-                    const status = machine.online ? 'online agora' : (machine.seconds_since_seen ? `visto ${textoTempo(machine.seconds_since_seen)}` : 'sem presença');
-                    return `
-                        <div class="machine-item ${machine.current ? 'current' : ''}">
-                            <strong>${escaparHtml(machine.label || machine.machine_id || 'Máquina')}</strong>
-                            <div class="small">${escaparHtml(status)}${machine.current ? ' | esta máquina' : ''} | Versão: ${escaparHtml(appVersionMaquina(machine))}</div>
-                            ${machine.page ? `<div class="muted-line">${escaparHtml(machine.page)}</div>` : ''}
-                        </div>
-                    `;
-                }).join('');
+        renderMaquinasRecentes(Array.isArray(payload?.machines) ? payload.machines : []);
+        atualizarInterfaceProvisionamentoFirebase();
+    }
+
+    function renderMaquinasRecentes(machines) {
+        const machinesEl = document.getElementById('machineSyncMachines');
+        if (!machinesEl) return;
+        if (!machines.length) {
+            machinesEl.innerHTML = '<div class="machine-sync-empty">Nenhuma máquina recente registrada.</div>';
+        } else {
+            machinesEl.innerHTML = machines.slice(0, 6).map(machine => {
+                const status = machine.online ? 'online agora' : (machine.seconds_since_seen ? `visto ${textoTempo(machine.seconds_since_seen)}` : 'sem presença');
+                return `
+                    <div class="machine-item ${machine.current ? 'current' : ''}">
+                        <strong>${escaparHtml(machine.label || machine.machine_id || 'Máquina')}</strong>
+                        <div class="small">${escaparHtml(status)}${machine.current ? ' | esta máquina' : ''} | Versão: ${escaparHtml(appVersionMaquina(machine))}</div>
+                        ${machine.page ? `<div class="muted-line">${escaparHtml(machine.page)}</div>` : ''}
+                    </div>
+                `;
+            }).join('');
+        }
+    }
+
+    async function carregarPresencaAposFalha(machineId, token) {
+        const machinesEl = document.getElementById('machineSyncMachines');
+        if (!machinesEl) return;
+        machinesEl.textContent = 'Consultando as máquinas recentes...';
+        try {
+            const resp = await fetch('/api/user/machines/online?machine_id=' + encodeURIComponent(machineId), {
+                headers: obterAuthHeaders(), cache: 'no-store', signal: AbortSignal.timeout(MACHINE_SYNC_STATUS_TIMEOUT_MS)
+            });
+            const data = await resp.json();
+            if (!resp.ok || data.success !== true || !Array.isArray(data.all_recent_machines)) {
+                throw new Error(mensagemErroSincronizacao(data, 'Não foi possível conferir as máquinas agora.'));
+            }
+            if (sincronizacaoMaquinasCache === null && token === obterToken()) renderMaquinasRecentes(data.all_recent_machines);
+        } catch (erro) {
+            if (sincronizacaoMaquinasCache === null && token === obterToken()) {
+                machinesEl.textContent = erro.name === 'TimeoutError'
+                    ? 'A consulta de presença demorou para responder. Clique em Atualizar status para tentar novamente.'
+                    : (erro.message || 'Não foi possível conferir as máquinas agora.');
             }
         }
-        atualizarInterfaceProvisionamentoFirebase();
     }
 
     function scopesSelecionadosSincronizacaoMinhasMaquinas() {
@@ -3041,25 +3072,34 @@
         sincronizacaoMaquinasCarregamentoAtual = (async () => {
             const summary = document.getElementById('machineSyncSummary');
             if (summary && !silencioso) summary.textContent = 'Carregando sincronização das minhas máquinas...';
+            const machineId = machineIdAtual();
+            const token = obterToken();
+            const cacheAnterior = sincronizacaoMaquinasCache;
             try {
-                const machineId = machineIdAtual();
                 const resp = await fetch('/api/shared-sync/machine-sync?machine_id=' + encodeURIComponent(machineId), {
-                    headers: obterAuthHeaders(),
-                    cache: 'no-store'
+                    headers: obterAuthHeaders(), cache: 'no-store', signal: AbortSignal.timeout(MACHINE_SYNC_STATUS_TIMEOUT_MS)
                 });
-                const data = await resp.json().catch(() => ({}));
-                if (!resp.ok || data.success === false) throw new Error(mensagemErroSincronizacao(data, 'Erro ao carregar sincronização.'));
+                const data = await resp.json();
+                if (token !== obterToken() || sincronizacaoMaquinasCache !== cacheAnterior) return false;
+                if (!resp.ok || data?.success !== true || !data.backend || !Array.isArray(data.machines)) {
+                    throw new Error(mensagemErroSincronizacao(data, 'Erro ao carregar sincronização.'));
+                }
                 renderSincronizacaoMinhasMaquinas(data);
                 await carregarStatusProvisionamentoFirebase({ silencioso: true });
                 return true;
             } catch (error) {
+                if (token !== obterToken() || sincronizacaoMaquinasCache !== cacheAnterior) return false;
                 sincronizacaoMaquinasCache = null;
-                if (summary) summary.textContent = `${error.message || 'Erro ao carregar sincronização.'} Status anterior descartado.`;
+                const detalhe = error.name === 'TimeoutError' ? 'A consulta de sincronização demorou para responder.' : error.message;
+                if (summary) summary.textContent = `${detalhe || 'Erro ao carregar sincronização.'} Status anterior descartado.`;
                 const grid = document.getElementById('machineSyncScopes');
-                const machinesEl = document.getElementById('machineSyncMachines');
+                const keyringEl = document.getElementById('machineSyncKeyringStatus');
+                if (keyringEl) keyringEl.textContent = '';
                 if (grid) grid.innerHTML = '<div class="machine-sync-empty">Status indisponível. Atualize novamente antes de sincronizar.</div>';
-                if (machinesEl) machinesEl.innerHTML = '<div class="machine-sync-empty">Não foi possível conferir as máquinas agora.</div>';
+                atualizarInterfaceProvisionamentoFirebase();
+                const presenca = carregarPresencaAposFalha(machineId, token);
                 await carregarStatusProvisionamentoFirebase({ silencioso: true });
+                await presenca;
                 return false;
             }
         })();

@@ -164,7 +164,7 @@ def _renovacao_selecionar_participacao_exata(
     return {"situacao": "participante", "raw": participantes[0]}
 
 
-_PARTICIPACAO_HTTP_TRANSITORIO = {408, 429, 500, 502, 503, 504}
+_PARTICIPACAO_HTTP_TRANSITORIO = {408, 409, 429, 500, 502, 503, 504}
 _PARTICIPACAO_TENTATIVAS = 3
 
 

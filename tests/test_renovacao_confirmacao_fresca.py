@@ -137,19 +137,30 @@ def consulte_com_respostas(monkeypatch):
     return executar
 
 
-@pytest.mark.parametrize("primeiro", [response(429, {}), HTTPException(429, headers={"retry-after": "5"})])
-def test_participacao_respeita_retry_after_e_recupera_timeout(consulte_com_respostas, primeiro):
-    if not isinstance(primeiro, HTTPException):
+@pytest.mark.parametrize("status", [409, 429])
+@pytest.mark.parametrize("via_excecao", [False, True], ids=["resposta", "excecao"])
+def test_participacao_respeita_retry_after_e_recupera_timeout(consulte_com_respostas, status, via_excecao):
+    if via_excecao:
+        primeiro = HTTPException(status, headers={"retry-after": "5"})
+    else:
+        primeiro = response(status, {})
         primeiro.headers = {"Retry-After": "5"}
     estado, esperas = consulte_com_respostas(primeiro, requests.ReadTimeout(), response(200, [participation()]))
     assert estado["situacao"] == "participante"
     assert len(esperas) == 2 and esperas[0] >= 5
 
 
-def test_participacao_esgota_falha_temporaria_sem_inferir_ausencia(consulte_com_respostas):
-    estado, esperas = consulte_com_respostas(response(503, {}), requests.ConnectionError(), response(502, {}))
+@pytest.mark.parametrize(("falhas", "status_final"), [
+    pytest.param((response(503, {}), requests.ConnectionError(), response(502, {})), 502, id="5xx-e-conexao"),
+    pytest.param((response(409, {}), HTTPException(409), response(409, {})), 409, id="409-persistente"),
+])
+def test_participacao_esgota_falha_temporaria_sem_inferir_ausencia(consulte_com_respostas, falhas, status_final):
+    estado, esperas = consulte_com_respostas(*falhas)
     assert len(esperas) == 2
-    assert estado == {"situacao": "inconclusivo", "erro": "Consulta de participacoes recebeu HTTP 502"}
+    assert estado == {
+        "situacao": "inconclusivo",
+        "erro": f"Consulta de participacoes recebeu HTTP {status_final}",
+    }
 
 
 @pytest.mark.parametrize(("falha", "tentativas", "motivo"), [
@@ -175,6 +186,7 @@ def test_resposta_200_invalida_nao_e_repetida_como_um_502_remoto(consulte_com_re
     (response(200, []), "ausente"),
     (response(404, {"message": "no offers found"}), "ausente"),
     (response(403, {}), "inconclusivo"),
+    (HTTPException(409, headers={"Retry-After": "120"}), "inconclusivo"),
     (HTTPException(429, headers={"Retry-After": "120"}), "inconclusivo"),
 ])
 def test_participacao_nao_repete_resposta_definitiva_ou_antes_do_prazo(consulte_com_respostas, resposta, situacao):

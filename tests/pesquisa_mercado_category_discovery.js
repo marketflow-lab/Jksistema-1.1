@@ -32,8 +32,9 @@ const scripts = { discoveryScript: () => `(() => ({ url: document.querySelector(
 async function fixture(browser, options = {}) {
     const page = await browser.newPage();
     const target = options.expected || expected, resultUrl = options.resultUrl || RESULTS, resultPath = new URL(resultUrl).pathname;
-    const terms = [], navigations = [], errors = [];
-    let status = null, searchReads = 0, swapped = false;
+    const terms = [], navigations = [], errors = [], observedAdCounts = [];
+    const deferAds = options.hydrateAfterFirstRead || options.swapSearchAfterRead;
+    let status = null, swapped = false;
     const rowsFor = term => options.rowsFor ? options.rowsFor(term) : options.rows || [seed()];
     await page.route('**/*', async route => {
         const url = new URL(route.request().url());
@@ -49,9 +50,9 @@ async function fixture(browser, options = {}) {
             const rows = rowsFor(terms.at(-1)), memberships = rows.map(({ id, categoryId }) => ({ id, categoryId }));
             const categories = options.categoriesFor ? options.categoriesFor(terms.at(-1)) : options.categories || [];
             const ads = rows.filter(row => row.url).map(row => '<a data-item-id="' + escape(row.id) + '" href="' + escape(row.url) + '">Fixture</a>').join('');
+            const resultAds = deferAds && url.pathname === resultPath ? '<template id="pending-ads">' + ads + '</template>' : ads;
             body = '<main data-conflicting-ids="' + escape(JSON.stringify(options.conflictingIds || [])) + '"><script type="application/json" id="memberships">' + JSON.stringify(memberships) + '</script><script type="application/json" id="categories">'
-                + JSON.stringify(categories) + '</script><div id="ads">' + (options.hydrationDelay && url.pathname === resultPath ? '' : ads) + '</div></main>';
-            if (options.hydrationDelay) body += '<script>setTimeout(()=>document.getElementById("ads").innerHTML=' + JSON.stringify(ads) + ',' + options.hydrationDelay + ')</script>';
+                + JSON.stringify(categories) + '</script><div id="ads">' + resultAds + '</div></main>';
         } else if (url.pathname.startsWith('/up/')) {
             if (options.wrongItem && url.searchParams.get('wid') !== 'MLB12345') return route.fulfill({ contentType: 'text/html', body: '<script>location.replace(' + JSON.stringify(itemUrl('MLB12345')) + ')</script>' });
             body = '<link rel="canonical" href="' + escape(options.canonical || 'https://www.mercadolivre.com.br/up/MLBU123') + '">'
@@ -66,9 +67,15 @@ async function fixture(browser, options = {}) {
         navigate: async url => { navigations.push(url); await page.goto(url); },
         getURL: () => page.url(), isLoading: () => false, getNavigationStatus: () => status,
         executeJavaScript: async source => {
-            if (new URL(page.url()).pathname === resultPath) searchReads += 1;
             let value;
             try { value = await page.evaluate(source); } catch (error) { errors.push(error.message); throw error; }
+            if (deferAds && Array.isArray(value?.anuncios) && value.readyState !== 'loading' && new URL(value.url).pathname === resultPath) {
+                observedAdCounts.push(value.anuncios.length);
+                if (options.hydrateAfterFirstRead && observedAdCounts.length === 1) await page.evaluate(() => {
+                    const template = document.getElementById('pending-ads');
+                    template.replaceWith(template.content);
+                });
+            }
             if (options.swapDuringBreadcrumb && source.includes('function publicBreadcrumbs') && !swapped) {
                 swapped = true; await page.goto(itemUrl('MLB12345'));
             }
@@ -83,10 +90,10 @@ async function fixture(browser, options = {}) {
         read: () => { throw new Error('The helper must not validate the final category.'); },
         wait: async () => {
             if (options.abortOnWait) options.abortOnWait();
-            if (options.swapSearchAfterRead && searchReads > 0 && !swapped) { swapped = true; await page.goto(RESULTS.replace('/fixture-public-search/', '/fixture-other-search/')); }
+            if (options.swapSearchAfterRead && observedAdCounts.length > 0 && !swapped) { swapped = true; await page.goto(RESULTS.replace('/fixture-public-search/', '/fixture-other-search/')); }
             await page.waitForTimeout(5);
         }, signal });
-    try { return await options.check({ run, terms, navigations, searchReads: () => searchReads, diagnostics: () => ({ terms, navigations, errors, url: page.url() }) }); }
+    try { return await options.check({ run, terms, navigations, observedAdCounts, diagnostics: () => ({ terms, navigations, errors, url: page.url() }) }); }
     finally { await page.close(); }
 }
 
@@ -120,11 +127,12 @@ async function main() {
             await assert.rejects(run(), error => error.waitingLogin === true);
             assert.deepEqual(navigations, []);
         } });
-        await fixture(browser, { hydrationDelay: 35, check: async ({ run, terms, navigations, searchReads, diagnostics }) => {
+        await fixture(browser, { hydrateAfterFirstRead: true, check: async ({ run, terms, navigations, observedAdCounts, diagnostics }) => {
             assert.deepEqual(await run(), { ...expected, url: LEAF }, JSON.stringify(diagnostics()));
             assert.deepEqual(terms, [contextualTerms[0]]);
             assert.equal(navigations[1], itemUrl('MLB999'), 'the original observed item URL and wid are retained');
-            assert.ok(searchReads() >= 3, 'literal item metadata must wait for hydrated DOM ads and two stable reads');
+            assert.equal(observedAdCounts[0], 0, 'literal item metadata is observed before any DOM ad appears');
+            assert.deepEqual(observedAdCounts.slice(-2), [1, 1], 'the hydrated DOM ad must be observed twice before opening the item');
             assert.equal(navigations.length, 2, 'the returned category is never opened or counted by discovery');
         } });
         await fixture(browser, { conflictingIds: [expected.key], rows: [seed()], reportOutcome: true, check: async ({ run, terms, navigations }) => {
@@ -198,7 +206,7 @@ async function main() {
             ['ambiguous exact filter', { categories: [typed, { ...typed, url: BASE + 'freios/outros-cabos/cabo-de-freio_NoIndex_True' }] }]
         ]) await fixture(browser, { expected: cables, ancestry: cableAncestry, resultUrl: globalResult, categories: [typed], rows: [], ...options,
             check: async ({ run, navigations }) => { assert.equal(await run(), null, description); assert.equal(navigations.some(url => url.includes('/up/')), false); } });
-        await fixture(browser, { hydrationDelay: 1000, swapSearchAfterRead: true, check: async ({ run, terms, navigations }) => {
+        await fixture(browser, { swapSearchAfterRead: true, check: async ({ run, terms, navigations }) => {
             assert.equal(await run(), null, 'a different result document cannot replace the observed search while cards hydrate');
             assert.equal(terms.length, 1); assert.equal(navigations.length, 1);
         } });

@@ -1,50 +1,9 @@
 ﻿from fastapi import FastAPI, HTTPException, Depends, UploadFile, File, Form, Request, Header
 from fastapi.encoders import jsonable_encoder
-import hashlib
 import os
-import ssl
-import tempfile
 from pathlib import Path
 
-
-def _configurar_ca_bundle_windows() -> None:
-    if os.name != "nt" or os.environ.get("JK_DISABLE_WINDOWS_CA_BUNDLE") == "1":
-        return
-    try:
-        import certifi
-    except Exception:
-        return
-    if not hasattr(ssl, "enum_certificates"):
-        return
-    try:
-        certifi_path = Path(certifi.where())
-        base = certifi_path.read_bytes()
-        digest = hashlib.sha1(str(certifi_path).encode("utf-8", errors="ignore") + base[:4096]).hexdigest()[:12]
-        bundle_path = Path(tempfile.gettempdir()) / f"jk_sistema_ca_bundle_{digest}.pem"
-        if not bundle_path.exists() or bundle_path.stat().st_mtime < certifi_path.stat().st_mtime:
-            with open(bundle_path, "wb") as out:
-                out.write(base)
-                out.write(b"\n")
-                seen: set[bytes] = set()
-                for store_name in ("ROOT", "CA"):
-                    try:
-                        certificates = ssl.enum_certificates(store_name)
-                    except Exception:
-                        continue
-                    for cert, encoding, _trust in certificates:
-                        if encoding != "x509_asn" or cert in seen:
-                            continue
-                        seen.add(cert)
-                        out.write(ssl.DER_cert_to_PEM_cert(cert).encode("ascii"))
-        bundle_text = str(bundle_path)
-        os.environ["JK_CA_BUNDLE"] = bundle_text
-        os.environ["SSL_CERT_FILE"] = bundle_text
-        os.environ["REQUESTS_CA_BUNDLE"] = bundle_text
-        os.environ["CURL_CA_BUNDLE"] = bundle_text
-        os.environ["GRPC_DEFAULT_SSL_ROOTS_FILE_PATH"] = bundle_text
-    except Exception:
-        return
-
+from backend.services.windows_ca_bundle import configurar_ca_bundle_windows as _configurar_ca_bundle_windows
 
 _configurar_ca_bundle_windows()
 
