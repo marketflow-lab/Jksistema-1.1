@@ -31,6 +31,7 @@ from backend.schemas import (
     SharedSyncUserLinkCreateRequest,
     SharedSyncUserLinkUpdateRequest,
 )
+from backend.services import firebase_user_session
 from backend.services.runtime_bridge import bind_runtime_globals
 from backend.services.shared_sync_common import *
 from backend.services.shared_sync_context import configure_shared_sync_context, get_tenant_id
@@ -51,8 +52,9 @@ def shared_sync_listar_usuarios_destino(
     sessao = _shared_sync_session(authorization, client_id)
     atual_username = _shared_sync_normalizar_username(sessao.get("username"))
     atual_client = _shared_sync_normalizar_client_id(sessao.get("client_id"))
+    restricted = firebase_user_session.current() is not None
     usuarios = []
-    for item in _listar_usuarios_admin_sql():
+    for item in ([] if restricted else _listar_usuarios_admin_sql()):
         usuario = _shared_sync_usuario_publico(item)
         if not usuario.get("active"):
             continue
@@ -65,6 +67,7 @@ def shared_sync_listar_usuarios_destino(
     usuarios.sort(key=lambda item: (_shared_sync_normalizar_client_id(item.get("client_id")), _shared_sync_normalizar_username(item.get("username"))))
     return {
         "success": True,
+        "restricted": restricted,
         "users": usuarios,
         "current_user": {
             "username": atual_username,
@@ -78,6 +81,13 @@ def shared_sync_user_shares_status(
 ):
     sessao = _shared_sync_session(authorization, client_id)
     return _shared_sync_user_shares_for_session(sessao)
+
+
+def _shared_sync_user_write_session(authorization: Optional[str], client_id: str) -> dict:
+    sessao = _shared_sync_session(authorization, client_id)
+    if firebase_user_session.current() is not None:
+        raise HTTPException(status_code=403, detail="Esta sessão permite somente consultar os vínculos entre usuários.")
+    return sessao
 
 
 def _shared_sync_participant_session(username: str, client_id: str) -> dict:
@@ -161,12 +171,18 @@ def _shared_sync_create_direct_link(payload, sessao: dict) -> dict:
     link["updated_at"] = now
     link["updated_ts"] = int(time.time())
     saved = _shared_sync_save_link(link)
-    for duplicate_id in duplicates:
-        if duplicate_id:
-            _shared_sync_delete_link_doc(duplicate_id)
+    publicado = saved.get("storage") == "firebase"
+    if duplicates and (publicado or not _firebase_deve_usar()):
+        for duplicate_id in duplicates:
+            if duplicate_id:
+                _shared_sync_delete_link_doc(duplicate_id)
     return {
         "success": True,
-        "message": "Vinculo ativo criado. Nenhum dado foi enviado; use Enviar agora.",
+        "message": (
+            "Vínculo publicado. O destinatário já pode consultar em Compartilhar. Use Enviar agora para enviar dados."
+            if publicado
+            else "Vínculo salvo neste computador. O Firebase não confirmou a entrega ao destinatário."
+        ),
         "link": _shared_sync_link_public(saved, sessao),
         "invite": None,
         "results": [],
@@ -179,7 +195,7 @@ def shared_sync_user_shares_link_create(
     authorization: Optional[str] = Header(default=None),
     client_id: str = Depends(get_tenant_id),
 ):
-    sessao = _shared_sync_session(authorization, client_id)
+    sessao = _shared_sync_user_write_session(authorization, client_id)
     return _shared_sync_create_direct_link(payload, sessao)
 
 
@@ -245,7 +261,7 @@ def shared_sync_user_shares_invite(
     authorization: Optional[str] = Header(default=None),
     client_id: str = Depends(get_tenant_id),
 ):
-    sessao = _shared_sync_session(authorization, client_id)
+    sessao = _shared_sync_user_write_session(authorization, client_id)
     # Adaptador temporario: nao cria convite pendente, nao prepara pacote e nao
     # exige aceite. Clientes antigos recebem imediatamente o vinculo ativo.
     return _shared_sync_create_direct_link(payload, sessao)
@@ -473,7 +489,7 @@ def shared_sync_user_shares_cancel(
     authorization: Optional[str] = Header(default=None),
     client_id: str = Depends(get_tenant_id),
 ):
-    sessao = _shared_sync_session(authorization, client_id)
+    sessao = _shared_sync_user_write_session(authorization, client_id)
     invite = _shared_sync_get_invite(invite_id)
     if not (_shared_sync_session_is_source(sessao, invite) or _shared_sync_session_is_target(sessao, invite)):
         raise HTTPException(status_code=403, detail="Voce nao participa deste convite.")
@@ -509,7 +525,7 @@ def shared_sync_user_shares_delete(
     authorization: Optional[str] = Header(default=None),
     client_id: str = Depends(get_tenant_id),
 ):
-    sessao = _shared_sync_session(authorization, client_id)
+    sessao = _shared_sync_user_write_session(authorization, client_id)
     invite = _shared_sync_get_invite(invite_id)
     if not (_shared_sync_session_is_source(sessao, invite) or _shared_sync_session_is_target(sessao, invite)):
         raise HTTPException(status_code=403, detail="Voce nao participa deste convite.")
@@ -543,7 +559,7 @@ def shared_sync_user_shares_link_update(
     authorization: Optional[str] = Header(default=None),
     client_id: str = Depends(get_tenant_id),
 ):
-    sessao = _shared_sync_session(authorization, client_id)
+    sessao = _shared_sync_user_write_session(authorization, client_id)
     link = _shared_sync_get_link(link_id)
     is_source = _shared_sync_session_is_source(sessao, link)
     is_target = _shared_sync_session_is_target(sessao, link)
@@ -593,7 +609,7 @@ def shared_sync_user_shares_link_preview(
     authorization: Optional[str] = Header(default=None),
     client_id: str = Depends(get_tenant_id),
 ):
-    sessao = _shared_sync_session(authorization, client_id)
+    sessao = _shared_sync_user_write_session(authorization, client_id)
     link = _shared_sync_get_link(link_id)
     if not bool(link.get("active", True)):
         raise HTTPException(status_code=400, detail="Compartilhamento pausado.")
@@ -620,7 +636,7 @@ def shared_sync_user_shares_link_push(
     authorization: Optional[str] = Header(default=None),
     client_id: str = Depends(get_tenant_id),
 ):
-    sessao = _shared_sync_session(authorization, client_id)
+    sessao = _shared_sync_user_write_session(authorization, client_id)
     link = _shared_sync_get_link(link_id)
     if not bool(link.get("active", True)):
         raise HTTPException(status_code=400, detail="Compartilhamento pausado.")
@@ -655,7 +671,7 @@ def shared_sync_user_shares_link_pull(
     authorization: Optional[str] = Header(default=None),
     client_id: str = Depends(get_tenant_id),
 ):
-    sessao = _shared_sync_session(authorization, client_id)
+    sessao = _shared_sync_user_write_session(authorization, client_id)
     link = _shared_sync_get_link(link_id)
     if not bool(link.get("active", True)):
         raise HTTPException(status_code=400, detail="Compartilhamento pausado.")

@@ -416,6 +416,9 @@
         .user-share-links-table {
             min-width: 640px;
         }
+        .user-share-links-table.is-readonly { min-width: 0; }
+        .user-share-link-message { overflow-wrap: anywhere; white-space: pre-wrap; }
+        .user-share-create-form { margin-top: 16px; }
         .user-share-links-table tbody tr:last-child td {
             border-bottom: 0;
         }
@@ -963,25 +966,27 @@
                     <div class="section-header">
                         <div>
                             <h3>Compartilhar entre usuários</h3>
-                            <div id="userShareSummary" class="small">Carregando vínculos...</div>
+                            <div id="userShareSummary" class="small" role="status">Carregando vínculos...</div>
                             <div id="userShareActionStatus" class="user-share-action-status" aria-live="polite"></div>
                         </div>
                         <button class="btn-muted" onclick="carregarCompartilhamentoEntreUsuarios()">Atualizar</button>
                     </div>
 
-                    <label>Vincular com</label>
-                    <select id="userShareTarget"></select>
-                    <label>Dados a compartilhar</label>
-                    <div id="userShareScopes" class="user-share-scopes"></div>
-                    <label>Mensagem opcional</label>
-                    <textarea id="userShareMessage" placeholder="Explique para o outro usuário o que está enviando."></textarea>
-                    <div class="form-actions">
-                        <button class="btn-primary" onclick="enviarConviteCompartilhamentoUsuario()">Criar vínculo</button>
-                        <button class="btn-muted" onclick="limparConviteCompartilhamentoUsuario()">Limpar</button>
-                    </div>
-                    <div id="userShareInvites" hidden></div>
                     <h4>Compartilhamentos ativos</h4>
                     <div id="userShareLinks"></div>
+                    <div id="userShareInvites" hidden></div>
+                    <div id="userShareCreateForm" class="user-share-create-form">
+                        <label for="userShareTarget">Vincular com</label>
+                        <select id="userShareTarget"><option value="">Carregando usuários...</option></select>
+                        <label>Dados a compartilhar</label>
+                        <div id="userShareScopes" class="user-share-scopes"></div>
+                        <label for="userShareMessage">Mensagem opcional</label>
+                        <textarea id="userShareMessage" placeholder="Explique para o outro usuário o que está enviando."></textarea>
+                        <div class="form-actions">
+                            <button class="btn-primary" onclick="enviarConviteCompartilhamentoUsuario()">Criar vínculo</button>
+                            <button class="btn-muted" onclick="limparConviteCompartilhamentoUsuario()">Limpar</button>
+                        </div>
+                    </div>
                 </div>
             </section>
             <div id="userShareStatusBalloon" class="user-share-status-balloon" aria-live="polite"></div>
@@ -1084,6 +1089,8 @@
     let mensagemDestino = null;
     let compartilhamentoCache = null;
     let usuariosCompartilhamentoCache = [];
+    let usuariosCompartilhamentoCarregando = false;
+    let compartilhamentoUsuariosRestrito = false;
     let compartilhamentoUsuariosCache = null;
     let sincronizacaoMaquinasCache = null;
     let firebaseProvisioningStatus = {
@@ -2302,7 +2309,15 @@
         `;
     }
 
+    function aplicarRestricaoCompartilhamentoUsuarios(payload) {
+        if (payload?.restricted !== true) return;
+        compartilhamentoUsuariosRestrito = true;
+        const formulario = document.getElementById('userShareCreateForm');
+        if (formulario) formulario.hidden = true;
+    }
+
     function renderUsuariosCompartilhamento(data) {
+        aplicarRestricaoCompartilhamentoUsuarios(data);
         usuariosCompartilhamentoCache = Array.isArray(data && data.users) ? data.users : [];
         const select = document.getElementById('userShareTarget');
         if (!select) return;
@@ -2424,43 +2439,48 @@
             el.innerHTML = '<div class="user-share-empty">Nenhum compartilhamento ativo.</div>';
             return;
         }
+        const restrito = compartilhamentoUsuariosRestrito;
         const linhas = links.slice(0, 12).map(link => {
             const souOrigem = link.direction === 'source';
             const pessoa = souOrigem
                 ? `${link.target_client_id} - ${link.target_name || link.target_username}`
                 : `${link.source_client_id} - ${link.source_name || link.source_username}`;
-            const syncStatus = 'Qualquer participante com permissão pode enviar ou importar manualmente.';
+            const direcao = souOrigem ? 'Enviado para' : 'Recebido de';
             const dados = (link.scope_labels || []).join(', ');
+            const id = escaparHtml(link.id);
+            const acoes = restrito ? '' : `
+                <td>
+                    <span class="share-status-pill ok">Manual</span>
+                    <div class="muted-line">Qualquer participante com permissão pode enviar ou importar manualmente.</div>
+                </td>
+                <td>
+                    <div class="share-row-actions">
+                        ${link.can_push ? `<button class="btn-success" disabled data-firebase-sync-action data-link-id="${id}" onclick="enviarVinculoCompartilhamentoUsuario(this.dataset.linkId)">Enviar agora</button>` : ''}
+                        ${link.can_pull ? `<button class="btn-warning" disabled data-firebase-sync-action data-link-id="${id}" onclick="receberVinculoCompartilhamentoUsuario(this.dataset.linkId)">Importar agora</button>` : ''}
+                        <button class="btn-muted" data-link-id="${id}" onclick="pausarVinculoCompartilhamentoUsuario(this.dataset.linkId)">Pausar</button>
+                    </div>
+                </td>
+            `;
             return `
                 <tr>
                     <td>
-                        <strong>${escaparHtml(pessoa)}</strong>
+                        <strong>${direcao} ${escaparHtml(pessoa)}</strong>
                         <div class="muted-line">${link.active ? 'ativo' : 'pausado'}</div>
+                        ${link.message ? `<div class="muted-line user-share-link-message">${escaparHtml(link.message)}</div>` : ''}
                     </td>
                     <td title="${escaparHtml(dados)}">${escaparHtml(dados)}</td>
-                    <td>
-                        <span class="share-status-pill ok">Manual</span>
-                        <div class="muted-line">${escaparHtml(syncStatus)}</div>
-                    </td>
-                    <td>
-                        <div class="share-row-actions">
-                        <button class="btn-success" data-firebase-sync-action onclick="enviarVinculoCompartilhamentoUsuario('${escaparHtml(link.id)}')">Enviar agora</button>
-                        <button class="btn-warning" data-firebase-sync-action onclick="receberVinculoCompartilhamentoUsuario('${escaparHtml(link.id)}')">Importar agora</button>
-                        <button class="btn-muted" onclick="pausarVinculoCompartilhamentoUsuario('${escaparHtml(link.id)}')">Pausar</button>
-                        </div>
-                    </td>
+                    ${acoes}
                 </tr>
             `;
         }).join('');
         el.innerHTML = `
             <div class="user-share-links-scroll">
-                <table class="user-share-links-table">
+                <table class="user-share-links-table${restrito ? ' is-readonly' : ''}">
                     <thead>
                         <tr>
                             <th>Usuário</th>
                             <th>Dados</th>
-                            <th>Sincronização</th>
-                            <th>Ações</th>
+                            ${restrito ? '' : '<th>Sincronização</th><th>Ações</th>'}
                         </tr>
                     </thead>
                     <tbody>${linhas}</tbody>
@@ -2470,6 +2490,7 @@
     }
 
     function renderCompartilhamentoEntreUsuarios(payload) {
+        aplicarRestricaoCompartilhamentoUsuarios(payload);
         compartilhamentoUsuariosCache = payload || {};
         compartilhamentoUltimaAtualizacao = new Date().toLocaleTimeString('pt-BR', {
             hour: '2-digit',
@@ -2479,13 +2500,14 @@
         const summary = document.getElementById('userShareSummary');
         if (summary) {
             const links = Array.isArray(payload && payload.links) ? payload.links : [];
-            summary.textContent = `${links.length} vínculo(s) | sincronização somente manual`;
+            const modo = compartilhamentoUsuariosRestrito ? 'somente consulta' : 'sincronização somente manual';
+            summary.textContent = `${links.length} vínculo(s) | ${modo}`;
         }
-        renderEscoposCompartilhamentoUsuario(payload);
+        if (!compartilhamentoUsuariosRestrito) renderEscoposCompartilhamentoUsuario(payload);
         renderConvitesCompartilhamentoUsuario(payload);
         renderVinculosCompartilhamentoUsuario(payload);
         atualizarBalaoStatusCompartilhamento(payload);
-        atualizarInterfaceProvisionamentoFirebase();
+        if (sincronizacaoMaquinasCache) atualizarInterfaceProvisionamentoFirebase();
     }
 
     function removerConviteCompartilhamentoUsuarioDaTela(inviteId) {
@@ -3205,17 +3227,37 @@
         }
     }
 
-    async function carregarUsuariosParaCompartilhar() {
+    async function consultarCompartilhamentoUsuarios(url, mensagemErro) {
+        const signal = AbortSignal.timeout(30000);
         try {
-            const resp = await fetch('/api/shared-sync/users', { headers: obterAuthHeaders(), cache: 'no-store' });
-            const data = await resp.json().catch(() => ({}));
-            if (!resp.ok || data.success === false) throw new Error(mensagemErroSincronizacao(data, 'Erro ao carregar usuários.'));
-            renderUsuariosCompartilhamento(data);
-            return true;
+            const resp = await fetch(url, { headers: obterAuthHeaders(), cache: 'no-store', signal });
+            const data = await resp.json().catch(() => null);
+            if (!resp.ok || !data || data.success === false) {
+                throw new Error(mensagemErroSincronizacao(data, mensagemErro));
+            }
+            return data;
         } catch (error) {
-            const summary = document.getElementById('userShareSummary');
-            if (summary) summary.textContent = error.message || 'Erro ao carregar usuários.';
-            return false;
+            if (signal.aborted) throw new Error('A consulta demorou para responder. Clique em Atualizar.');
+            throw error;
+        }
+    }
+
+    async function carregarUsuariosParaCompartilhar() {
+        if (usuariosCompartilhamentoCarregando || compartilhamentoUsuariosRestrito) return;
+        usuariosCompartilhamentoCarregando = true;
+        try {
+            const data = await consultarCompartilhamentoUsuarios('/api/shared-sync/users', 'Erro ao carregar usuários.');
+            if (!Array.isArray(data.users)) throw new Error('Resposta inválida ao carregar usuários.');
+            renderUsuariosCompartilhamento(data);
+        } catch (error) {
+            usuariosCompartilhamentoCache = [];
+            const select = document.getElementById('userShareTarget');
+            if (select) {
+                const mensagem = error.message || 'Erro ao carregar usuários.';
+                select.innerHTML = `<option value="">${escaparHtml(mensagem)}</option>`;
+            }
+        } finally {
+            usuariosCompartilhamentoCarregando = false;
         }
     }
 
@@ -3234,11 +3276,11 @@
         const summary = document.getElementById('userShareSummary');
         if (summary && (!silencioso || !compartilhamentoUsuariosCache)) summary.textContent = 'Carregando convites e vínculos...';
         atualizarBalaoStatusCompartilhamento(compartilhamentoUsuariosCache || {});
-        if (!silencioso || !usuariosCompartilhamentoCache.length) await carregarUsuariosParaCompartilhar();
         try {
-            const resp = await fetch('/api/shared-sync/user-shares', { headers: obterAuthHeaders(), cache: 'no-store' });
-            const data = await resp.json().catch(() => ({}));
-            if (!resp.ok || data.success === false) throw new Error(mensagemErroSincronizacao(data, 'Erro ao carregar compartilhamentos.'));
+            const consulta = consultarCompartilhamentoUsuarios('/api/shared-sync/user-shares', 'Erro ao carregar compartilhamentos.');
+            if (!silencioso || !usuariosCompartilhamentoCache.length) void carregarUsuariosParaCompartilhar();
+            const data = await consulta;
+            if (!Array.isArray(data.links)) throw new Error('Resposta inválida ao carregar vínculos.');
             renderCompartilhamentoEntreUsuarios(data);
             return true;
         } catch (error) {
@@ -3251,6 +3293,7 @@
     }
 
     async function enviarConviteCompartilhamentoUsuario() {
+        if (compartilhamentoUsuariosRestrito) return;
         const targetRaw = String(document.getElementById('userShareTarget')?.value || '').trim();
         if (!targetRaw) {
             setUserShareStatus('Selecione o usuário de destino.', true);
@@ -3683,8 +3726,10 @@
 
     async function carregarUsuarios() {
         if (modoCompartilharEmbutido || (!usuarioAdmin && !usuarioPodeVerPresenca)) {
-            await carregarSincronizacaoMinhasMaquinas();
-            await carregarCompartilhamentoEntreUsuarios();
+            await Promise.all([
+                carregarCompartilhamentoEntreUsuarios(),
+                carregarSincronizacaoMinhasMaquinas()
+            ]);
             return;
         }
         if (!usuarioPodeGerenciarUsuarios) {
@@ -3705,8 +3750,10 @@
         aplicarFiltrosUsuarios();
         await carregarOnlineUsuarios();
         if (modoCompartilharEmbutido || secaoAtual === 'compartilhar') {
-            await carregarSincronizacaoMinhasMaquinas();
-            await carregarCompartilhamentoEntreUsuarios();
+            await Promise.all([
+                carregarCompartilhamentoEntreUsuarios(),
+                carregarSincronizacaoMinhasMaquinas()
+            ]);
         }
         setStatus('Lista atualizada.');
     }

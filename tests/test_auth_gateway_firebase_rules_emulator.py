@@ -88,6 +88,96 @@ def test_own_grant_only_and_no_administrative_data(api):
     assert call("GET", f"jk_sistema_firebase_grants/{grant_id}", auth=token(grant_id, grant, jk_machine_hash="other")).status_code == 403
 
 
+def _query_links(base, auth, **fields):
+    query = {"from": [{"collectionId": "jk_sistema_shared_sync_user_links"}]}
+    filters = [
+        {"fieldFilter": {"field": {"fieldPath": key}, "op": "EQUAL", "value": value(val)}}
+        for key, val in fields.items()
+    ]
+    if len(filters) == 1:
+        query["where"] = filters[0]
+    elif filters:
+        query["where"] = {"compositeFilter": {"op": "AND", "filters": filters}}
+    return requests.post(base + ":runQuery", json={"structuredQuery": query},
+                         headers={"Authorization": f"Bearer {auth}"}, timeout=20)
+
+
+def test_link_reads_require_the_same_username_and_client_in_either_direction(api, monkeypatch):
+    import logging
+
+    from google.api_core.exceptions import Forbidden
+    from google.cloud.firestore_v1.services.firestore.transports.rest import FirestoreRestTransport
+    from google.oauth2.credentials import Credentials
+
+    from backend.services import firebase_user_session, shared_sync_user_identity as identity
+
+    call, _, _, _, auth, base = api
+    path = "jk_sistema_shared_sync_user_links/"
+    source = {"source_username": "ana", "source_client_id": "empresa-a",
+              "target_username": "bia", "target_client_id": "empresa-b"}
+    target = {"source_username": "bia", "source_client_id": "empresa-b",
+              "target_username": "ana", "target_client_id": "empresa-a"}
+    records = {
+        # Legacy links do not need a schema number or bundle metadata to be visible.
+        "sent": source,
+        "received": {**target, "schema": 2, "active": True},
+        "source-other-client": {**source, "source_client_id": "empresa-b", "target_client_id": "empresa-a"},
+        "target-other-client": {**target, "target_client_id": "empresa-b", "source_client_id": "empresa-a"},
+        "other-user": {**source, "source_username": "carla"},
+        "incomplete-target": {"source_username": "bia", "source_client_id": "empresa-a", "target_username": "ana"},
+    }
+    for name, fields in records.items():
+        assert call("PATCH", path + name, fields).ok
+
+    for role, expected in [("source", "sent"), ("target", "received")]:
+        response = _query_links(base, auth, **{f"{role}_username": "ana", f"{role}_client_id": "empresa-a"})
+        assert response.ok, response.text
+        assert [row["document"]["name"].rsplit("/", 1)[-1] for row in response.json()
+                if "document" in row] == [expected]
+        assert call("GET", path + expected, auth=auth).ok
+
+    assert _query_links(base, auth).status_code == 403
+    assert _query_links(base, auth, source_username="ana").status_code == 403
+    assert _query_links(base, auth, target_client_id="empresa-a").status_code == 403
+    assert _query_links(base, auth, target_username="ana", target_client_id="empresa-b").status_code == 403
+    for foreign in ("source-other-client", "target-other-client", "other-user", "incomplete-target"):
+        assert call("GET", path + foreign, auth=auth).status_code == 403
+
+    # Preserve user authentication when redirecting the REST transport to the emulator.
+    monkeypatch.delenv("FIRESTORE_EMULATOR_HOST")
+    monkeypatch.setattr(firebase_user_session, "FirestoreRestTransport",
+        lambda **kwargs: FirestoreRestTransport(host=f"http://{HOST}", **kwargs))
+    db = firebase_user_session.UserFirestoreClient(project=PROJECT, credentials=Credentials(token=auth))
+    with pytest.raises(Forbidden):
+        list(db.collection(path.rstrip("/")).stream(retry=None, timeout=10))
+
+    session = {"username": "ana", "client_id": "empresa-a"}
+    monkeypatch.setattr(identity, "_firebase_db", lambda: db, raising=False)
+    monkeypatch.setattr(identity, "_firebase_call_timeout_seconds", lambda: 5, raising=False)
+    monkeypatch.setattr(identity, "_firebase_shared_sync_user_links_collection_name",
+                        lambda: path.rstrip("/"), raising=False)
+    monkeypatch.setattr(identity, "logger", logging.getLogger(__name__), raising=False)
+    assert {link["id"] for link in identity._shared_sync_restricted_links(session)} == {"sent", "received"}
+
+
+def test_link_writes_and_reads_with_an_expired_grant_are_denied(api):
+    call, _, grant, grant_id, auth, base = api
+    path = "jk_sistema_shared_sync_user_links/"
+    incoming = {"source_username": "bia", "source_client_id": "empresa-b",
+                "target_username": "ana", "target_client_id": "empresa-a"}
+    assert call("PATCH", path + "received", incoming).ok
+
+    assert call("PATCH", path + "new", incoming, auth).status_code == 403
+    assert call("PATCH", path + "received", {**incoming, "active": False}, auth).status_code == 403
+    assert call("DELETE", path + "received", auth=auth).status_code == 403
+    assert requests.get(base + "/" + path + "received", timeout=20).status_code == 403
+
+    expired = {**grant, "expires_at": datetime.fromtimestamp(1, timezone.utc)}
+    assert call("PATCH", f"jk_sistema_firebase_grants/{grant_id}", expired).ok
+    assert call("GET", path + "received", auth=auth).status_code == 403
+    assert _query_links(base, auth, target_username="ana", target_client_id="empresa-a").status_code == 403
+
+
 def test_own_snapshot_chunks_and_transaction_but_no_other_scope_or_user(api):
     call, user, grant, grant_id, auth, base = api
     pointer = grant["scope_pointers"]["cadastro"]

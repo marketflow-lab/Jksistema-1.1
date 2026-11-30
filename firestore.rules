@@ -100,7 +100,16 @@ service cloud.firestore {
           || (request.resource.data.kind == 'member' && id == grant().member_id));
       allow list, delete: if false;
     }
-    // Only the new central collections are declared here. Server SDKs use IAM.
+    match /jk_sistema_shared_sync_user_links/{id} {
+      allow get, list: if connected() && (
+        (resource.data.source_username == request.auth.token.jk_username
+          && resource.data.source_client_id == request.auth.token.jk_client_id)
+        || (resource.data.target_username == request.auth.token.jk_username
+          && resource.data.target_client_id == request.auth.token.jk_client_id)
+      );
+      allow write: if false;
+    }
+    // Central collections use server-side IAM.
     match /jk_central_v1_stores/{document=**} {
       allow read, write: if false;
     }

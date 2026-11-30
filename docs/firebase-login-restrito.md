@@ -22,8 +22,13 @@ usuários e das coleções centrais permanece bloqueada para esses tokens.
 
 Receber a credencial e as permissões após o login não aplica automaticamente um
 snapshot ao banco local: Enviar agora e Importar agora continuam sendo ações
-manuais. O protocolo novo não concede acesso a compartilhamentos de outros
-usuários nem aos canais administrativos de presença em tempo real.
+manuais. Na aba Compartilhar, o usuário pode consultar os vínculos em que figura
+como remetente ou destinatário. O Firestore confere o usuário e o cliente do mesmo
+participante nas consultas. As ações de criar vínculo, enviar e importar entre
+usuários exigem o acesso de compartilhamento do modo legado.
+
+As regras dos canais administrativos de presença em tempo real exigem a sessão
+administrativa.
 
 Snapshots antigos sem criptografia (v1) não recebem permissão no protocolo novo.
 Uma migração desses dados exige tratamento separado no servidor.

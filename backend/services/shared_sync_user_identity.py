@@ -29,6 +29,7 @@ from backend.schemas import (
     SharedSyncUserLinkRunRequest,
     SharedSyncUserLinkUpdateRequest,
 )
+from backend.services import firebase_user_session
 from backend.services.runtime_bridge import bind_runtime_globals
 from backend.services.shared_sync_common import *
 from backend.services.shared_sync_context import configure_shared_sync_context, get_tenant_id
@@ -197,11 +198,11 @@ def _shared_sync_delete_doc(collection_name: str, local_path: str, doc_id: str) 
         "firebase_error": firebase_error,
     }
 
-def _shared_sync_all_docs(collection_name: str, local_path: str) -> list[dict]:
+def _shared_sync_all_docs(collection_name: str, local_path: str, *, refresh: bool = False) -> list[dict]:
     docs = []
     db = _firebase_db() if _firebase_deve_usar() else None
     if db is not None:
-        cached = _shared_sync_docs_cache_get(collection_name, local_path)
+        cached = None if refresh else _shared_sync_docs_cache_get(collection_name, local_path)
         if cached is not None:
             docs.extend(cached)
         else:
@@ -234,8 +235,37 @@ def _shared_sync_all_docs(collection_name: str, local_path: str) -> list[dict]:
 def _shared_sync_invites_all() -> list[dict]:
     return _shared_sync_all_docs(_firebase_shared_sync_user_invites_collection_name(), ARQUIVO_SHARED_SYNC_USER_INVITES)
 
-def _shared_sync_links_all() -> list[dict]:
-    return _shared_sync_all_docs(_firebase_shared_sync_user_links_collection_name(), ARQUIVO_SHARED_SYNC_USER_LINKS)
+def _shared_sync_links_all(*, refresh: bool = False) -> list[dict]:
+    return _shared_sync_all_docs(
+        _firebase_shared_sync_user_links_collection_name(), ARQUIVO_SHARED_SYNC_USER_LINKS, refresh=refresh,
+    )
+
+def _shared_sync_restricted_links(sessao: dict) -> list[dict]:
+    username = _shared_sync_normalizar_username(sessao.get("username"))
+    client_id = _shared_sync_normalizar_client_id(sessao.get("client_id"))
+    try:
+        from google.cloud.firestore_v1.base_query import FieldFilter
+
+        db = _firebase_db()
+        if db is None:
+            raise RuntimeError("Firebase indisponível")
+        collection = db.collection(_firebase_shared_sync_user_links_collection_name())
+        links = {}
+        for side in ("source", "target"):
+            query = collection.where(filter=FieldFilter(f"{side}_username", "==", username))
+            query = query.where(filter=FieldFilter(f"{side}_client_id", "==", client_id))
+            for snapshot in query.stream(retry=None, timeout=_firebase_call_timeout_seconds()):
+                links[snapshot.id] = {**snapshot.to_dict(), "id": snapshot.id}
+        return list(links.values())
+    except firebase_user_session.FirebaseSessionError:
+        raise
+    except Exception as exc:
+        logger.warning("[SHARED-SYNC] Falha ao consultar vínculos no Firebase: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=503,
+            detail="Não foi possível consultar os vínculos no Firebase. Clique em Atualizar para tentar novamente.",
+        ) from None
+
 
 def _shared_sync_save_invite(item: dict) -> dict:
     return _shared_sync_save_doc(_firebase_shared_sync_user_invites_collection_name(), ARQUIVO_SHARED_SYNC_USER_INVITES, item)
@@ -283,6 +313,7 @@ __all__ = [
     "_shared_sync_all_docs",
     "_shared_sync_invites_all",
     "_shared_sync_links_all",
+    "_shared_sync_restricted_links",
     "_shared_sync_save_invite",
     "_shared_sync_delete_invite_doc",
     "_shared_sync_save_link",

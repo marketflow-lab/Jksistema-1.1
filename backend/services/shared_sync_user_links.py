@@ -29,6 +29,7 @@ from backend.schemas import (
     SharedSyncUserLinkRunRequest,
     SharedSyncUserLinkUpdateRequest,
 )
+from backend.services import firebase_user_session
 from backend.services.runtime_bridge import bind_runtime_globals
 from backend.services.shared_sync_common import *
 from backend.services.shared_sync_context import configure_shared_sync_context, get_tenant_id
@@ -181,6 +182,14 @@ def _shared_sync_merge_link_items(existing: dict, incoming: dict) -> dict:
     for key in ("source_username", "source_client_id", "source_name", "target_username", "target_client_id", "target_name", "created_at", "created_ts"):
         if not merged.get(key) and incoming.get(key):
             merged[key] = incoming.get(key)
+    mesma_origem = (
+        merged.get("source_username") == incoming.get("source_username")
+        and merged.get("source_client_id") == incoming.get("source_client_id")
+    )
+    if mesma_origem and incoming.get("message") and (
+        not merged.get("message") or _shared_sync_item_timestamp(incoming) >= _shared_sync_item_timestamp(merged)
+    ):
+        merged["message"] = incoming["message"]
     merged["active"] = bool(incoming.get("active", merged.get("active", True)))
     merged["source_is_admin"] = bool(merged.get("source_is_admin") or incoming.get("source_is_admin"))
     merged["source_keep_synced"] = bool(merged.get("source_keep_synced") or incoming.get("source_keep_synced"))
@@ -386,7 +395,7 @@ def _shared_sync_link_sync_status_public(item: dict, sessao: Optional[dict], sco
         "scopes": por_scope,
     }
 
-def _shared_sync_link_public(item: dict, sessao: Optional[dict] = None) -> dict:
+def _shared_sync_link_public(item: dict, sessao: Optional[dict] = None, *, read_only: bool = False) -> dict:
     scopes = _shared_sync_filtrar_scopes_entre_clientes(item.get("scopes") or [], item, sessao)
     source = sessao and _shared_sync_session_is_source(sessao, item)
     target = sessao and _shared_sync_session_is_target(sessao, item)
@@ -400,6 +409,7 @@ def _shared_sync_link_public(item: dict, sessao: Optional[dict] = None) -> dict:
         "target_username": item.get("target_username") or "",
         "target_client_id": item.get("target_client_id") or "",
         "target_name": item.get("target_name") or "",
+        "message": str(item.get("message") or "") if source or target else "",
         "scopes": scopes,
         "scope_labels": [SHARED_SYNC_SCOPES[scope].get("label") or scope for scope in scopes],
         "source_keep_synced": bool(item.get("source_keep_synced")),
@@ -409,37 +419,45 @@ def _shared_sync_link_public(item: dict, sessao: Optional[dict] = None) -> dict:
         "created_at": item.get("created_at") or "",
         "updated_at": item.get("updated_at") or "",
         "direction": "source" if source else "target" if target else "",
-        "can_push": bool((source or target) and item.get("active", True)),
-        "can_pull": bool((source or target) and item.get("active", True)),
-        "sync_status": _shared_sync_link_sync_status_public(item, sessao, scopes),
+        "can_push": bool(not read_only and (source or target) and item.get("active", True)),
+        "can_pull": bool(not read_only and (source or target) and item.get("active", True)),
+        "sync_status": (
+            {"scopes": {}, "pending_receive": 0}
+            if read_only else _shared_sync_link_sync_status_public(item, sessao, scopes)
+        ),
     }
 
 def _shared_sync_user_shares_for_session(sessao: dict) -> dict:
-    invites_por_par = {}
-    for item in _shared_sync_invites_all():
-        item = _shared_sync_marcar_admin_origem(item)
-        if str(item.get("status") or "").strip().lower() == "deleted":
-            continue
-        if _shared_sync_session_is_source(sessao, item) or _shared_sync_session_is_target(sessao, item):
-            status = str(item.get("status") or "pending")
-            key = (*_shared_sync_item_pair_key(item), status)
-            atual = invites_por_par.get(key)
-            if not atual or _shared_sync_item_timestamp(item) >= _shared_sync_item_timestamp(atual):
-                invites_por_par[key] = item
+    restricted = firebase_user_session.current() is not None
     links_por_par = {}
-    for item in _shared_sync_links_all():
-        item = _shared_sync_marcar_admin_origem(item)
+    links_disponiveis = _shared_sync_restricted_links(sessao) if restricted else _shared_sync_links_all(refresh=True)
+    for item in links_disponiveis:
         if _shared_sync_session_is_source(sessao, item) or _shared_sync_session_is_target(sessao, item):
+            if not restricted:
+                item = _shared_sync_marcar_admin_origem(item)
             key = _shared_sync_item_pair_key(item)
             atual = links_por_par.get(key)
             links_por_par[key] = _shared_sync_merge_link_items(atual, item) if atual else item
+
+    invites_por_par = {}
+    if not restricted:
+        for item in _shared_sync_invites_all():
+            status = str(item.get("status") or "pending")
+            if status.strip().lower() == "deleted":
+                continue
+            if _shared_sync_session_is_source(sessao, item) or _shared_sync_session_is_target(sessao, item):
+                key = (*_shared_sync_item_pair_key(item), status)
+                atual = invites_por_par.get(key)
+                if not atual or _shared_sync_item_timestamp(item) >= _shared_sync_item_timestamp(atual):
+                    invites_por_par[key] = _shared_sync_marcar_admin_origem(item)
     invites = [_shared_sync_invite_public(item, sessao) for item in invites_por_par.values()]
-    links = [_shared_sync_link_public(item, sessao) for item in links_por_par.values()]
+    links = [_shared_sync_link_public(item, sessao, read_only=restricted) for item in links_por_par.values()]
     invites.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
     links.sort(key=lambda item: str(item.get("updated_at") or item.get("created_at") or ""), reverse=True)
     return {
         "success": True,
         "backend": "firebase" if _firebase_deve_usar() else "local",
+        "restricted": restricted,
         "scopes": {scope: _shared_sync_scope_public(scope) for scope in SHARED_SYNC_SCOPES},
         "invites": invites,
         "links": links,
