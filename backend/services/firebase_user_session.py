@@ -230,6 +230,20 @@ class UserFirestoreClient(Client):
             self._firestore_api_internal = api
         return self._firestore_api_internal
 
+    def read_shared_sync_chunk(self, collection: str, document_id: str, *, timeout: float) -> str | None:
+        # A unary GetDocument still uses the user's token and Rules. It avoids BatchGet's
+        # incremental JSON parser, which otherwise copies each large chunk one character at a time.
+        name = f"{self._database_string}/documents/{collection}/{document_id}"
+        try:
+            result = self._firestore_api.get_document(
+                request={"name": name, "mask": {"field_paths": ["data"]}},
+                retry=None, timeout=timeout,
+            )
+        except NotFound:
+            return None
+        encoded = result.fields.get("data")
+        return encoded.string_value if encoded is not None else ""
+
 
 class FirebaseUserSession:
     def __init__(self, identity, access=None):

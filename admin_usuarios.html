@@ -1335,6 +1335,13 @@
         return extrair(payload) || fallback;
     }
 
+    function erroRespostaSincronizacao(resp, data, mensagemPadrao) {
+        const erro = new Error(mensagemErroSincronizacao(data, mensagemPadrao));
+        erro.status = resp.status;
+        erro.code = data?.detail?.code || data?.code;
+        return erro;
+    }
+
     function setMachineSyncStatus(msg, erro) {
         const box = document.getElementById('machineSyncActionStatus');
         if (box) {
@@ -2431,6 +2438,10 @@
         }).join('');
     }
 
+    function podeImportarVinculoRecebido(link) {
+        return link?.direction === 'target' && link.active === true && link.can_pull === true;
+    }
+
     function renderVinculosCompartilhamentoUsuario(payload) {
         const el = document.getElementById('userShareLinks');
         if (!el) return;
@@ -2440,7 +2451,9 @@
             return;
         }
         const restrito = compartilhamentoUsuariosRestrito;
-        const linhas = links.slice(0, 12).map(link => {
+        const linksVisiveis = links.slice(0, 12);
+        const mostrarAcoes = !restrito || linksVisiveis.some(podeImportarVinculoRecebido);
+        const linhas = linksVisiveis.map(link => {
             const souOrigem = link.direction === 'source';
             const pessoa = souOrigem
                 ? `${link.target_client_id} - ${link.target_name || link.target_username}`
@@ -2448,19 +2461,23 @@
             const direcao = souOrigem ? 'Enviado para' : 'Recebido de';
             const dados = (link.scope_labels || []).join(', ');
             const id = escaparHtml(link.id);
-            const acoes = restrito ? '' : `
+            const sincronizacao = restrito ? '' : `
                 <td>
                     <span class="share-status-pill ok">Manual</span>
                     <div class="muted-line">Qualquer participante com permissão pode enviar ou importar manualmente.</div>
                 </td>
+            `;
+            const podeImportar = restrito ? podeImportarVinculoRecebido(link) : link.can_pull;
+            const controleFirebase = restrito ? '' : 'disabled data-firebase-sync-action';
+            const acoes = mostrarAcoes ? `
                 <td>
                     <div class="share-row-actions">
-                        ${link.can_push ? `<button class="btn-success" disabled data-firebase-sync-action data-link-id="${id}" onclick="enviarVinculoCompartilhamentoUsuario(this.dataset.linkId)">Enviar agora</button>` : ''}
-                        ${link.can_pull ? `<button class="btn-warning" disabled data-firebase-sync-action data-link-id="${id}" onclick="receberVinculoCompartilhamentoUsuario(this.dataset.linkId)">Importar agora</button>` : ''}
-                        <button class="btn-muted" data-link-id="${id}" onclick="pausarVinculoCompartilhamentoUsuario(this.dataset.linkId)">Pausar</button>
+                        ${!restrito && link.can_push ? `<button class="btn-success" disabled data-firebase-sync-action data-link-id="${id}" onclick="enviarVinculoCompartilhamentoUsuario(this.dataset.linkId)">Enviar agora</button>` : ''}
+                        ${podeImportar ? `<button class="btn-warning" ${controleFirebase} data-link-id="${id}" onclick="receberVinculoCompartilhamentoUsuario(this.dataset.linkId)">Importar agora</button>` : ''}
+                        ${!restrito ? `<button class="btn-muted" data-link-id="${id}" onclick="pausarVinculoCompartilhamentoUsuario(this.dataset.linkId)">Pausar</button>` : ''}
                     </div>
                 </td>
-            `;
+            ` : '';
             return `
                 <tr>
                     <td>
@@ -2469,18 +2486,20 @@
                         ${link.message ? `<div class="muted-line user-share-link-message">${escaparHtml(link.message)}</div>` : ''}
                     </td>
                     <td title="${escaparHtml(dados)}">${escaparHtml(dados)}</td>
+                    ${sincronizacao}
                     ${acoes}
                 </tr>
             `;
         }).join('');
         el.innerHTML = `
             <div class="user-share-links-scroll">
-                <table class="user-share-links-table${restrito ? ' is-readonly' : ''}">
+                <table class="user-share-links-table${mostrarAcoes ? '' : ' is-readonly'}">
                     <thead>
                         <tr>
                             <th>Usuário</th>
                             <th>Dados</th>
-                            ${restrito ? '' : '<th>Sincronização</th><th>Ações</th>'}
+                            ${restrito ? '' : '<th>Sincronização</th>'}
+                            ${mostrarAcoes ? '<th>Ações</th>' : ''}
                         </tr>
                     </thead>
                     <tbody>${linhas}</tbody>
@@ -2500,7 +2519,9 @@
         const summary = document.getElementById('userShareSummary');
         if (summary) {
             const links = Array.isArray(payload && payload.links) ? payload.links : [];
-            const modo = compartilhamentoUsuariosRestrito ? 'somente consulta' : 'sincronização somente manual';
+            const modo = compartilhamentoUsuariosRestrito
+                ? (links.some(podeImportarVinculoRecebido) ? 'importação manual' : 'somente consulta')
+                : 'sincronização somente manual';
             summary.textContent = `${links.length} vínculo(s) | ${modo}`;
         }
         if (!compartilhamentoUsuariosRestrito) renderEscoposCompartilhamentoUsuario(payload);
@@ -3125,7 +3146,7 @@
             if (previaMaquinas && (resp.status === 400 || resp.status === 403) && sincronizacaoMaquinasCache) {
                 sincronizacaoMaquinasCache.config = null;
             }
-            throw new Error(mensagemErroSincronizacao(data, 'Não foi possível gerar a prévia.'));
+            throw erroRespostaSincronizacao(resp, data, 'Não foi possível gerar a prévia.');
         }
         if (previaMaquinas && scopes.some(scope => !Object.hasOwn(data.scopes || {}, scope))) {
             if (sincronizacaoMaquinasCache) sincronizacaoMaquinasCache.config = null;
@@ -3437,7 +3458,18 @@
     }
 
     async function executarVinculoCompartilhamentoUsuario(linkId, direcao) {
-        if (!sincronizacaoFirebasePronta()) {
+        const cache = compartilhamentoUsuariosCache;
+        const restrito = cache?.restricted === true;
+        const link = (Array.isArray(cache?.links) ? cache.links : [])
+            .find(item => String(item?.id || '') === String(linkId || ''));
+        const escopos = restrito ? link?.import_scopes : link?.scopes;
+        const scopes = Array.isArray(escopos) ? escopos : [];
+        if (restrito) {
+            if (direcao !== 'pull' || !podeImportarVinculoRecebido(link) || !scopes.length) {
+                setUserShareStatus('A sua sessão não permite esta operação no vínculo.', true);
+                return;
+            }
+        } else if (!sincronizacaoFirebasePronta()) {
             setUserShareStatus('Configure e ative o Firebase nesta máquina antes de enviar ou importar dados entre usuários.', true);
             atualizarInterfaceProvisionamentoFirebase();
             return;
@@ -3446,9 +3478,6 @@
         const nomeProcesso = direcao === 'push' ? 'Envio do vínculo' : 'Recebimento do vínculo';
         setUserShareProcesso(nomeProcesso, 0, direcao === 'push' ? 'Preparando novidades locais.' : 'Buscando novidades remotas.');
         try {
-            const link = (Array.isArray(compartilhamentoUsuariosCache?.links) ? compartilhamentoUsuariosCache.links : [])
-                .find(item => String(item?.id || '') === String(linkId || ''));
-            const scopes = Array.isArray(link?.scopes) ? link.scopes : [];
             const operationId = await criarPreviaSincronizacaoManual(
                 '/api/shared-sync/user-shares/links/' + encodeURIComponent(linkId) + '/preview',
                 direcao,
@@ -3460,19 +3489,27 @@
             }
             setUserShareProcesso(nomeProcesso, 30, direcao === 'push' ? 'Enviando pacote.' : 'Importando pacote.');
             const body = { machine_id: machineIdAtual(), operation_id: operationId };
+            if (restrito) body.scopes = scopes;
             const resp = await fetch('/api/shared-sync/user-shares/links/' + encodeURIComponent(linkId) + '/' + endpoint, {
                 method: 'POST',
                 headers: obterAuthHeaders({ 'Content-Type': 'application/json' }),
                 body: JSON.stringify(body)
             });
             const data = await resp.json().catch(() => ({}));
-            if (!resp.ok || data.success === false) throw new Error(mensagemErroSincronizacao(data, 'Erro ao sincronizar vínculo.'));
+            if (!resp.ok || data.success === false) throw erroRespostaSincronizacao(resp, data, 'Erro ao sincronizar vínculo.');
             setUserShareProcesso(nomeProcesso, 75, 'Atualizando tela e caches.');
             if (direcao === 'pull') await atualizarCacheHistoricoFavoritosSincronizado(data.results);
             await carregarCompartilhamentoEntreUsuarios();
             setUserShareProcesso(nomeProcesso, 100, (direcao === 'push' ? 'Novidades enviadas. ' : 'Novidades recebidas. ') + resumoResultadosSync(data.results));
         } catch (error) {
-            setUserShareProcesso(nomeProcesso, 100, error.message || 'Erro ao sincronizar vínculo.', true);
+            const mensagem = error.message || 'Erro ao sincronizar vínculo.';
+            if (restrito && direcao === 'pull' && error.status === 404 && error.code === 'shared_sync_link_waiting_upload') {
+                userShareProcessoAtual = null;
+                setUserShareStatus(mensagem, false);
+                atualizarBalaoStatusCompartilhamento(cache);
+                return;
+            }
+            setUserShareProcesso(nomeProcesso, 100, mensagem, true);
         }
     }
 

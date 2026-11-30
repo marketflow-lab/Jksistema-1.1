@@ -178,6 +178,159 @@ def test_link_writes_and_reads_with_an_expired_grant_are_denied(api):
     assert _query_links(base, auth, target_username="ana", target_client_id="empresa-a").status_code == 403
 
 
+@pytest.fixture
+def received_delivery(api):
+    call, _, grant, _, auth, _ = api
+    pair = {"source_username": "bia", "source_client_id": "empresa-b",
+            "target_username": "ana", "target_client_id": "empresa-a"}
+    scope = "cadastro"
+    pointer = resource_hash("shared-sync-user-pair", "empresa-b", "bia", "empresa-a", "ana", scope)
+    snap = pointer + "__" + "8" * 32
+    link = {"active": True, "scopes": [scope], **pair}
+    link_id = resource_hash("shared-sync-link", "empresa-a", "ana", "empresa-b", "bia")
+    receiver = {**pair, "link_id": link_id, "scope": scope, "pointer_id": pointer,
+                "fernet_key": "synthetic-emulator-only"}
+    meta = {**pair, "link_id": receiver["link_id"], "scope": scope, "pointer_id": pointer,
+            "client_id": "empresa-b", "schema": 2, "encrypted": True, "visibility": "user-share",
+            "id": pointer, "snapshot_id": snap, "chunk_count": 1, "sync_direction": "source_to_target"}
+    complete = {**meta, "id": snap, "status": "complete"}
+    chunk = {"scope": scope, "pointer_id": pointer, "client_id": "empresa-b",
+             "bundle_id": snap, "index": 0, "data": "synthetic"}
+    source = {"cliente": "empresa-b", "ativo": True, "permissoes": {"cadastro": True}}
+    docs = {
+        "user": ("jk_sistema_usuarios/bia", source),
+        "link": ("jk_sistema_shared_sync_user_links/" + link_id, link),
+        "receiver": ("jk_sistema_shared_sync_user_receivers/" + pointer, receiver),
+        "pointer": ("jk_sistema_shared_sync/" + pointer, meta),
+        "snapshot": ("jk_sistema_shared_sync/" + snap, complete),
+        "chunk": ("jk_sistema_shared_sync_chunks/" + snap + "_00000", chunk),
+    }
+    for path, doc in docs.values():
+        assert call("PATCH", path, doc).ok
+    return call, grant, auth, docs
+
+
+def test_only_nominal_recipient_gets_key_and_complete_published_bundle(received_delivery):
+    call, grant, auth, docs = received_delivery
+    for name in ("receiver", "pointer", "snapshot", "chunk"):
+        path, data = docs[name]
+        result = call("GET", path, auth=auth)
+        assert result.ok, (name, result.text)
+        assert call("PATCH", path, data, auth).status_code == 403
+        assert call("DELETE", path, auth=auth).status_code == 403
+        assert call("GET", path.rsplit("/", 1)[0], auth=auth).status_code == 403
+
+    pointer_path, meta = docs["pointer"]
+    authority = pointer_path + "__v2_authority"
+    assert call("GET", authority, auth=auth).status_code == 404
+    assert call("PATCH", authority, meta).ok
+    assert call("GET", authority, auth=auth).ok
+    assert call("DELETE", pointer_path).ok
+    assert call("GET", pointer_path, auth=auth).status_code == 404
+    assert call("GET", pointer_path + "__" + "9" * 32, auth=auth).status_code == 403
+    assert call("GET", "jk_sistema_shared_sync/" + "f" * 64 + "__v2_authority", auth=auth).status_code == 403
+
+    receiver_path, receiver = docs["receiver"]
+    own = grant["scope_pointers"]["cadastro"]
+    wrong = receiver_path.rsplit("/", 1)[0] + "/" + own
+    assert call("PATCH", wrong, {**receiver, "pointer_id": own}).ok
+    assert call("GET", wrong, auth=auth).status_code == 403
+
+
+def test_restricted_client_downloads_and_decrypts_received_zip_through_rules(received_delivery, monkeypatch):
+    import hashlib
+    import io
+    import logging
+    import zipfile
+    from types import SimpleNamespace
+    from google.api_core.exceptions import Forbidden
+    from google.cloud.firestore_v1.services.firestore.transports.rest import FirestoreRestTransport
+    from google.oauth2.credentials import Credentials
+    from backend.services import firebase_user_session, shared_sync, shared_sync_config, shared_sync_remote as remote
+
+    call, _, auth, docs = received_delivery
+    path, meta = docs["pointer"]
+    pointer = meta["pointer_id"]
+    with io.BytesIO() as buffer:
+        with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_STORED) as archive:
+            archive.writestr("files/cadastro_produtos.csv", b"sku-demo,1\n" * 50_000)
+        bundle = buffer.getvalue()
+    secret = b"synthetic sender secret"
+    encrypted = remote._shared_sync_encrypt_bundle(pointer, bundle, secret)
+    receiver = remote._shared_sync_user_receiver_document(pointer, meta, meta["scope"])
+    assert receiver
+    receiver["fernet_key"] = remote._shared_sync_fernet_key(pointer, secret).decode("ascii")
+    assert call("PATCH", docs["receiver"][0], receiver).ok
+
+    chunk_bytes = remote.SHARED_SYNC_CHUNK_CHARS // 4 * 3
+    chunks = [encrypted[start:start + chunk_bytes] for start in range(0, len(encrypted), chunk_bytes)]
+    assert len(chunks) > 1
+    meta = {**meta, "bundle_sha256": hashlib.sha256(encrypted).hexdigest(),
+            "bundle_bytes": len(encrypted), "chunk_count": len(chunks)}
+    assert call("PATCH", path, meta).ok
+    assert call("PATCH", docs["snapshot"][0], {**meta, "status": "complete", "id": meta["snapshot_id"]}).ok
+    for index, part in enumerate(chunks):
+        data = {**docs["chunk"][1], "index": index, "data": base64.b64encode(part).decode("ascii")}
+        assert call("PATCH", f"jk_sistema_shared_sync_chunks/{meta['snapshot_id']}_{index:05d}", data).ok
+
+    monkeypatch.delenv("FIRESTORE_EMULATOR_HOST")
+    monkeypatch.setattr(firebase_user_session, "FirestoreRestTransport",
+        lambda **kwargs: FirestoreRestTransport(host=f"http://{HOST}", **kwargs))
+    db = firebase_user_session.UserFirestoreClient(project=PROJECT, credentials=Credentials(token=auth))
+    with pytest.raises(Forbidden):
+        db.collection("jk_sistema_usuarios").document("ana").get(retry=None, timeout=10)
+    identity = SimpleNamespace(identity={"username": "ana", "client_id": "empresa-a", "machine_id": "pc:a"})
+    monkeypatch.setattr(firebase_user_session, "current", lambda *args, **kwargs: identity)
+    monkeypatch.setattr(remote, "_firebase_db", lambda: db, raising=False)
+    monkeypatch.setattr(remote, "_firebase_deve_usar", lambda: True, raising=False)
+    monkeypatch.setattr(shared_sync_config, "_env_texto", lambda *args: "", raising=False)
+    monkeypatch.setattr(remote, "_firebase_call_timeout_seconds", lambda: 10, raising=False)
+    monkeypatch.setattr(remote, "logger", logging.getLogger(__name__), raising=False)
+    monkeypatch.setattr(remote, "_shared_sync_encryption_secret", lambda: pytest.fail("Recipient used sender secret"))
+
+    restored, public_meta = remote._shared_sync_obter_bundle_por_id(pointer)
+    assert restored == bundle
+    assert "fernet_key" not in public_meta
+    previous = remote._shared_sync_remote_meta_by_id(meta["snapshot_id"], strict=True)
+    assert previous["status"] == "complete" and previous["id"] == meta["snapshot_id"]
+
+
+def test_receiver_proof_revocation_applies_to_key_metadata_and_chunks(received_delivery):
+    call, _, auth, docs = received_delivery
+    for entity, changed in (
+        ("link", {"active": False}), ("link", {"target_client_id": "empresa-c"}),
+        ("link", {"source_client_id": "empresa-c"}), ("link", {"scopes": []}),
+        ("receiver", {"target_username": "carla"}), ("receiver", {"target_client_id": "empresa-c"}),
+        ("receiver", {"scope": "vendas"}), ("user", {"ativo": False}),
+        ("user", {"cliente": "empresa-c"}), ("user", {"permissoes": {"favoritos": True}}),
+    ):
+        path, original = docs[entity]
+        assert call("PATCH", path, {**original, **changed}).ok
+        for name in ("receiver", "pointer", "chunk"):
+            assert call("GET", docs[name][0], auth=auth).status_code == 403, (entity, changed, name)
+        assert call("PATCH", path, original).ok
+
+
+def test_delivery_metadata_and_chunks_must_match_the_same_immutable_snapshot(received_delivery):
+    call, _, auth, docs = received_delivery
+    for name, changed in (
+        ("snapshot", {"status": "pending"}), ("snapshot", {"link_id": "other"}),
+        ("snapshot", {"schema": 1}), ("snapshot", {"encrypted": False}),
+        ("snapshot", {"visibility": "machine-sync"}), ("snapshot", {"source_username": "carla"}),
+        ("snapshot", {"target_client_id": "empresa-c"}), ("snapshot", {"sync_direction": "target_to_source"}),
+        ("snapshot", {"snapshot_id": "a" * 64 + "__" + "1" * 32}),
+        ("chunk", {"client_id": "empresa-c"}), ("chunk", {"scope": "vendas"}),
+        ("chunk", {"index": 1}), ("chunk", {"bundle_id": "a" * 64 + "__" + "1" * 32}),
+    ):
+        path, original = docs[name]
+        assert call("PATCH", path, {**original, **changed}).ok
+        assert call("GET", docs["chunk"][0], auth=auth).status_code == 403, (name, changed)
+        assert call("PATCH", path, original).ok
+    path, original = docs["pointer"]
+    assert call("PATCH", path, {**original, "visibility": "machine-sync"}).ok
+    assert call("GET", path, auth=auth).status_code == 403
+
+
 def test_own_snapshot_chunks_and_transaction_but_no_other_scope_or_user(api):
     call, user, grant, grant_id, auth, base = api
     pointer = grant["scope_pointers"]["cadastro"]
@@ -283,6 +436,7 @@ def test_real_shared_sync_helpers_roundtrip_and_cas_through_rest_sdk(api, monkey
     monkeypatch.setattr(remote, "_shared_sync_keyring_key_for_pull", keys._shared_sync_keyring_key_for_pull)
     monkeypatch.setattr(remote, "_shared_sync_state_update", lambda *a, **kw: None)
     monkeypatch.setattr(remote, "_shared_sync_state_snapshot_id", lambda *a, **kw: "")
+    monkeypatch.setattr(remote, "_shared_sync_state_snapshot_hash", lambda *a, **kw: "")
 
     scope = "lojas_integracoes"
     pointer = grant["scope_pointers"][scope]

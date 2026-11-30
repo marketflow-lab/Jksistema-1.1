@@ -395,10 +395,22 @@ def _shared_sync_link_sync_status_public(item: dict, sessao: Optional[dict], sco
         "scopes": por_scope,
     }
 
-def _shared_sync_link_public(item: dict, sessao: Optional[dict] = None, *, read_only: bool = False) -> dict:
+def _shared_sync_restricted_import_scopes(sessao: dict, link: dict) -> list[str]:
+    if not link.get("active", True) or not _shared_sync_session_is_target(sessao, link):
+        return []
+    # The user's own grant lists normal module permissions, without admin shortcuts.
+    permission_session = {**sessao, "is_admin": False}
+    return [
+        scope for scope in _shared_sync_filtrar_scopes_entre_clientes(link.get("scopes") or [], link, sessao)
+        if _shared_sync_machine_scope_allowed(scope, permission_session)
+    ]
+
+
+def _shared_sync_link_public(item: dict, sessao: Optional[dict] = None, *, restricted: bool = False) -> dict:
     scopes = _shared_sync_filtrar_scopes_entre_clientes(item.get("scopes") or [], item, sessao)
     source = sessao and _shared_sync_session_is_source(sessao, item)
     target = sessao and _shared_sync_session_is_target(sessao, item)
+    import_scopes = _shared_sync_restricted_import_scopes(sessao, item) if restricted and sessao else []
     return {
         "id": item.get("id"),
         "invite_id": item.get("invite_id") or "",
@@ -419,11 +431,12 @@ def _shared_sync_link_public(item: dict, sessao: Optional[dict] = None, *, read_
         "created_at": item.get("created_at") or "",
         "updated_at": item.get("updated_at") or "",
         "direction": "source" if source else "target" if target else "",
-        "can_push": bool(not read_only and (source or target) and item.get("active", True)),
-        "can_pull": bool(not read_only and (source or target) and item.get("active", True)),
+        "can_push": bool(not restricted and (source or target) and item.get("active", True)),
+        "can_pull": bool(import_scopes if restricted else (source or target) and item.get("active", True)),
+        "import_scopes": import_scopes if restricted else scopes,
         "sync_status": (
             {"scopes": {}, "pending_receive": 0}
-            if read_only else _shared_sync_link_sync_status_public(item, sessao, scopes)
+            if restricted else _shared_sync_link_sync_status_public(item, sessao, scopes)
         ),
     }
 
@@ -451,7 +464,7 @@ def _shared_sync_user_shares_for_session(sessao: dict) -> dict:
                 if not atual or _shared_sync_item_timestamp(item) >= _shared_sync_item_timestamp(atual):
                     invites_por_par[key] = _shared_sync_marcar_admin_origem(item)
     invites = [_shared_sync_invite_public(item, sessao) for item in invites_por_par.values()]
-    links = [_shared_sync_link_public(item, sessao, read_only=restricted) for item in links_por_par.values()]
+    links = [_shared_sync_link_public(item, sessao, restricted=restricted) for item in links_por_par.values()]
     invites.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
     links.sort(key=lambda item: str(item.get("updated_at") or item.get("created_at") or ""), reverse=True)
     return {
@@ -496,6 +509,7 @@ __all__ = [
     "_shared_sync_filtrar_scopes_entre_clientes",
     "_shared_sync_invite_public",
     "_shared_sync_link_sync_status_public",
+    "_shared_sync_restricted_import_scopes",
     "_shared_sync_link_public",
     "_shared_sync_user_shares_for_session",
     "_shared_sync_link_bundle_id",
