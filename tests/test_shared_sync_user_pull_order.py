@@ -83,7 +83,7 @@ def new_machine(tmp_path, monkeypatch):
     monkeypatch.setattr(endpoints, "_shared_sync_session", lambda *a: session)
     monkeypatch.setattr(endpoints, "_shared_sync_get_link", lambda _: link)
     monkeypatch.setattr(endpoints, "_carregar_permissoes_usuario", lambda user, client: permissions.get(user, {}) , raising=False)
-    monkeypatch.setattr(endpoints, "_shared_sync_link_public", lambda item, sessao: {"id": item["id"]})
+    monkeypatch.setattr(endpoints, "_shared_sync_link_public", lambda item, _sessao, *, restricted=False: {"id": item["id"]})
     monkeypatch.setattr(operations, "_OPERATIONS", {})
     for module in (operations, endpoints, pairs):
         monkeypatch.setattr(module, "_shared_sync_remote_meta_by_id", lambda key: metas.get(key))
