@@ -14,8 +14,10 @@ const DETAIL_RETRY_BLOCKS = new Set([
     'catalogue_proof_missing', 'seller_not_confirmed', 'legacy_seller_not_confirmed', AVANT_ATTEMPTS_EXHAUSTED
 ]);
 const AVANT_DETAIL_UNCONFIRMED = 'avant_detail_unconfirmed';
+const CHROME_CLEANUP_PENDING = 'research_chrome_cleanup_pending';
 const AVANT_DETAIL_FAILURES = Object.freeze({
     navigation_failed: 'Não foi possível abrir o anúncio.',
+    chrome_cleanup_pending: 'O Chrome ainda está fechando a aba anterior.',
     page_changed: 'A página mudou durante a consulta do anúncio.',
     offer_identity_mismatch: 'A página ou o painel corresponde a outro anúncio.',
     avant_detail_timeout: 'O prazo de espera pelos dados do Avant Pro terminou.'
@@ -89,6 +91,10 @@ const MARKETPLACE_STAGES = {
 
 function isMarketplaceAccessPause(error) {
     return error?.code === 'marketplace_http_403' || error?.code === 'marketplace_http_429';
+}
+
+function isResearchNavigationPause(error) {
+    return isMarketplaceAccessPause(error) || error?.code === CHROME_CLEANUP_PENDING;
 }
 
 function publicMarketplacePage(value) {
@@ -969,7 +975,7 @@ class PesquisaMercadoRunner {
                 return result;
             } catch (err) {
                 if (err.waitingLogin || err.status === 401 || err.status === 403) this.loginBrowser = browser;
-                if (err.name === 'AbortError' || err.code === AVANT_DETAIL_UNCONFIRMED || isMarketplaceAccessPause(err)
+                if (err.name === 'AbortError' || err.code === AVANT_DETAIL_UNCONFIRMED || isResearchNavigationPause(err)
                     || err.code === 'research_browser_closed' || err.waitingLogin || err.categoryScopeMismatch || err.categoryUnavailable
                     || err.status === 401 || err.status === 403 || err.status === 404) throw err;
                 last = err;
@@ -1329,7 +1335,7 @@ class PesquisaMercadoRunner {
             try { page = await this.read(url, 'category-route', key, expectedChild); }
             catch (failure) {
                 if (failure.name === 'AbortError' || failure.waitingLogin || failure.avantSessionRejected
-                    || failure.code === 'research_browser_closed' || [401, 403, 429].includes(failure.status)) throw failure;
+                    || failure.code === 'research_browser_closed' || isResearchNavigationPause(failure) || [401, 403, 429].includes(failure.status)) throw failure;
                 error = failure;
             }
             if (this.provenGroupRoute(key, url, page, expectedChild)
@@ -2062,6 +2068,7 @@ class PesquisaMercadoRunner {
         } catch (error) {
             this.check(signal);
             if (isMarketplaceAccessPause(error) || error.waitingLogin || error.avantSessionRejected || error.status === 401 || error.status === 403) throw error;
+            if (error.code === CHROME_CLEANUP_PENDING) throw unconfirmedDetail('chrome_cleanup_pending');
             if (retryExpired) throw unconfirmedDetail('avant_detail_timeout');
             if (error.code === AVANT_DETAIL_UNCONFIRMED) throw error;
             if (requiresAvantData || waitedForData) {
@@ -2412,7 +2419,7 @@ class PesquisaMercadoRunner {
                 if (result.incomplete) this.checkpoint.salesRecoveryPending = true;
             } catch (error) {
                 this.check();
-                if (error.code === AVANT_DETAIL_UNCONFIRMED || isMarketplaceAccessPause(error) || error.waitingLogin
+                if (error.code === AVANT_DETAIL_UNCONFIRMED || isResearchNavigationPause(error) || error.waitingLogin
                     || error.avantSessionRejected || error.status === 401 || error.status === 403) throw error;
                 this.checkpoint.salesRecoveryPending = true;
                 this.incomplete('Alguns vendedores salvos continuam com vendas ou medias pendentes de consulta.');
@@ -2650,7 +2657,7 @@ class PesquisaMercadoRunner {
                     if (preserved && preserved.categoryKey === category.key && preserved.seed) {
                         try { await this.processSeed(preserved.seed, true); }
                         catch (error) {
-                            if (error.code === AVANT_DETAIL_UNCONFIRMED || isMarketplaceAccessPause(error) || error.waitingLogin
+                            if (error.code === AVANT_DETAIL_UNCONFIRMED || isResearchNavigationPause(error) || error.waitingLogin
                                 || error.avantSessionRejected || error.name === 'AbortError' || error.status === 401 || error.status === 403) throw error;
                             this.incomplete('A coleta interrompida foi preservada e continua pendente.');
                         }
@@ -2691,7 +2698,7 @@ class PesquisaMercadoRunner {
                         this.job.counters.pages = Number(this.job.counters.pages || 0) + 1;
                         await this.save();
                     } catch (err) {
-                        if (isMarketplaceAccessPause(err) || err.avantSessionRejected || err.waitingLogin || err.name === 'AbortError' || err.status === 401 || err.status === 403) throw err;
+                        if (isResearchNavigationPause(err) || err.avantSessionRejected || err.waitingLogin || err.name === 'AbortError' || err.status === 401 || err.status === 403) throw err;
                         const failure = categoryFailure(err, err.navigationDependencyKey ? 'navigation' : 'category');
                         this.incomplete(failure.motivo, failure);
                         if (err.sharedCategoryFailure) throw err;
@@ -2706,7 +2713,7 @@ class PesquisaMercadoRunner {
                         const seed = current.anuncios[current.index];
                         try { await this.processSeed(seed); }
                         catch (err) {
-                            if (this.salesRecoveryDeferred || err.code === AVANT_DETAIL_UNCONFIRMED || isMarketplaceAccessPause(err)
+                            if (this.salesRecoveryDeferred || err.code === AVANT_DETAIL_UNCONFIRMED || isResearchNavigationPause(err)
                                 || err.avantSessionRejected || err.waitingLogin || err.name === 'AbortError' || err.status === 401 || err.status === 403) throw err;
                             this.incomplete('Um anuncio ou vendedor nao pode ser consultado; a pesquisa continuara.');
                             this.checkpoint.discoveredSeed = { key: String(seed.id || canonicalUrl(seed.url)),
@@ -2732,7 +2739,7 @@ class PesquisaMercadoRunner {
                             await this.save();
                             continue;
                         } catch (err) {
-                            if (isMarketplaceAccessPause(err) || err.avantSessionRejected || err.waitingLogin || err.name === 'AbortError' || err.status === 401 || err.status === 403) throw err;
+                            if (isResearchNavigationPause(err) || err.avantSessionRejected || err.waitingLogin || err.name === 'AbortError' || err.status === 401 || err.status === 403) throw err;
                             this.incomplete('Nao foi possivel reabrir a categoria; os anuncios ja consultados foram preservados.');
                             break;
                         }
@@ -2758,7 +2765,7 @@ class PesquisaMercadoRunner {
                         this.job.counters.pages = Number(this.job.counters.pages || 0) + 1;
                         await this.save();
                     } catch (err) {
-                        if (isMarketplaceAccessPause(err) || err.avantSessionRejected || err.waitingLogin || err.name === 'AbortError' || err.status === 401 || err.status === 403) throw err;
+                        if (isResearchNavigationPause(err) || err.avantSessionRejected || err.waitingLogin || err.name === 'AbortError' || err.status === 401 || err.status === 403) throw err;
                         const failure = categoryFailure({ ...err, code: err.code || 'category_pagination_failed' }, 'pagination');
                         this.incomplete(failure.motivo, failure);
                         break;
@@ -2787,7 +2794,7 @@ class PesquisaMercadoRunner {
                 research_chrome_manual_open: 'Feche a janela do Chrome dedicada ao login e clique em Retomar.'
             };
             const marketplacePaused = isMarketplaceAccessPause(err);
-            const browserPaused = ['research_browser_closed', 'research_chrome_manual_open'].includes(err.code);
+            const browserPaused = ['research_browser_closed', 'research_chrome_manual_open', CHROME_CLEANUP_PENDING].includes(err.code);
             const detailPaused = err.code === AVANT_DETAIL_UNCONFIRMED;
             this.job.status = this.stopStatus || (marketplacePaused || browserPaused || detailPaused ? 'paused'
                 : err.waitingLogin || err.status === 401 || err.status === 403 ? 'waiting_login' : 'failed');
@@ -2796,7 +2803,8 @@ class PesquisaMercadoRunner {
                 if (err.status === 403 && err.publicUrl) this.checkpoint.marketplaceAccess.url = err.publicUrl;
             }
             if (!this.stopStatus) {
-                const browserMessage = marketplacePaused || detailPaused ? err.message : Object.hasOwn(browserMessages, err.code) ? browserMessages[err.code] : '';
+                const browserMessage = marketplacePaused || detailPaused || err.code === CHROME_CLEANUP_PENDING
+                    ? err.message : Object.hasOwn(browserMessages, err.code) ? browserMessages[err.code] : '';
                 this.setProgress(this.job.status, browserMessage || (err.waitingLogin ? err.message
                     : this.job.status === 'waiting_login' ? 'Atualize o login e clique em Retomar.' : 'Pesquisa interrompida; o progresso foi preservado.'));
             }
@@ -2854,7 +2862,7 @@ class PesquisaMercadoRunner {
                     || seed.category_key !== category.key || !allowedUrl(seed.url)) throw new Error('A fila preservada da pesquisa esta incompleta.');
                 try { await this.processSeed(seed, true); }
                 catch (error) {
-                    if (error.code === AVANT_DETAIL_UNCONFIRMED || isMarketplaceAccessPause(error) || error.waitingLogin
+                    if (error.code === AVANT_DETAIL_UNCONFIRMED || isResearchNavigationPause(error) || error.waitingLogin
                         || error.avantSessionRejected || error.name === 'AbortError' || error.status === 401 || error.status === 403) throw error;
                     this.incomplete('Um anuncio ou vendedor nao pode ser consultado; a pesquisa continuara.');
                 }

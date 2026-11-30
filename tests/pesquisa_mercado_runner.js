@@ -210,6 +210,49 @@ async function pauseAndResume() {
     assert.strictEqual(collections, 2);
 }
 
+function pendingChromeCleanup() {
+    return Object.assign(new Error('O Chrome ainda está fechando a aba anterior.'), {
+        code: 'research_chrome_cleanup_pending'
+    });
+}
+
+async function tabCleanupPausesCategoryPaginationUntilResume() {
+    const pages = avantFlowPages(), firstPage = base + '/a', nextPage = base + '/a2';
+    pages[firstPage].nextUrl = nextPage;
+    pages[nextPage] = { anuncios: [{ id: 'seed-b', url: base + '/product-b' }] };
+    const secondSeller = seller('222');
+    pages[base + '/product-b'] = secondSeller;
+    pages[secondSeller.perfilUrl] = secondSeller;
+    pages[secondSeller.allAdsUrl] = { atBottom: true };
+    const h = harness(pages);
+    const navigate = h.runner.browser.navigate.bind(h.runner.browser);
+    let pending = true;
+    h.runner.browser.navigate = async (url, ...args) => {
+        if (pending && url === nextPage) throw pendingChromeCleanup();
+        return navigate(url, ...args);
+    };
+
+    await h.runner.start();
+    await h.runner.task;
+    const paused = h.saved();
+    assert.equal(paused.status, 'paused');
+    assert.match(paused.message, /fechando a aba anterior/);
+    assert.deepEqual([paused.checkpoint.page.url, paused.checkpoint.page.nextUrl, paused.checkpoint.page.index],
+        [firstPage, nextPage, 1], 'keep the completed seed and the next category page');
+    assert.deepEqual(paused.checkpoint.incompleteCategories, []);
+    assert(!paused.checkpoint.marketplaceAccess, 'tab cleanup is not a Mercado Livre access denial');
+    assert.equal(paused.counters.pages, 1);
+    assert.equal(h.vendors.size, 1);
+
+    pending = false;
+    await h.runner.resume(paused.id);
+    await h.runner.task;
+    assert.equal(h.saved().status, 'completed');
+    assert.equal(h.saved().counters.pages, 2);
+    assert.deepEqual([...h.vendors.keys()].sort(), ['id:111', 'id:222']);
+    assert.equal(h.visited.filter(url => url === base + '/product-a').length, 1);
+}
+
 async function waitingLoginAndRetries() {
     let attempts = 0;
     const h = harness({
@@ -2692,7 +2735,7 @@ async function automaticDetailRetryKeepsTheOtherOffersOpen() {
     const clock = require('node:test').mock.timers;
     const settle = () => new Promise(resolve => setImmediate(resolve));
 
-    for (const outcome of ['spinner', 'navigation', 'panel', 'cancel']) {
+    for (const outcome of ['spinner', 'navigation', 'panel', 'cleanup', 'cancel']) {
         // Exercise the production two-minute default as well as a shorter test interval.
         const interval = outcome === 'spinner' ? 120000 : 400;
         clock.enable({ apis: ['Date', 'setTimeout'], now: 1700000000000 });
@@ -2704,6 +2747,16 @@ async function automaticDetailRetryKeepsTheOtherOffersOpen() {
         const failPanel = Promise.withResolvers(), confirmSibling = Promise.withResolvers();
         const finishSibling = Promise.withResolvers(), finishRetry = Promise.withResolvers();
 
+        if (outcome === 'cleanup') {
+            const navigate = h.runner.browser.navigate.bind(h.runner.browser);
+            h.runner.browser.navigate = async (url, ...args) => {
+                if (url === listings[0].url && callsFor(firstId).length === 1) {
+                    await failPanel.promise;
+                    throw pendingChromeCleanup();
+                }
+                return navigate(url, ...args);
+            };
+        }
         h.runner.browser.getNavigationStatus = () => ['navigation', 'cancel'].includes(outcome)
             && callsFor(firstId).length === 1 && h.runner.browser.getURL() === listings[0].url
             ? { url: listings[0].url, statusCode: 404 } : null;
@@ -2755,7 +2808,12 @@ async function automaticDetailRetryKeepsTheOtherOffersOpen() {
             if (outcome === 'spinner') assert.equal(waiting.phase, 'loading');
             else {
                 assert.equal(waiting.phase, 'failed');
-                assert.match(waiting.error, outcome === 'panel' ? /confirmar a leitura/ : /abrir o anúncio/);
+                if (outcome === 'cleanup') {
+                    assert.match(waiting.error, /fechando a aba anterior/);
+                    assert.equal(detail(siblingId).phase, 'loading');
+                    assert.equal(callsFor(siblingId).length, 1);
+                    assert(browsers.slice(1).every(browser => browser.stops === 0 && browser.finishes.length === 0));
+                } else assert.match(waiting.error, outcome === 'panel' ? /confirmar a leitura/ : /abrir o anúncio/);
                 if (outcome === 'panel') assert.deepEqual(waiting.missingFields, missingFields);
             }
             assert.equal(waiting.retryAt, original.retryAt, 'an early error waits for the original deadline');
@@ -3496,6 +3554,7 @@ async function manualChromeOpenPausesWithoutLosingScope() {
     await internationalDetailKeepsOtherOffersAndTheResumeCursor();
     await nextDetailBatchWaitsForEveryOpenPanel();
     await automaticDetailRetryKeepsTheOtherOffersOpen();
+    await tabCleanupPausesCategoryPaginationUntilResume();
     await exhaustedAvantOfferStaysPendingAfterResume();
     await confirmedLowerBoundReplacesAnEarlierExactCount();
     await manualChromeOpenPausesWithoutLosingScope();

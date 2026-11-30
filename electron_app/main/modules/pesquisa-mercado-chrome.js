@@ -4,13 +4,15 @@ const path = require('node:path');
 const { mercadoLivreAuthScript, mercadoLivreRouteAuthReason } = require('../../../static/pesquisa-mercado/page-scripts');
 const { pageScript } = require('./pesquisa-mercado-avant-auth');
 const { isManualChromeRunning } = require('./pesquisa-mercado-chrome-manual');
-const { assertMarketplaceNavigation } = require('./pesquisa-mercado-runner');
+const { assertMarketplaceNavigation, publicMarketplacePage } = require('./pesquisa-mercado-runner');
 
 const EXTENSION_ID = 'jdefnfmbnchmnjkcknaadaddgjbgephh';
 const STORE = 'https://chromewebstore.google.com/detail/avantpro-ml/' + EXTENSION_ID;
 const HOME = 'https://www.mercadolivre.com.br/';
 const STARTUP_TAB_URLS = new Set(['about:blank', 'chrome://newtab/', 'chrome://new-tab-page/']);
 const RELEASE_MEDIA = 'jk-pesquisa-mercado:release-recommendation-media';
+const TAB_CLOSE_TIMEOUT_MS = 5000;
+const TAB_CLEANUP_PENDING = 'research_chrome_cleanup_pending';
 const manualBrowsers = new Map();
 
 function retryAfterMilliseconds(value) {
@@ -55,7 +57,7 @@ function browserClosed() {
 }
 
 function chromeFailure(error) {
-    if (error?.waitingLogin || error?.name === 'AbortError' || ['research_browser_closed', 'research_chrome_unavailable', 'research_chrome_manual_open', 'category_load_timeout'].includes(error?.code)) return error;
+    if (error?.waitingLogin || error?.name === 'AbortError' || ['research_browser_closed', 'research_chrome_unavailable', 'research_chrome_manual_open', 'category_load_timeout', TAB_CLEANUP_PENDING].includes(error?.code)) return error;
     if (/target.*closed|browser.*closed|page crashed/i.test(String(error?.message))) return browserClosed();
     return Object.assign(new Error('Não foi possível acessar o Google Chrome da pesquisa.'), { code: 'research_chrome_unavailable' });
 }
@@ -75,12 +77,65 @@ function createChromeResearchSession({ profileDir, allowedUrl, getChromium, crea
     let epoch = 0, nextMediaToken = 0;
     let startPage = null, checkedContext = null, lostContext = false;
     const closing = new WeakSet();
+    const retiredTabs = new Map();
     let transition = Promise.resolve();
     const serialize = action => {
         const work = transition.then(action);
         transition = work.catch(() => {});
         return work;
     };
+
+    function retirePage(page) {
+        if (!page) return Promise.resolve();
+        if (page.isClosed()) {
+            retiredTabs.delete(page);
+            return Promise.resolve();
+        }
+        const pending = retiredTabs.get(page);
+        if (pending) return pending;
+
+        let timer;
+        const attempt = page.close().catch(() => {}).finally(() => {
+            if (page.isClosed()) retiredTabs.delete(page);
+            else if (retiredTabs.has(page)) retiredTabs.set(page, null);
+        });
+        // Retain the reference on failure or while Chrome still owes a close.
+        const wait = new Promise(resolve => { timer = setTimeout(resolve, TAB_CLOSE_TIMEOUT_MS); });
+        const released = Promise.race([attempt, wait]).finally(() => clearTimeout(timer));
+        retiredTabs.set(page, released);
+        return released;
+    }
+
+    async function retirePendingPages() {
+        const pending = [...retiredTabs.keys()];
+        await Promise.all(pending.map(retirePage));
+        return pending.every(page => page.isClosed());
+    }
+
+    async function waitForFreeTab() {
+        if (!await retirePendingPages()) {
+            throw Object.assign(new Error('O Chrome ainda está fechando uma aba da pesquisa. Clique em Retomar para tentar novamente.'), {
+                code: TAB_CLEANUP_PENDING
+            });
+        }
+    }
+
+    function collectionUrl(url) {
+        return allowedUrl(url) && !mercadoLivreRouteAuthReason(new URL(url).pathname);
+    }
+
+    function retireBackgroundPopup(popup) {
+        // Some Chromium builds emit popup before even the initial URL is ready.
+        const inspect = () => {
+            const url = popup.url();
+            if (!url || STARTUP_TAB_URLS.has(url)) return;
+            popup.off('framenavigated', onNavigation);
+            if (publicMarketplacePage(url)) void retirePage(popup);
+        };
+        const onNavigation = frame => { if (frame === popup.mainFrame()) inspect(); };
+        popup.on('framenavigated', onNavigation);
+        inspect();
+    }
 
     async function checkExtension(active) {
         const origin = 'chrome-extension://' + EXTENSION_ID + '/';
@@ -95,7 +150,7 @@ function createChromeResearchSession({ profileDir, allowedUrl, getChromium, crea
             }
         } catch (error) {
             if (active !== context || probe.isClosed()) throw closing.has(active) ? interrupted() : browserClosed();
-        } finally { await probe.close().catch(() => {}); }
+        } finally { await retirePage(probe); }
         throw loginRequired('avant_extension_missing');
     }
 
@@ -105,7 +160,7 @@ function createChromeResearchSession({ profileDir, allowedUrl, getChromium, crea
             closing.add(old);
             try { await old.close(); } catch (error) { throw chromeFailure(error); }
         }
-        if (context === old) { context = null; preview = null; }
+        if (context === old) { context = null; preview = null; retiredTabs.clear(); }
     }
 
     async function open(visible, forResearch = true) {
@@ -128,8 +183,8 @@ function createChromeResearchSession({ profileDir, allowedUrl, getChromium, crea
             const chromium = await (getChromium ? getChromium() : require('playwright-core').chromium);
             active = await chromium.launchPersistentContext(profileDir, {
                 channel: 'chrome', headless: !visible, viewport: null, acceptDownloads: false,
-                // Let Chrome open its usual startup page instead of adding an explicit blank.
-                ignoreDefaultArgs: ['--disable-extensions', 'about:blank']
+                // Preserve Chrome's popup protection and reuse its usual startup page.
+                ignoreDefaultArgs: ['--disable-extensions', '--disable-popup-blocking', 'about:blank']
             });
         } catch (error) {
             const busy = /processsingleton|profile.{0,30}(?:in use|em uso)|singletonlock/i.test(error.message);
@@ -146,6 +201,7 @@ function createChromeResearchSession({ profileDir, allowedUrl, getChromium, crea
             if (active !== context) return;
             if (!closing.has(active)) { lostContext = true; collectVisible = false; }
             context = null; preview = null; startPage = null; checkedContext = null;
+            retiredTabs.clear();
         });
         try {
             if (forResearch) { await checkExtension(active); checkedContext = active; }
@@ -172,6 +228,14 @@ function createChromeResearchSession({ profileDir, allowedUrl, getChromium, crea
         return preview;
     }
 
+    function reusablePreview(current) {
+        if (!current) return false;
+        const { openedUrl, failed } = current;
+        return failed
+            ? openedUrl === 'chrome-error://chromewebdata/' || !!publicMarketplacePage(openedUrl)
+            : collectionUrl(openedUrl);
+    }
+
     function show(url = HOME, options = {}) {
         if (url !== STORE && !allowedUrl(url)) return Promise.reject(new Error('Endereço de configuração inválido.'));
         epoch++;
@@ -179,10 +243,12 @@ function createChromeResearchSession({ profileDir, allowedUrl, getChromium, crea
             lostContext = false;
             const active = await open(true, false);
             const current = availablePreview();
-            const alreadyOpened = current && (current.requestedUrl === url || current.openedUrl === url);
-            const reusable = alreadyOpened || current && allowedUrl(current.openedUrl)
-                && !mercadoLivreRouteAuthReason(new URL(current.openedUrl).pathname);
+            const sameTarget = current && (current.requestedUrl === url || current.openedUrl === url);
+            const canNavigate = reusablePreview(current);
+            const alreadyOpened = sameTarget && (!current.failed || !canNavigate);
+            const reusable = sameTarget || canNavigate;
             const useForJob = options.collectVisible === true && url !== STORE;
+            if (!reusable) await waitForFreeTab();
             const page = reusable ? current.page : takeStartPage() || await active.newPage();
             let openedUrl;
             try {
@@ -191,7 +257,16 @@ function createChromeResearchSession({ profileDir, allowedUrl, getChromium, crea
                 if (STARTUP_TAB_URLS.has(openedUrl)) throw new Error('O Chrome não abriu o endereço da pesquisa.');
                 await page.bringToFront();
             } catch (error) {
-                if (!reusable && !page.isClosed() && page.url() === 'about:blank') await page.close().catch(() => {});
+                if (!page.isClosed()) {
+                    const failedUrl = page.url();
+                    if (STARTUP_TAB_URLS.has(failedUrl)) {
+                        if (preview?.page === page) preview = null;
+                        await retirePage(page);
+                    } else {
+                        // Keep a committed error visible for inspection and reuse its tab on retry.
+                        preview = { page, requestedUrl: url, openedUrl: failedUrl, failed: true };
+                    }
+                }
                 throw error;
             }
             collectVisible = useForJob;
@@ -239,7 +314,7 @@ function createChromeResearchSession({ profileDir, allowedUrl, getChromium, crea
             const old = tab;
             tab = null; moving = null; status = null; loading = false; lostPage = false;
             if (media) media.release();
-            return old && !old.isClosed() ? old.close().catch(() => {}) : Promise.resolve();
+            return retirePage(old);
         }
 
         async function getPage(owner, generation, { prepareOnly = false } = {}) {
@@ -253,16 +328,24 @@ function createChromeResearchSession({ profileDir, allowedUrl, getChromium, crea
                 // Preparing the worker validates Chrome and Avant without opening
                 // an empty tab. The first navigation already has its destination.
                 if (prepareOnly) return null;
+                await waitForFreeTab();
+                verify(owner, generation);
                 let page;
                 const available = collectVisible && !detail && availablePreview();
-                if (available && allowedUrl(available.openedUrl) && !routeReason(available.openedUrl)) {
+                if (reusablePreview(available)) {
                     page = available.page;
                     preview = null;
                 } else page = takeStartPage() || await active.newPage();
                 if (owner !== revision || generation !== epoch) {
-                    await page.close().catch(() => {}); throw interrupted();
+                    await retirePage(page);
+                    throw interrupted();
                 }
                 tab = page;
+                if (!manual) {
+                    // In the headless context, popups from this worker are auxiliary.
+                    // The visible context can also have user clicks on a worker tab.
+                    page.on('popup', retireBackgroundPopup);
+                }
                 const mainNavigation = request => {
                     try { return request.isNavigationRequest() && request.frame() === page.mainFrame(); }
                     catch (_error) { return false; }
@@ -300,7 +383,11 @@ function createChromeResearchSession({ profileDir, allowedUrl, getChromium, crea
                     interruptPanelRead?.(lostPage ? browserClosed() : interrupted());
                 };
                 page.on('close', onLose);
-                page.on('crash', onLose);
+                page.on('crash', () => {
+                    if (tab !== page) return;
+                    onLose();
+                    void retirePage(page);
+                });
                 return page;
             }).catch(error => { throw chromeFailure(error); });
         }
@@ -351,7 +438,7 @@ function createChromeResearchSession({ profileDir, allowedUrl, getChromium, crea
                 if (error.name === 'TimeoutError') throw Object.assign(new Error('Tempo esgotado ao abrir a página.'), {
                     name: 'TimeoutError', code: 'category_load_timeout'
                 });
-                if (error.waitingLogin || ['research_chrome_unavailable', 'research_browser_closed'].includes(error.code)) throw error;
+                if (error.waitingLogin || ['research_chrome_unavailable', 'research_browser_closed', TAB_CLEANUP_PENDING].includes(error.code)) throw error;
                 if (/target.*closed|browser.*closed|page crashed/i.test(error.message)) throw browserClosed();
                 throw new Error('Não foi possível abrir a página da pesquisa.');
             } finally {
@@ -478,7 +565,10 @@ function createChromeResearchSession({ profileDir, allowedUrl, getChromium, crea
             isLoading: () => loading,
             getNavigationStatus,
             stop: () => { void discard(); }, destroy: discard, close: discard,
-            finish: async state => { if (state !== 'waiting_login' || detail) await discard(); },
+            finish: async state => {
+                if (state !== 'waiting_login' || detail) await discard();
+                await retirePendingPages();
+            },
             show: () => show(lastUrl, { collectVisible: true })
         };
     }

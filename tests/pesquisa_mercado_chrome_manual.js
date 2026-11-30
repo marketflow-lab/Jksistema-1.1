@@ -17,6 +17,7 @@ function mockPage(initialUrl = 'about:blank') {
     const page = new EventEmitter(), frame = {};
     let href = initialUrl, closed = false;
     page.url = () => href;
+    frame.url = () => href;
     page.mainFrame = () => frame;
     page.commit = url => { href = url; page.emit('framenavigated', frame); };
     page.navigations = [];
@@ -49,6 +50,7 @@ function harness({ directory = profileDir, failFirstLaunch = false, initialUrls 
         getChromium: () => ({
             async launchPersistentContext(target, options) {
                 assert.equal(target, directory, 'the manual and research browsers must use the same dedicated profile');
+                assert(options.ignoreDefaultArgs.includes('--disable-popup-blocking'), 'managed Chrome uses its normal popup blocker');
                 assert(options.ignoreDefaultArgs.includes('about:blank'), 'the managed launch must not add a blank beside restored tabs');
                 assert(!children.some(child => child.exitCode === null && child.signalCode === null),
                     'an active manual Chrome exclusively owns its profile');
@@ -141,6 +143,9 @@ async function run() {
     await testLazyPagesAndCancellation();
     await testOwnedPreview();
     await testFailedPreviews();
+    await testWorkerPoolOwnership();
+    await testWorkerCloseRetry();
+    await testPopupOwnership();
     {
         const calls = [], started = new EventEmitter();
         let detached = false;
@@ -326,8 +331,136 @@ async function testFailedPreviews() {
         await assert.rejects(session.show(target, { collectVisible: true }));
         assert.equal(opened.isClosed(), !committed, 'close only a failed blank preview; preserve the committed document');
         assert.deepEqual(context.pages(), committed ? [...restored, opened] : restored);
+        if (committed) {
+            const first = opened;
+            await assert.rejects(session.show(target, { collectVisible: true }));
+            assert.equal(opened, first, 'repeated navigation failures must reuse the same preview');
+            let retried = false;
+            first.goto = async url => { retried = true; first.commit(url); };
+            await session.show(target, { collectVisible: true });
+            assert(retried, 'retry a failed preview when showing the same address again');
+            assert.deepEqual(context.pages(), [...restored, first]);
+        }
     }
     await session.close();
+}
+
+
+async function testWorkerPoolOwnership() {
+    const { session, contexts } = harness({ initialUrls: [home, 'about:blank'] });
+    const workers = Array.from({ length: 8 }, (_, i) => session.createPage({ detail: i > 0 }));
+    await workers[0].prepare({ collectVisible: true });
+    const context = contexts[0], restored = context.pages();
+    const visit = (worker, index) => worker.navigate(home + 'p/MLB' + (10000 + index));
+    await Promise.all(workers.map(visit));
+    const live = context.pages();
+    assert.equal(live.length, restored.length + 8);
+    for (let start = 8; start < 25; start += 8) {
+        await Promise.all(workers.slice(0, 25 - start).map((worker, i) => visit(worker, start + i)));
+        assert.deepEqual(context.pages(), live, 'all 25 visits use the same eight targets');
+    }
+
+    const crashed = live[restored.length], neighbor = live[restored.length + 1];
+    let deliver;
+    neighbor.evaluate = () => new Promise(resolve => { deliver = resolve; });
+    const pending = workers[1].readLoadingPanel('1');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(typeof deliver, 'function');
+    crashed.emit('crash'); // Chromium can leave the crashed page target open.
+    await new Promise(resolve => setImmediate(resolve));
+    assert(crashed.isClosed(), 'release the crashed target even if Chrome does not emit close first');
+    assert.deepEqual(context.pages(), live.filter(page => page !== crashed));
+    deliver({ vendas: 17 });
+    assert.deepEqual(await pending, { vendas: 17 }, 'a crash must leave the neighboring Avant panel read active');
+    await Promise.all(workers.map(worker => worker.finish('completed')));
+    assert.deepEqual(context.pages(), restored);
+    await session.close();
+}
+
+async function testWorkerCloseRetry() {
+    const { session, contexts } = harness();
+    const worker = session.createPage();
+    await worker.prepare();
+    const context = contexts[0];
+    await worker.navigate(home);
+    const first = context.pages()[0], closeFirst = first.close;
+    let release;
+    const hold = new Promise(resolve => { release = resolve; });
+    first.close = async () => { await hold; await closeFirst(); };
+    worker.stop();
+    const next = worker.navigate(home + 'p/MLB2');
+    try {
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(context.pages(), [first], 'replacement must wait for the previous close to settle');
+    } finally { release(); }
+    await next;
+    assert(first.isClosed());
+    assert.equal(context.pages().length, 1);
+    const second = context.pages()[0], closeSecond = second.close;
+    let closes = 0;
+    second.close = async () => {
+        if (++closes === 1) throw new Error('transient close failure');
+        await closeSecond();
+    };
+    worker.stop();
+    await worker.navigate(home + 'p/MLB3');
+    assert(second.isClosed(), 'a transient close error cannot abandon the old target');
+    assert.equal(closes, 2);
+    assert.equal(context.pages().length, 1);
+
+    const third = context.pages()[0], closeThird = third.close;
+    third.close = async () => { throw new Error('target still open'); };
+    worker.stop();
+    await assert.rejects(worker.navigate(home + 'p/MLB4'), { code: 'research_chrome_cleanup_pending' });
+    assert.deepEqual(context.pages(), [third], 'a close failure cannot accumulate replacement tabs');
+    third.close = closeThird;
+    await worker.navigate(home + 'p/MLB4');
+    assert(third.isClosed());
+    assert.equal(context.pages().length, 1);
+    await worker.finish('completed');
+    assert.equal(context.pages().length, 0);
+    await session.close();
+}
+
+async function testPopupOwnership() {
+    for (const visible of [false, true]) {
+        const { session, contexts } = harness();
+        const worker = session.createPage();
+        await worker.prepare({ collectVisible: visible });
+        await worker.navigate(home + 'p/MLB100');
+        const context = contexts[0], parent = context.pages()[0];
+        async function child(url, opener = parent) {
+            const page = await context.newPage();
+            page.commit(url);
+            page.opener = async () => opener;
+            context.emit('page', page);
+            if (opener) opener.emit('popup', page);
+            return page;
+        }
+        const listing = home + 'p/MLB101';
+        const independent = await child(listing, null);
+        const ordinary = await child(listing);
+        const delayed = await child('');
+        delayed.emit('framenavigated', { url: () => listing }); // A subframe must not identify the popup.
+        await new Promise(resolve => setImmediate(resolve));
+        assert(!delayed.isClosed());
+        delayed.commit(listing);
+        const auth = await child('about:blank');
+        auth.commit(home + 'account-verification/');
+        await new Promise(resolve => setImmediate(resolve));
+        auth.commit(listing); // Once handed to authentication, leave subsequent navigation alone.
+        const preserve = [independent, auth];
+        for (const url of [home + 'login', home + 'account-verification/', home + 'registration',
+            'https://auth.mercadolivre.com.br/authorization', 'about:blank', 'https://accounts.google.com/']) {
+            preserve.push(await child(url));
+        }
+        await new Promise(resolve => setImmediate(resolve));
+        await worker.finish('completed');
+        assert.equal(ordinary.isClosed(), !visible, 'a popup in an interactive window may originate from a real click');
+        assert.equal(delayed.isClosed(), !visible, 'the first main-frame destination identifies an initially empty popup');
+        for (const page of preserve) assert(!page.isClosed(), 'preserve manual, authentication and ambiguous targets');
+        await session.close();
+    }
 }
 
 run().catch(error => { console.error(error); process.exitCode = 1; });

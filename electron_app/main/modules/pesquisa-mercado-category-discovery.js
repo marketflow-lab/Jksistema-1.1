@@ -313,7 +313,7 @@ async function discoverCategoryRouteResult({ browser, scripts, expected, ancestr
         if (error.code === 'marketplace_http_403' || error.code === 'marketplace_http_429') throw error;
         assertNavigation?.();
         if (error.discoveryTimedOut || controller.signal.aborted) return { outcome: 'timeout', route: null };
-        if (error.waitingLogin || error.code === 'category_access_denied') throw error;
+        if (error.waitingLogin || ['category_access_denied', 'research_chrome_cleanup_pending'].includes(error.code)) throw error;
         if (error.code === 'category_load_timeout' || error.name === 'TimeoutError') return { outcome: 'timeout', route: null };
         return noRoute;
     } finally {
