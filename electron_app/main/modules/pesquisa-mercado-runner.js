@@ -886,15 +886,33 @@ class PesquisaMercadoRunner {
         }
     }
 
-    async resume(jobId) {
+    async resume(jobId, { collectVisible = false } = {}) {
         if (this.task) {
             if (this.job.id !== jobId) throw new Error('Outra pesquisa ja esta em execucao.');
             if (!this.stopStatus) return this.snapshot();
             await this.task;
         }
-        const response = await this.api('GET', `${ROOT}/${encodeURIComponent(jobId)}`);
-        if (!response.job || !ACTIVE.has(response.job.status)) throw new Error('Esta pesquisa ja foi encerrada.');
-        return this.attach(response.job);
+        const resource = `${ROOT}/${encodeURIComponent(jobId)}`;
+        let { job } = await this.api('GET', resource);
+        if (!job || !ACTIVE.has(job.status)) throw new Error('Esta pesquisa ja foi encerrada.');
+        if (collectVisible) {
+            if (this.namesTask) throw new Error('Aguarde a recuperação dos nomes antes de retomar a pesquisa.');
+            const checkCategoryPause = current => {
+                assertMarketplaceRetryAllowed(current?.checkpoint);
+                const access = marketplacePause(current);
+                if (access?.status !== 403 || access.stage !== 'category') {
+                    throw new Error('O estado da pesquisa mudou. Confira o progresso antes de retomar.');
+                }
+            };
+            checkCategoryPause(job);
+            if (job.checkpoint.collectVisible !== true) {
+                ({ job } = await this.api('PATCH', resource + '/checkpoint', {
+                    collect_visible: true, generation: Number(job.generation || 0)
+                }));
+                checkCategoryPause(job);
+            }
+        }
+        return this.attach(job);
     }
 
     async recoverIncomplete(jobId, expectedRevision) {
@@ -1353,6 +1371,29 @@ class PesquisaMercadoRunner {
         if (!this.categoryRouteStore || !pathIds.length) return null;
         try { return await this.categoryRouteStore[method](pathIds, url); }
         catch (_error) { return null; } // Local availability does not change marketplace results.
+    }
+
+    async categoryReviewTarget(checkpoint) {
+        if (!checkpoint?.currentCategory || !checkpoint.officialTaxonomy?.ancestry) return null;
+        try { validateCheckpointTaxonomy(checkpoint); }
+        catch (_error) { return null; }
+        const path = officialTaxonomyPath(checkpoint, checkpoint.currentCategory.key);
+        if (path.some(node => {
+            const category = normalizeCategory(node);
+            return !category || category.key !== node.key || category.nome !== node.nome || /[\u0000-\u001f\u007f]/.test(node.nome);
+        })) return null;
+
+        const pathIds = path.map(node => node.key);
+        const safeListing = value => validCategoryRouteUrl(value) && publicMarketplacePage(value);
+        for (let index = path.length - 1; index >= 0; index--) {
+            const { key, nome, url } = path[index];
+            if (safeListing(url) || (departmentPermalink(url) && publicMarketplacePage(url))) return { key, nome, url };
+            const ids = pathIds.slice(0, index + 1);
+            const cached = await this.categoryRouteStorage('get', ids);
+            const candidate = [cached, publishedCategoryListing(ids), publishedLeafPermalink(checkpoint, key)].find(safeListing);
+            if (candidate) return { key, nome, url: candidate };
+        }
+        return null;
     }
 
     async readKnownCategory(key, expectedChild = null, rejectedRoutes = null) {

@@ -387,6 +387,7 @@ async function showPesquisaMercadoChrome(runner, purpose, response) {
         await runner.task;
     }
     const checkpoint = wasRunning ? runner.checkpoint : job.checkpoint;
+    let latest = wasRunning ? runner.job : job;
     pesquisaMercadoRunnerModule.assertMarketplaceRetryAllowed(checkpoint);
     const page = checkpoint?.page;
     const blocked = checkpoint?.marketplaceAccess?.status === 403;
@@ -398,9 +399,11 @@ async function showPesquisaMercadoChrome(runner, purpose, response) {
         checkpoint?.currentCategory?.url
     ];
     const home = 'https://www.mercadolivre.com.br/';
-    const target = blockedUrl || candidates.map(pesquisaMercadoRunnerModule.publicMarketplacePage)
+    const homeDenied = blockedUrl === home || blockedUrl === 'https://mercadolivre.com.br/';
+    const reviewCategory = !purpose && latest.status === 'paused' && homeDenied && checkpoint.marketplaceAccess.stage === 'category'
+        ? await runner.categoryReviewTarget(checkpoint) : null;
+    const target = reviewCategory?.url || blockedUrl || candidates.map(pesquisaMercadoRunnerModule.publicMarketplacePage)
         .find(value => value && value !== home && !/_CatId_|[?&]category_id=/i.test(value)) || home;
-    let latest = wasRunning ? runner.job : job;
     if (purpose === 'names' || job.status === 'waiting_login' || latest.status === 'waiting_login' || blocked) {
         await pesquisaMercadoChrome.showManual(target);
     } else {
@@ -412,7 +415,9 @@ async function showPesquisaMercadoChrome(runner, purpose, response) {
         latest = saved.job;
         if (currentJob && runner.job?.id === job.id && runner.checkpoint) runner.checkpoint.collectVisible = true;
     }
-    return pesquisaMercadoBrowserJob(latest, latest.checkpoint || checkpoint);
+    const result = pesquisaMercadoBrowserJob(latest, latest.checkpoint || checkpoint);
+    if (reviewCategory) result.reviewCategoryName = reviewCategory.nome;
+    return result;
 }
 
 function getPesquisaMercadoCoordinator() {
@@ -457,6 +462,10 @@ function pesquisaMercadoCommand(event, action, payload = {}) {
 async function executePesquisaMercadoCommand(action, payload) {
     if (pesquisaMercadoQuitting) throw new Error('O aplicativo esta encerrando; a pesquisa sera preservada.');
     if (!['start', 'status', 'resume', 'pause', 'cancel', 'show-browser', 'categories', 'refresh-names', 'recover-incomplete'].includes(action)) throw new Error('Comando de pesquisa desconhecido.');
+    if (Object.hasOwn(payload, 'collectVisible') && (action !== 'resume' || !pesquisaMercadoUsesChrome
+        || payload.collectVisible !== true || typeof payload.jobId !== 'string' || !payload.jobId || payload.jobId.length > 128)) {
+        throw new Error('A opção de retomar no Chrome visível é inválida.');
+    }
     if (action === 'recover-incomplete' && (Object.keys(payload).some(key => !['authToken', 'jobId', 'expectedRevision', 'avantLoginEmail'].includes(key))
         || typeof payload.jobId !== 'string' || !payload.jobId || payload.jobId.length > 128
         || !Number.isSafeInteger(payload.expectedRevision) || payload.expectedRevision < 0)) throw new Error('Atualize a pesquisa antes de tentar novamente.');
@@ -510,7 +519,7 @@ async function executePesquisaMercadoCommand(action, payload) {
         const result = await runner.status(payload.jobId || '');
         return pesquisaMercadoUsesChrome ? { ...result, browser: 'chrome' } : result;
     }
-    if (action === 'resume') return runner.resume(jobId);
+    if (action === 'resume') return runner.resume(jobId, { collectVisible: payload.collectVisible === true });
     if (action === 'recover-incomplete') return runner.recoverIncomplete(jobId, payload.expectedRevision);
     if (action === 'refresh-names') return runner.refreshNames(jobId);
     if (action === 'pause' || action === 'cancel') {

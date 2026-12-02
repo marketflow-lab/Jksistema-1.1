@@ -51,6 +51,12 @@ function harness(pages, collect, options = {}) {
         if (method === 'GET') return { job: copy(saved) };
         if (method === 'PATCH') {
             if (saved.generation) assert.equal(body.generation, saved.generation);
+            if (body.collect_visible === true) {
+                if (saved.checkpoint.collectVisible !== true) {
+                    saved = { ...saved, revision: saved.revision + 1, checkpoint: { ...saved.checkpoint, collectVisible: true } };
+                }
+                return { job: copy(saved) };
+            }
             if (body.checkpoint.discoveredSeed) discovery.set(body.checkpoint.discoveredSeed.key, copy(body.checkpoint.discoveredSeed));
             saved = { ...saved, ...copy(body), revision: saved.revision + 1 };
         }
@@ -1002,6 +1008,74 @@ async function deniedCategoryListingDistinguishesLoginFromAnAccessDenial() {
         assert.equal(job.counters.pages, 0, description);
         assert.equal(h.vendors.size, 0, description);
         assert.equal(await store.get(path.map(node => node.key)), null, description);
+    }
+}
+
+async function visibleResumePreservesTheAutomotiveCategoryCursor() {
+    const jobId = 'hydraulic-pump-search';
+    const home = base + '/';
+    const department = { key: 'MLB5672', nome: 'Acessórios para Veículos', url: base + '/c/acessorios-para-veiculos' };
+    const alias = (key, nome) => ({ key, nome, url: 'https://lista.mercadolivre.com.br/_CatId_' + key });
+    const scope = alias('MLB458094', 'Peças de Bombas Hidráulicas');
+    const leaf = alias('MLB193737', 'Bomba Hidráulica');
+    const departmentListing = 'https://lista.mercadolivre.com.br/acessorios-veiculos/';
+    const scopeListing = departmentListing + 'fixture-bombas-hidraulicas/';
+    const leafListing = scopeListing + 'bomba-hidraulica/';
+    const categoryPage = (category, properties) => ({ readyState: 'complete',
+        categoryDocumentIdentity: true, effectiveCategoryId: category.key, ...properties });
+
+    for (const listingStatus of [200, 403]) {
+        const { h, offer } = categoryRouteFixture([department, scope, leaf], seed => ({
+            [departmentListing]: categoryPage(department, { categories: [{ ...scope, url: scopeListing }] }),
+            [scopeListing]: categoryPage(scope, { categories: [{ ...leaf, url: leafListing }] }),
+            [leafListing]: categoryPage(leaf, { anuncios: [seed] })
+        }), memoryCategoryRoutes(), url => url === leafListing ? listingStatus : url === home ? 403 : 200);
+        h.restoreCheckpoint({ ...h.saved(), id: jobId, status: 'paused', generation: 3,
+            counters: { ...h.saved().counters, categories: 1 }, checkpoint: {
+                scope: { category: scope }, categories: [scope, leaf], categoryIndex: 1,
+                currentCategory: leaf, countedCategoryKeys: [scope.key], discoveryInitialized: true,
+                officialTaxonomy: { updatedAt: '2026-12-02T12:00:00Z', ancestry: [department, scope],
+                    children: { [scope.key]: [leaf], [leaf.key]: [] } },
+                marketplaceAccess: { status: 403, stage: 'category', url: home }
+            } });
+        const prepared = [];
+        h.runner.browser.prepare = async options => {
+            assert.equal(h.saved().checkpoint.collectVisible, true, 'persist the choice before opening the browser');
+            prepared.push(options);
+        };
+
+        await h.runner.resume(jobId, { collectVisible: true });
+        await h.runner.task;
+        assert.deepEqual(prepared, [{ collectVisible: true }]);
+        assert.deepEqual(h.calls.filter(call => call.method === 'PATCH' && call.body.collect_visible), [{
+            method: 'PATCH', path: `/api/pesquisa-mercado/jobs/${jobId}/checkpoint`, body: { collect_visible: true, generation: 3 }
+        }]);
+        const saved = h.saved();
+        assert.deepEqual(saved.checkpoint.scope.category, scope);
+        assert.equal(saved.checkpoint.collectVisible, true);
+        const expectedNavigation = [departmentListing, scopeListing, leafListing];
+        const firstPage = h.calls.find(call => call.method === 'PATCH' && call.body.checkpoint?.page)?.body;
+        if (listingStatus === 200) {
+            assert.deepEqual(h.visited.slice(0, expectedNavigation.length), expectedNavigation);
+            assert.equal(saved.status, 'completed');
+            assert.equal(firstPage?.checkpoint.page.categoryKey, leaf.key);
+            assert.equal(firstPage.checkpoint.page.index, 0);
+            assert.equal(firstPage.checkpoint.page.anuncios[0].id, offer.id);
+            assert.equal(firstPage.counters.pages, 1);
+            assert.equal(saved.counters.categories, 2);
+            assert.equal(saved.counters.ads, 1);
+            assert.equal(saved.checkpoint.categoryIndex, 2);
+        } else {
+            assert.deepEqual(h.visited, expectedNavigation, 'stop at the denied listing');
+            assert.equal(saved.status, 'paused');
+            assert.deepEqual(saved.checkpoint.marketplaceAccess, { status: 403, stage: 'category', url: leafListing });
+            assert.equal(saved.checkpoint.categoryIndex, 1);
+            assert.deepEqual(saved.checkpoint.currentCategory, leaf);
+            assert.equal(saved.counters.categories, 1);
+            assert.equal(saved.counters.pages, 0);
+            assert.equal(saved.counters.ads, 0);
+            assert.equal(firstPage, undefined);
+        }
     }
 }
 
@@ -3788,6 +3862,7 @@ async function manualChromeOpenPausesWithoutLosingScope() {
     await publishedSkateBrakeListingReachesItsSeller();
     await publishedHuntingPartsListingUsesTheExactCategory();
     await deniedCategoryListingDistinguishesLoginFromAnAccessDenial();
+    await visibleResumePreservesTheAutomotiveCategoryCursor();
     await recoveredCategoryListingIsRevalidatedBeforeReuse();
     await categoryEntryFailureTriesAnIndependentOfficialRoute();
     await gateAutomationParts();

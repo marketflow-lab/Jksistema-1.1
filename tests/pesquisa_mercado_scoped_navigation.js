@@ -352,7 +352,49 @@ async function recoveryKeepsThePrimaryFailurePage() {
     }
 }
 
+async function manualCategoryReviewUsesTheClosestKnownLevel() {
+    const node = (key, nome, url = 'https://lista.mercadolivre.com.br/_CatId_' + key) => ({ key, nome, url });
+    const department = node('MLB5672', 'Acessórios para Veículos', 'https://www.mercadolivre.com.br/c/acessorios-para-veiculos');
+    const group = node('MLB458094', 'Peças de Bombas Hidráulicas');
+    const pump = node('MLB193737', 'Bomba Hidráulica');
+    const housing = node('MLB458102', 'Carcaças de Bombas');
+    const ancestry = [department, node('MLB22693', 'Peças de Carros e Caminhonetes'), node('MLB22648', 'Suspensão e Direção'), group];
+    const checkpoint = { scope: { category: group }, currentCategory: pump, categories: [group, pump, housing],
+        officialTaxonomy: { updatedAt: '2026-12-02T13:03:33Z', ancestry, children: { [group.key]: [pump, housing], [pump.key]: [], [housing.key]: [] } } };
+    const original = copy(checkpoint);
+    const groupKey = ancestry.map(n => n.key).join('/');
+    const pumpKey = groupKey + '/' + pump.key;
+    const groupListing = 'https://lista.mercadolivre.com.br/grupo-fixture/';
+    const pumpListing = 'https://lista.mercadolivre.com.br/bomba-fixture/';
+    const routes = new Map([[groupKey + '/' + housing.key, 'https://lista.mercadolivre.com.br/carcacas-fixture/']]);
+    const runner = new PesquisaMercadoRunner({ categoryRouteStore: { get: async ids => routes.get(ids.join('/')) } });
+    assert.deepEqual(await runner.categoryReviewTarget(checkpoint), department, 'with only a sibling route, show the official department under its own name');
+    routes.set(groupKey, groupListing);
+    assert.deepEqual(await runner.categoryReviewTarget(checkpoint), { ...group, url: groupListing });
+    routes.set(pumpKey, pumpListing);
+    assert.deepEqual(await runner.categoryReviewTarget(checkpoint), { ...pump, url: pumpListing });
+    assert.deepEqual(await new PesquisaMercadoRunner({}).categoryReviewTarget(checkpoint), department, 'another profile cannot see these cached listings');
+    for (const url of [pump.url, 'https://lista.mercadolivre.com.br/login/', pumpListing + '?token=fixture', 'https://site.invalid/bomba/']) {
+        routes.set(pumpKey, url);
+        assert.deepEqual(await runner.categoryReviewTarget(checkpoint), { ...group, url: groupListing });
+    }
+    assert.deepEqual(checkpoint, original, 'manual review preserves the scope and cursor');
+    const incomplete = copy(checkpoint);
+    delete incomplete.officialTaxonomy.children[housing.key];
+    assert.equal(await runner.categoryReviewTarget(incomplete), null);
+    assert.equal(await runner.categoryReviewTarget({ ...checkpoint, currentCategory: leaf }), null, 'a leaf outside the frozen scope has no review target');
+    assert.equal(await runner.categoryReviewTarget({ currentCategory: pump }), null, 'old checkpoints can lack an official tree');
+    assert.equal(await runner.categoryReviewTarget(harness().initial().checkpoint), null, 'without a public route an internal category alias is never opened');
+
+    const books = node('MLB1196', 'Livros, Revistas e Comics');
+    const printed = node('MLB437616', 'Livros Físicos');
+    const published = { scope: { category: printed }, currentCategory: printed, categories: [printed],
+        officialTaxonomy: { updatedAt: checkpoint.officialTaxonomy.updatedAt, ancestry: [books, printed], children: { [printed.key]: [] } } };
+    assert.deepEqual(await runner.categoryReviewTarget(published), { ...printed, url: 'https://lista.mercadolivre.com.br/livros-revistas-comics/livros-fisicos/' });
+}
+
 (async () => {
+    await manualCategoryReviewUsesTheClosestKnownLevel();
     await nextPageRestoresScope();
     await persistEveryPageAndReopenedAlias();
     await javascriptNextPreservesItemScope();

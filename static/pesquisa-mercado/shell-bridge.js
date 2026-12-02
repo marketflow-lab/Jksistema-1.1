@@ -69,7 +69,7 @@
         }
         const input = data.payload;
         const fields = { start: ['authToken', 'category', 'avantLoginEmail'], categories: ['authToken', 'parentCategory', 'forceRefresh', 'query'],
-            status: ['authToken'], pause: ['authToken', 'jobId'], resume: ['authToken', 'jobId', 'avantLoginEmail'],
+            status: ['authToken'], pause: ['authToken', 'jobId'], resume: ['authToken', 'jobId', 'avantLoginEmail', 'collectVisible'],
             cancel: ['authToken', 'jobId'], 'refresh-names': ['authToken', 'jobId', 'avantLoginEmail'],
             'recover-incomplete': ['authToken', 'jobId', 'expectedRevision', 'avantLoginEmail'], browser: ['authToken', 'jobId', 'purpose'] };
         if (!input || typeof input !== 'object' || Array.isArray(input)
@@ -82,6 +82,13 @@
             return;
         }
         const payload = { authToken: input.authToken };
+        if (Object.prototype.hasOwnProperty.call(input, 'collectVisible')) {
+            if (input.collectVisible !== true) {
+                reply(event.source, { channel: 'jk-pesquisa-mercado-result', requestId, error: 'Opção de navegador inválida.' });
+                return;
+            }
+            payload.collectVisible = true;
+        }
         if (data.action === 'recover-incomplete') {
             if (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0) {
                 reply(event.source, { channel: 'jk-pesquisa-mercado-result', requestId, error: 'Atualize a pesquisa antes de tentar novamente.' });
