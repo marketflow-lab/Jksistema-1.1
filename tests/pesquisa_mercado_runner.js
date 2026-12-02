@@ -643,11 +643,12 @@ async function nauticalOfficialNavigation() {
     const branchUrl=prefix+'sistemas-navegacao/', leafUrl=branchUrl+'anemometros/';
     const branchLink=node(branchUrl,branch.nome,branchUrl), leafLink=node(leafUrl,leaf.nome,leafUrl);
     const tree={ [scope.key]:[branch], [branch.key]:[leaf], [leaf.key]:[] };
-    const make = (leafPage={empty:true}, parentPage={categories:[leafLink]}) => harness({
+    const make = (leafPage={empty:true}, parentPage={categories:[leafLink]}, extraPages={}) => harness({
         [vehicles.url]:departmentPage,
         [prefix]:{categories:[branchLink]}, [branchUrl]:parentPage,
         [leafUrl]:{ categoryDocumentIdentity: true, effectiveCategoryId: leaf.key, ...leafPage },
-        [leaf.url]:{empty:true,categoryNotFound:true}
+        [leaf.url]:{empty:true,categoryNotFound:true},
+        ...extraPages
     });
     const taxonomy = () => ({load:async()=>({complete:true,updatedAt:'2026-10-08T12:00:00Z',
         get:key=>[vehicles,scope,branch,leaf].find(c=>c.key===key),
@@ -714,13 +715,18 @@ async function nauticalOfficialNavigation() {
     }
 
     for (const statusCode of [403, 429]) {
-        const denied = make();
+        const denied = make(undefined, undefined, { [publishedDepartment]: { readyState: 'complete' } });
         denied.runner.taxonomy = taxonomy();
-        denied.runner.browser.getNavigationStatus = () => ({ statusCode, url: denied.runner.browser.getURL() });
+        denied.runner.browser.getNavigationStatus = () => {
+            const url = denied.runner.browser.getURL();
+            return { statusCode: url === publishedDepartment ? statusCode : 200, url };
+        };
         await denied.runner.start(scope); await denied.runner.task;
         assert.equal(denied.saved().status, 'paused');
-        assert.equal(denied.saved().checkpoint.marketplaceAccess.status, statusCode);
-        assert.deepEqual(denied.visited, [publishedDepartment], 'a blocked department must not trigger another route');
+        const access = denied.saved().checkpoint.marketplaceAccess;
+        assert.equal(access.status, statusCode);
+        if (statusCode === 403) assert.equal(access.url, publishedDepartment);
+        assert.deepEqual(denied.visited, statusCode === 403 ? [publishedDepartment, base + '/'] : [publishedDepartment]);
         assert.equal(denied.vendors.size, 0);
         assert.equal(denied.saved().counters.ads, 0);
     }
@@ -803,7 +809,10 @@ async function motorcycleChassisHandles() {
         h.runner.taxonomy = { load: async () => ({ complete: true, updatedAt: '2026-11-25T12:00:00Z',
             get: key => path.find(node => node.key === key), children: key => key === chassis.key ? [handles] : [],
             pathFromRoot: key => path.slice(0, path.findIndex(node => node.key === key) + 1) }) };
-        h.runner.browser.getNavigationStatus = () => ({ url: h.runner.browser.getURL(), statusCode: httpStatus });
+        h.runner.browser.getNavigationStatus = () => {
+            const url = h.runner.browser.getURL();
+            return { url, statusCode: url === partsUrl ? httpStatus : 200 };
+        };
         await h.runner.start(chassis); await h.runner.task;
         return h;
     }
@@ -834,7 +843,7 @@ async function motorcycleChassisHandles() {
         const blocked = await run(handles.key, status);
         assert.equal(blocked.saved().status, 'paused');
         assert.equal(blocked.saved().checkpoint.marketplaceAccess.status, status);
-        assert.equal(blocked.visited.length, 1, 'stop at the first denied document without testing another route');
+        assert.deepEqual(blocked.visited, status === 403 ? [partsUrl, base + '/'] : [partsUrl]);
         assert.equal(blocked.vendors.size, 0);
     }
 }
@@ -935,6 +944,91 @@ async function recoveredCategoryListingIsRevalidatedBeforeReuse() {
     const unconfirmedStore = memoryCategoryRoutes();
     await start(unconfirmedStore, { status: 0 });
     assert.equal(await unconfirmedStore.get(pathIds), null, 'a candidate without a correlated successful HTTP response is not cached');
+}
+
+async function categoryEntryFailureTriesAnIndependentOfficialRoute() {
+    const home = base + '/';
+    const department = { key: 'MLB1276', nome: 'Esportes e Fitness', url: base + '/c/esportes-e-fitness' };
+    const alias = (key, nome) => ({ key, nome, url: 'https://lista.mercadolivre.com.br/_CatId_' + key });
+    const group = alias('MLB310001', 'Ciclismo');
+    const leaf = alias('MLB310002', 'Luzes para Bicicleta');
+    const path = [department, group, leaf];
+    const listing = 'https://lista.mercadolivre.com.br/esportes-fitness/ciclismo/luzes-bicicleta/';
+    const query = 'luzes-bicicleta-ciclismo';
+    const results = 'https://lista.mercadolivre.com.br/' + query;
+    const irrelevant = salesListing('MLB1000001890');
+    const cases = [
+        { entryStatus: 403, completed: true },
+        { entryStatus: 403, didNotCommit: true, completed: true },
+        { entryStatus: 403, verificationRequired: true },
+        { entryStatus: 404, completed: true },
+        { entryStatus: 403, wrongListingId: true, pausedAt: department.url },
+        { entryStatus: 403, listingStatus: 403, pausedAt: listing },
+        { entryStatus: 403, homeStatus: 429 },
+        { entryStatus: 429 }
+    ];
+
+    for (const { entryStatus, didNotCommit = false, wrongListingId = false, listingStatus = 200,
+        homeStatus = 200, verificationRequired = false, completed = false, pausedAt } of cases) {
+        const store = memoryCategoryRoutes();
+        const { h, offer, run } = categoryRouteFixture(path, seed => ({
+            [department.url]: { readyState: 'complete',
+                ...(verificationRequired ? { authRequired: true, authReason: 'ml_verification_required' } : {}) },
+            [home]: { readyState: 'complete' },
+            [results]: { readyState: 'complete', anuncios: [irrelevant],
+                categories: [{ ...leaf, url: listing + query + '_NoIndex_True' }] },
+            [listing]: { readyState: 'complete', categoryDocumentIdentity: true,
+                effectiveCategoryId: wrongListingId ? group.key : leaf.key, anuncios: [seed] }
+        }), store);
+
+        const { browser } = h.runner;
+        const currentUrl = browser.getURL.bind(browser);
+        browser.getURL = () => didNotCommit && currentUrl() === department.url ? 'about:blank' : currentUrl();
+        browser.getNavigationStatus = () => {
+            const url = currentUrl();
+            if (url === department.url) return { url, statusCode: entryStatus, didNotCommit };
+            if (url === home) return { url, statusCode: homeStatus, retryAfterMs: 60_000 };
+            return { url, statusCode: url === listing ? listingStatus : 200 };
+        };
+        const execute = browser.executeJavaScript.bind(browser);
+        browser.executeJavaScript = async script => {
+            if (!script.includes('function submitObservedSearch(')) return execute(script);
+            assert.equal(browser.getURL(), home);
+            await browser.navigate(results);
+            return true;
+        };
+        await run();
+
+        const expectedRoute = [department.url];
+        if (entryStatus !== 429 && !verificationRequired) {
+            expectedRoute.push(home);
+            if (homeStatus !== 429) expectedRoute.push(results, listing);
+        }
+        assert.deepEqual(h.visited.slice(0, expectedRoute.length), expectedRoute);
+        assert.equal(h.visited.filter(url => url === department.url).length, 1);
+        assert(!h.visited.includes(irrelevant.url), 'an offer from the search form is not a seller seed');
+        assert.deepEqual(h.saved().checkpoint.scope.category, leaf);
+        if (completed) {
+            assert.equal(h.saved().status, 'completed');
+            assert.equal(h.saved().counters.pages, 1);
+            assert.equal(h.vendors.get('id:111').anuncios[0].categoria_key, leaf.key);
+            assert.equal(await store.get(path.map(node => node.key)), listing);
+        } else if (verificationRequired) {
+            assert.deepEqual(h.visited, [department.url]);
+            assert.equal(h.saved().status, 'waiting_login');
+            assert.equal(h.saved().message, 'ml_verification_required');
+            assert.equal(h.vendors.size, 0);
+        } else {
+            assert.equal(h.saved().status, 'paused');
+            assert.equal(h.saved().counters.pages, 0);
+            assert.equal(h.vendors.size, 0);
+            assert(!h.visited.includes(offer.url));
+            const access = h.saved().checkpoint.marketplaceAccess;
+            assert.equal(access.status, pausedAt ? 403 : 429);
+            assert.equal(access.url, pausedAt);
+            assert.equal(await store.get(path.map(node => node.key)), null);
+        }
+    }
 }
 
 async function gateAutomationParts() {
@@ -2364,9 +2458,12 @@ async function lateCategoryFiltersAndSharedFailure() {
 
     const denied = harness({ [index]: { readyState: 'complete', categories: [] } });
     denied.runner.taxonomy = taxonomy;
-    denied.runner.browser.getNavigationStatus = () => ({ statusCode: 403, url: index });
+    denied.runner.browser.getNavigationStatus = () => {
+        const url = denied.runner.browser.getURL();
+        return { statusCode: url === index ? 403 : 200, url };
+    };
     await denied.runner.start(scope); await denied.runner.task;
-    assert.equal(denied.saved().status, 'paused', 'the first 403 pauses without suggesting that a login was identified');
+    assert.equal(denied.saved().status, 'paused', 'a denied directory remains paused when the alternate route finds no listing');
     assert.deepEqual(denied.saved().checkpoint.marketplaceAccess, { status: 403, stage: 'category', url: index });
     const accessGuard = require('../electron_app/main/modules/pesquisa-mercado-runner').assertMarketplaceNavigation;
     const listing = 'https://lista.mercadolivre.com.br/esportes-fitness/ciclismo/pecas/amortecedores/*_NoIndex_True';
@@ -2390,7 +2487,7 @@ async function lateCategoryFiltersAndSharedFailure() {
         'resuming before the manual window closes preserves the blocked URL for the next attempt');
     assert.deepEqual(denied.saved().checkpoint.scope.category, scope);
     assert.equal(denied.saved().checkpoint.incompleteCategories.length, 0);
-    assert.equal(denied.visited.filter(url => url === index).length, 1);
+    assert.deepEqual(denied.visited, [index, base + '/']);
 
     const limited = harness({ [index]: { readyState: 'complete', categories: [] } });
     limited.runner.taxonomy = taxonomy;
@@ -3584,6 +3681,7 @@ async function manualChromeOpenPausesWithoutLosingScope() {
     await motorcycleChassisHandles();
     await publishedSkateBrakeListingReachesItsSeller();
     await recoveredCategoryListingIsRevalidatedBeforeReuse();
+    await categoryEntryFailureTriesAnIndependentOfficialRoute();
     await gateAutomationParts();
     await nauticalOfficialNavigation();
     await officialDirectoryAndRescueSettles();

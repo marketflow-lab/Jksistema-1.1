@@ -1028,6 +1028,8 @@ class PesquisaMercadoRunner {
             const isCategory = purpose === 'category' || purpose === 'navigation' || purpose === 'category-transport' || purpose === 'category-route';
             const stage = purpose === 'first-page' || purpose === 'seller' ? 'seller' : purpose === 'item' ? 'product' : 'category';
             const isCategoryOptions = purpose === 'category-options';
+            const isCategoryEntry = purpose === 'navigation' || isCategoryOptions
+                || isOfficialIndex && !!this.officialNavigation || purpose === 'category-route' && !!expectedChild;
             const recoveringTrendsLanding = purpose === 'navigation' && expectedChild?.preferTrendsChildren === true;
             const verifyDestination = isCategory || isOfficialIndex;
             const categoryId = isOfficialIndex ? '' : ['navigation', 'category-transport', 'category-route'].includes(purpose) ? navigationCategoryId : this.officialCategoryId();
@@ -1038,12 +1040,20 @@ class PesquisaMercadoRunner {
             for (let poll = 0; poll < maxPolls; poll += 1) {
                 await this.wait(450);
                 this.check();
-                assertMarketplaceNavigation(this.browser, stage);
+                try { assertMarketplaceNavigation(this.browser, stage); }
+                catch (error) {
+                    if (isCategoryEntry && error.status === 403 && error.publicUrl
+                        && canonicalUrl(error.publicUrl) === canonicalUrl(url)) error.categoryEntryDenied = true;
+                    throw error;
+                }
                 if (purpose === 'category-route') {
                     const status = this.categoryRouteStatus(this.browser.getURL());
                     if (status >= 400) throw Object.assign(new Error('A listagem da categoria nao esta disponivel.'), {
                         status, waitingLogin: status === 401
                     });
+                } else if ((isCategory || isCategoryOptions || isOfficialIndex)
+                    && this.categoryRouteStatus(this.browser.getURL()) === 404) {
+                    throw new CategoryNavigationError('category_not_found', categoryId || navigationCategoryId);
                 }
                 page = await this.browser.executeJavaScript(this.scripts.discoveryScript());
                 if (page.authRequired || page.avantAuthRequired) {
@@ -1390,6 +1400,7 @@ class PesquisaMercadoRunner {
         if (!ancestry.length) return null;
         const result = await this.nameStep(() => discoverCategoryRouteResult({ browser: this.browser, scripts: this.scripts,
             expected: category, ancestry, seedCategoryIds, useHomeSearch, wait: this.wait, signal: this.controller.signal,
+            deniedEntryUrl: primaryError?.categoryEntryDenied ? primaryError.publicUrl : '',
             assertNavigation: () => assertMarketplaceNavigation(this.browser, 'category') }), this.controller.signal);
         const route = result.route && this.officialNavigation?.route(result.route, category);
         if (primaryError) primaryError.discoveryOutcome = result.route && !route ? 'unconfirmed' : result.outcome;
@@ -1601,8 +1612,9 @@ class PesquisaMercadoRunner {
                 if (!recoveredAncestor && (page.empty || page.anuncios?.length)) await this.rememberCategoryRoute(category.key, url, page);
             }
             catch (error) {
-                if (!canDiscover(error)) throw error;
-                const ancestor = error.navigationDependencyKey && this.findNavigationAncestor(category.key, key => key === error.navigationDependencyKey);
+                if (!error.categoryEntryDenied && !canDiscover(error)) throw error;
+                const ancestor = !error.categoryEntryDenied && error.navigationDependencyKey
+                    && this.findNavigationAncestor(category.key, key => key === error.navigationDependencyKey);
                 if (ancestor && !url) {
                     try {
                         if (await this.recoverCategoryAncestor(category, ancestor)) {
@@ -1624,6 +1636,8 @@ class PesquisaMercadoRunner {
                 if (!discovered || attemptedRoutes.has(discovered.url)) throw error;
                 try { page = await readRoute(discovered.url, true); }
                 catch (routeError) {
+                    // Retain the original access pause if the alternate listing cannot be confirmed.
+                    if (error.categoryEntryDenied && canDiscover(routeError)) throw error;
                     if (error.discoveryOutcome) routeError.discoveryOutcome = error.discoveryOutcome;
                     throw routeError;
                 }
