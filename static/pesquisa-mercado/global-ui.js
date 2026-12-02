@@ -324,6 +324,9 @@
         const payload = { authToken };
         if (state.activeJob && ['pause', 'resume', 'cancel', 'browser'].includes(action) && !['categories', 'setup'].includes(extras.purpose)) payload.jobId = state.activeJob.id;
         if (extras.jobId) payload.jobId = extras.jobId;
+        if (action === 'resume' && payload.jobId === state.activeJob?.id && resumesCategoryInVisibleChrome(state.activeJob)) {
+            payload.collectVisible = true;
+        }
         if (action === 'recover-incomplete') payload.expectedRevision = extras.expectedRevision;
         if (action === 'refresh-names' && !payload.jobId && state.activeJob) payload.jobId = state.activeJob.id;
         if (action === 'start') payload.category = categoryChoice(extras.category);
@@ -387,6 +390,11 @@
             detail: 'Entre no Avant Pro pelo navegador da pesquisa e clique em Retomar.' }
     };
 
+    function resumesCategoryInVisibleChrome(job) {
+        const access = job?.marketplaceAccess || job?.checkpoint?.marketplaceAccess;
+        return chromeResearch && job?.status === 'paused' && access?.status === 403 && access.stage === 'category';
+    }
+
     function marketplacePauseDetail(job, detail, message) {
         if (job.status !== 'paused') return '';
         const access = job.marketplaceAccess || job.checkpoint?.marketplaceAccess;
@@ -399,9 +407,13 @@
         // Only the desktop projection carries a URL checked against the public marketplace routes.
         const url = safeUrl(job.marketplaceAccess?.url);
         const stages = { category: 'na categoria', seller: 'na página do vendedor', product: 'no anúncio', pagination: 'na paginação' };
-        const stage = /^https:\/\/(?:www\.)?mercadolivre\.com\.br\/categorias\/?$/.test(url)
-            ? 'no índice de categorias' : Object.hasOwn(stages, access?.stage) ? stages[access.stage] : 'durante a pesquisa';
-        const next = chromeResearch ? 'Confira o acesso em Mostrar navegador. Feche a janela do Chrome da pesquisa antes de clicar em Retomar.'
+        let stage = Object.hasOwn(stages, access?.stage) ? stages[access.stage] : 'durante a pesquisa';
+        if (/^https:\/\/(?:www\.)?mercadolivre\.com\.br\/categorias\/?$/.test(url)) stage = 'no índice de categorias';
+        if (access?.stage === 'category' && /^https:\/\/(?:www\.)?mercadolivre\.com\.br\/$/.test(url)) {
+            stage = 'na página inicial enquanto procurava a categoria';
+        }
+        const resumeLabel = resumesCategoryInVisibleChrome(job) ? 'Retomar no Chrome visível' : 'Retomar';
+        const next = chromeResearch ? `Confira o acesso em Mostrar navegador. Se a janela manual do Chrome estiver aberta, feche-a antes de clicar em ${resumeLabel}.`
             : 'Confira o acesso em Mostrar navegador e clique em Retomar.';
         return `O Mercado Livre retornou HTTP 403 ${stage}. ${next}${url ? ' O endereço consultado foi ' + url : ''}`;
     }
@@ -541,6 +553,7 @@
         if (elements['avant-email']) elements['avant-email'].disabled = !sessionToken || state.busy || running;
         elements.start.disabled = taxonomyDisabled || !taxonomy.selected || taxonomy.authRequired || taxonomy.error || !!taxonomy.search;
         elements.pause.disabled = state.busy || !running;
+        elements.resume.textContent = resumesCategoryInVisibleChrome(state.activeJob) ? 'Retomar no Chrome visível' : 'Retomar';
         elements.resume.disabled = state.busy || !!deleting || !resumable;
         elements.cancel.disabled = state.busy || !!deleting || !(isActive(state.activeJob) || resumable);
         elements.browser.textContent = chromeResearch && running ? 'Pausar e abrir Chrome' : 'Mostrar navegador';
@@ -1194,6 +1207,10 @@
                 const changed = updateJob(result);
                 if (changed) await refresh();
                 else await synchronize();
+            }
+            const reviewCategory = action === 'browser' && typeof result?.reviewCategoryName === 'string' ? result.reviewCategoryName.trim() : '';
+            if (reviewCategory && !state.disposed && state.activeJob?.status === 'paused' && state.activeJob.id === result.job?.id) {
+                showMessage(`O Chrome abriu ${reviewCategory} para conferência.`);
             }
         } catch (error) { if (!state.disposed) showMessage(userErrorMessage(error), true); }
         finally { state.busy = false; if (!state.disposed) renderControls(); }

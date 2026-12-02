@@ -91,6 +91,8 @@ async function main() {
     const commands = [];
     const requests = [];
     let chrome = false;
+    const home403 = 'https://www.mercadolivre.com.br/';
+    const reviewCategoryName = 'Acessórios para Veículos';
     const origin = 'http://jk.test';
     function respond(route) {
         const url = new URL(route.request().url());
@@ -115,7 +117,8 @@ async function main() {
             if (action === 'browser' && chrome) {
                 job = { ...job, revision: job.revision + 1 };
                 const { id, status, revision, marketplaceAccess } = job;
-                return json({ job: { id, status, revision, marketplaceAccess } });
+                return json({ job: { id, status, revision, marketplaceAccess },
+                    ...(marketplaceAccess?.url === home403 ? { reviewCategoryName } : {}) });
             }
             return json({ job });
         }
@@ -278,6 +281,21 @@ async function main() {
         }
         const url403 = 'https://www.mercadolivre.com.br/categorias';
         const detailPanel = page.locator('#pm-global-status-detail');
+        const resumeButton = page.locator('#pm-global-resume');
+        const assertResumePayload = async collectVisible => {
+            await resumeButton.click();
+            await page.waitForFunction(() => !document.getElementById('pm-global-pause').disabled);
+            const payload = await page.evaluate(() => window.__lastCommandPayload);
+            assert.strictEqual(payload.jobId, job.id);
+            if (collectVisible) assert.strictEqual(payload.collectVisible, true);
+            else assert.strictEqual(Object.hasOwn(payload, 'collectVisible'), false);
+            assert.strictEqual(await resumeButton.textContent(), 'Retomar');
+        };
+        job = { ...job, revision: job.revision + 1, status: 'paused', progress: undefined,
+            message: 'Mercado Livre retornou HTTP 403 na categoria.', marketplaceAccess: { status: 403, stage: 'category' } };
+        await page.evaluate(value => window.__pmProgress({ job: value }), job);
+        assert.strictEqual(await resumeButton.textContent(), 'Retomar', 'o navegador legado continua com a ação padrão');
+        await assertResumePayload(false);
         chrome = true;
         job = { ...job, revision: job.revision + 1, status: 'paused', progress: undefined,
             message: 'Feche a janela do Chrome dedicada ao login e clique em Retomar.',
@@ -287,22 +305,44 @@ async function main() {
         await page.waitForFunction(() => document.querySelector('#pm-global-status-detail').textContent.includes('HTTP 403'));
         const pausedText = await detailPanel.textContent();
         assert.match(pausedText, /HTTP 403 no índice de categorias/);
-        assert.match(pausedText, /Feche a janela do Chrome.*Retomar/);
+        assert.match(pausedText, /Se a janela manual do Chrome estiver aberta, feche-a.*Retomar no Chrome visível/);
         assert.ok(pausedText.includes(url403));
+        assert.strictEqual(await resumeButton.textContent(), 'Retomar no Chrome visível');
         await page.locator('#pm-global-browser').click();
         await page.waitForFunction(() => !document.querySelector('#pm-global-browser').disabled);
         assert.equal(await detailPanel.textContent(), pausedText, 'a resposta compacta de Mostrar navegador mantém o endereço e o motivo');
-        job = { ...job, revision: job.revision + 1, marketplaceAccess: { status: 429 },
+        job = { ...job, revision: job.revision + 1, checkpoint: undefined,
+            marketplaceAccess: { status: 403, stage: 'category', url: home403 } };
+        await page.evaluate(value => window.__pmProgress({ job: value }), job);
+        const homeDetail = await detailPanel.textContent();
+        assert.match(homeDetail, /HTTP 403 na página inicial enquanto procurava a categoria/);
+        assert.match(homeDetail, /Mostrar navegador/);
+        assert.strictEqual(await resumeButton.textContent(), 'Retomar no Chrome visível');
+        await page.locator('#pm-global-browser').click();
+        await page.waitForFunction(() => !document.querySelector('#pm-global-browser').disabled);
+        assert.strictEqual(await page.locator('#pm-global-status-warning').textContent(), `O Chrome abriu ${reviewCategoryName} para conferência.`);
+        assert.strictEqual(await detailPanel.textContent(), homeDetail, 'a conferência mantém a identificação da página que recusou acesso');
+        await assertResumePayload(true);
+        job = { ...job, status: 'paused', revision: job.revision + 1, marketplaceAccess: { status: 429 },
             message: 'Mercado Livre retornou HTTP 429 na categoria. Pesquisa pausada para respeitar o limite de consultas.' };
         await page.evaluate(value => window.__pmProgress({ job: value }), job);
         assert.match(await detailPanel.textContent(), /HTTP 429/);
         assert.doesNotMatch(await detailPanel.textContent(), /403|mercadolivre\.com/);
+        assert.strictEqual(await resumeButton.textContent(), 'Retomar');
+        job = { ...job, revision: job.revision + 1, marketplaceAccess: { status: 403, stage: 'product' },
+            message: 'Mercado Livre retornou HTTP 403 no anúncio.' };
+        await page.evaluate(value => window.__pmProgress({ job: value }), job);
+        assert.match(await detailPanel.textContent(), /HTTP 403 no anúncio/);
+        assert.strictEqual(await resumeButton.textContent(), 'Retomar');
+        await assertResumePayload(false);
         // Older checkpoints may identify the HTTP response without carrying a public address.
-        job = { ...job, revision: job.revision + 1, marketplaceAccess: { status: 403, stage: 'category' },
+        job = { ...job, status: 'paused', revision: job.revision + 1, marketplaceAccess: undefined,
+            checkpoint: { marketplaceAccess: { status: 403, stage: 'category' } },
             message: 'Mercado Livre retornou HTTP 403 na categoria.' };
         await page.evaluate(value => window.__pmProgress({ job: value }), job);
         assert.match(await detailPanel.textContent(), /HTTP 403 na categoria/);
         assert.doesNotMatch(await detailPanel.textContent(), /mercadolivre\.com|índice de categorias/);
+        assert.strictEqual(await resumeButton.textContent(), 'Retomar no Chrome visível');
         for (const [reason, title, expectedDetail] of [
             ['ml_login_required', 'Acesso ao Mercado Livre pendente', /solicitação do Mercado Livre/],
             ['ml_verification_required', 'Verificação do Mercado Livre pendente', /verificação de segurança/],
@@ -316,6 +356,7 @@ async function main() {
             assert.match(detail, expectedDetail);
             assert.doesNotMatch(detail, /HTTP 403/);
             assert.match(detail, /Retomar/);
+            assert.strictEqual(await resumeButton.textContent(), 'Retomar');
             assert.strictEqual(await page.locator('#pm-global-browser').isDisabled(), false);
         }
         job = { ...job, status: 'running', revision: job.revision + 1, progress: undefined,

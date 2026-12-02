@@ -179,23 +179,33 @@ async function run() {
         assert.deepEqual(events, [], 'invalid targets must not open either browser');
         await session.showManual(store);
         assert.deepEqual(events, ['manual-open'], 'the native setup opens without requesting an automation context');
-        await Promise.allSettled([home, store].map(async url => session.showManual(url)));
+        const category = 'https://www.mercadolivre.com.br/c/acessorios-para-veiculos';
+        const checkOtherTarget = action => error => manualOpen(error) && error.message.includes(action);
+        await assert.rejects(() => session.showManual(category), checkOtherTarget('Mostrar navegador'));
+        assert.equal(await session.showManual(store), true);
         assert.deepEqual(launches, [store], 'repeated setup cannot navigate or relaunch the manual window');
         await assert.rejects(() => session.prepare(), manualOpen);
         await assert.rejects(() => session.createPage({ detail: true }).prepare(), manualOpen);
         await session.close();
         assert(children[0].exitCode === null && children[0].signalCode === null);
         const recreated = harness(), other = harness({ directory: profileDir + '-second' });
-        await recreated.session.showManual(home);
-        assert.deepEqual(recreated.launches, [], 'a new session for the same profile must reuse the user-owned Chrome');
+        await assert.rejects(() => recreated.session.showManual(category), checkOtherTarget('Mostrar navegador'));
+        assert.equal(await recreated.session.showManual(store), true);
+        assert.deepEqual(recreated.launches, [], 'a new session must honor the open address for the same profile');
         await assert.rejects(() => recreated.session.prepare(), manualOpen);
         await other.session.prepare();
         await other.session.close();
         assert.deepEqual(other.events, ['headless-open', 'managed-close'], 'other dedicated profiles can still collect');
         children[0].finish();
+        await Promise.all([recreated.session.showManual(category), session.showManual(category)]);
+        assert.deepEqual(recreated.launches, [category], 'the requested address opens once after the user closes Chrome');
+        assert.deepEqual(launches, [store], 'concurrent sessions must not replace the process reference for the same profile');
+        await assert.rejects(() => session.showManual(store), checkOtherTarget('Configurar Avant Pro no Chrome'));
+        await assert.rejects(() => session.prepare(), manualOpen);
+        recreated.children[0].finish();
         await recreated.session.prepare();
         await recreated.session.close();
-        assert.deepEqual(recreated.events, ['headless-open', 'managed-close']);
+        assert.deepEqual(recreated.events, ['manual-open', 'headless-open', 'managed-close']);
         assert.deepEqual(events, ['manual-open']);
     }
     {

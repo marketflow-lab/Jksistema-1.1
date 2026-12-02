@@ -1067,7 +1067,72 @@ async function testChromeProfileOwnershipAndSetup() {
     assert(second.closed);
 }
 
+async function testExplicitCategoryResumeInChrome() {
+    const home = 'https://www.mercadolivre.com.br/';
+    const access = { status: 403, stage: 'category', url: home };
+    const saved = { id: 'paused-category', owner: 'one', status: 'paused', revision: 5, generation: 2,
+        counters: { categories: 1, pages: 0 }, checkpoint: { marketplaceAccess: access } };
+    const h = harness([saved], { chrome: true });
+    for (const invalid of [false, 'true', 1]) {
+        await assert.rejects(h.command('resume', 'one', saved.id, { collectVisible: invalid }), /inválida/);
+    }
+    await assert.rejects(h.command('resume', 'one', '', { collectVisible: true }), /inválida/);
+    await assert.rejects(h.command('resume', 'two', saved.id, { collectVisible: true }), /Pesquisa não encontrada/);
+    const resume = () => h.command('resume', 'one', saved.id, { collectVisible: true });
+    const stored = h.jobs.get(saved.id);
+    stored.checkpoint.marketplaceAccess = { status: 403, stage: 'product', url: home };
+    await assert.rejects(resume(), /estado da pesquisa mudou/);
+    stored.checkpoint.marketplaceAccess = { status: 429, stage: 'category', retryAt: Date.now() + 60_000 };
+    await assert.rejects(resume(), /HTTP 429/);
+    assert.equal(h.requests.filter(r => r.body?.collect_visible).length, 0);
+    stored.checkpoint.marketplaceAccess = access;
+    const resumed = await resume();
+    assert.equal(resumed.job.status, 'running');
+    assert.equal(resumed.job.counters.categories, 1);
+    const preferences = h.requests.filter(r => r.body?.collect_visible);
+    assert.equal(preferences.length, 1);
+    assert.deepEqual(preferences[0].body, { collect_visible: true, generation: 2 });
+    assert.equal(h.chromeSessions.at(-1).pages[0].prepared.collectVisible, true);
+    assert.equal(h.chromeSessions.at(-1).shows.length, 0, 'retomar inicia a coleta, sem abrir a janela de conferência');
+    await h.command('pause', 'one', saved.id);
+    await h.api.quit();
+    const legacy = harness([saved]);
+    await assert.rejects(legacy.command('resume', 'one', saved.id, { collectVisible: true }), /inválida/);
+    assert.equal(legacy.requests.length, 0);
+    await legacy.api.quit();
+}
+
+async function testManualReviewAfterCategoryHomepageDenial() {
+    const home = 'https://www.mercadolivre.com.br/';
+    const department = { key: 'MLB5672', nome: 'Acessórios para Veículos', url: home + 'c/acessorios-para-veiculos' };
+    const pump = { key: 'MLB193737', nome: 'Bomba Hidráulica', url: 'https://lista.mercadolivre.com.br/_CatId_MLB193737' };
+    const access = { status: 403, stage: 'category', url: home };
+    const job = { id: 'pump-review', owner: 'one', status: 'paused', counters: { pages: 0 }, checkpoint: {
+        scope: { category: pump }, categories: [pump], currentCategory: pump, marketplaceAccess: access,
+        officialTaxonomy: { ancestry: [department, pump], updatedAt: '2026-12-02T13:00:00Z', children: { [pump.key]: [] } }
+    } };
+    const h = harness([job], { chrome: true });
+    const show = () => h.command('show-browser', 'one', job.id);
+    const result = await show();
+    const browser = h.chromeSessions[0];
+    assert.deepEqual(browser.shows.at(-1), { url: department.url, manual: true });
+    assert.equal(result.reviewCategoryName, department.nome);
+    assert.deepEqual(result.job.marketplaceAccess, access, 'o diagnóstico mantém o endereço do 403');
+    assert.equal(result.job.counters.pages, 0);
+    h.jobs.get(job.id).status = 'waiting_login';
+    assert.equal((await show()).reviewCategoryName, undefined);
+    assert.equal(browser.shows.at(-1).url, home, 'a conferência de login permanece na página que a solicitou');
+    h.jobs.get(job.id).status = 'paused';
+    const refusedListing = 'https://lista.mercadolivre.com.br/acessorios-veiculos/';
+    h.jobs.get(job.id).checkpoint.marketplaceAccess.url = refusedListing;
+    assert.equal((await show()).reviewCategoryName, undefined);
+    assert.equal(browser.shows.at(-1).url, refusedListing, 'uma recusa na listagem abre o endereço exato para conferência');
+    await h.api.quit();
+}
+
 async function main() {
+    await testExplicitCategoryResumeInChrome();
+    await testManualReviewAfterCategoryHomepageDenial();
     await testChromeProfileOwnershipAndSetup();
     testRecommendationMediaScope();
     await testEightDetailBrowsersAndLoginLifecycle();

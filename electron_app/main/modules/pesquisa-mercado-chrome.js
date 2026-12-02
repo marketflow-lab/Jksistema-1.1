@@ -15,6 +15,11 @@ const TAB_CLOSE_TIMEOUT_MS = 5000;
 const TAB_CLEANUP_PENDING = 'research_chrome_cleanup_pending';
 const manualBrowsers = new Map();
 
+function activeManualBrowser(profileDir) {
+    const entry = manualBrowsers.get(profileDir);
+    return entry && (!entry.child || isManualChromeRunning(entry.child)) ? entry : null;
+}
+
 function retryAfterMilliseconds(value) {
     if (typeof value !== 'string') return;
     let text = value.trim();
@@ -164,7 +169,7 @@ function createChromeResearchSession({ profileDir, allowedUrl, getChromium, crea
     }
 
     async function open(visible, forResearch = true) {
-        if (isManualChromeRunning(manualBrowsers.get(profileDir))) {
+        if (activeManualBrowser(profileDir)) {
             throw Object.assign(new Error('Feche a janela do Chrome dedicada ao login e clique em Retomar.'), {
                 code: 'research_chrome_manual_open'
             });
@@ -279,16 +284,27 @@ function createChromeResearchSession({ profileDir, allowedUrl, getChromium, crea
         if (url !== STORE && !allowedUrl(url)) return Promise.reject(new Error('Endereço de configuração inválido.'));
         epoch++;
         return serialize(async () => {
-            if (isManualChromeRunning(manualBrowsers.get(profileDir))) return true;
-            await closeContext();
-            collectVisible = false;
-            lostContext = false;
-            const child = await launchManualChrome({ profileDir, url });
-            manualBrowsers.set(profileDir, child);
-            child.once('exit', () => {
-                if (manualBrowsers.get(profileDir) === child) manualBrowsers.delete(profileDir);
-            });
-            return true;
+            const current = activeManualBrowser(profileDir);
+            if (current) {
+                if (current.url === url) return current.ready;
+                const action = url === STORE ? 'Configurar Avant Pro no Chrome' : 'Mostrar navegador';
+                throw Object.assign(new Error(`A janela manual do Chrome da pesquisa foi aberta para outro endereço. Feche essa janela e clique em ${action}.`),
+                    { code: 'research_chrome_manual_open' });
+            }
+            const entry = { url, child: null };
+            const release = () => {
+                if (manualBrowsers.get(profileDir) === entry) manualBrowsers.delete(profileDir);
+            };
+            // A new session for the same owner can arrive while Chrome is still starting.
+            manualBrowsers.set(profileDir, entry);
+            entry.ready = closeContext().then(async () => {
+                collectVisible = false;
+                lostContext = false;
+                entry.child = await launchManualChrome({ profileDir, url });
+                entry.child.once('exit', release);
+                return true;
+            }).catch(error => { release(); throw error; });
+            return entry.ready;
         }).catch(error => { throw chromeFailure(error); });
     }
 
@@ -560,6 +576,7 @@ function createChromeResearchSession({ profileDir, allowedUrl, getChromium, crea
                 await getPage(revision, epoch, { prepareOnly: true });
             },
             navigate, executeJavaScript: code => evaluate(code),
+            inspectMercadoLivreAuth: () => evaluate(mercadoLivreAuthScript(), { inspectLogin: true }),
             readLoadingPanel: (code, signal) => evaluate(code, { waitForPanel: true, signal }),
             ensureAvantSession, deferRecommendationMedia, getURL, getResumeURL: () => lastUrl,
             isLoading: () => loading,

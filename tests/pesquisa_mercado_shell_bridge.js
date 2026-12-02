@@ -121,6 +121,14 @@ async function main() {
     assert.deepStrictEqual(commands.at(-1), { authToken: 'fixture-token', avantLoginEmail: 'operator@example.test', category });
     await send('resume', { authToken: 'fixture-token', jobId: 'saved-job', avantLoginEmail: 'operator@example.test' });
     assert.deepStrictEqual(resumeCalls.at(-1), { authToken: 'fixture-token', avantLoginEmail: 'operator@example.test', jobId: 'saved-job' });
+    const visibleResume = { authToken: 'fixture-token', jobId: 'saved-job', collectVisible: true };
+    await send('resume', visibleResume);
+    assert.deepStrictEqual(resumeCalls.at(-1), visibleResume);
+    const accepted = resumeCalls.length;
+    for (const collectVisible of [false, 'true', 1, null]) await send('resume', { ...visibleResume, collectVisible });
+    await send('resume', { authToken: 'fixture-token', collectVisible: true });
+    await send('resume', visibleResume, 'https://evil.example');
+    assert.strictEqual(resumeCalls.length, accepted);
     await send('refresh-names', { authToken: 'fixture-token', jobId: 'saved-job', avantLoginEmail: 'operator@example.test' });
     assert.deepStrictEqual(namesCalls.at(-1), { authToken: 'fixture-token', avantLoginEmail: 'operator@example.test', jobId: 'saved-job' });
     const beforeInvalidEmail = commands.length;

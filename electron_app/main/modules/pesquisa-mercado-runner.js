@@ -93,6 +93,10 @@ function isMarketplaceAccessPause(error) {
     return error?.code === 'marketplace_http_403' || error?.code === 'marketplace_http_429';
 }
 
+function isMercadoLivreAuthReason(reason) {
+    return reason === 'ml_login_required' || reason === 'ml_verification_required';
+}
+
 function isResearchNavigationPause(error) {
     return isMarketplaceAccessPause(error) || error?.code === CHROME_CLEANUP_PENDING;
 }
@@ -882,15 +886,33 @@ class PesquisaMercadoRunner {
         }
     }
 
-    async resume(jobId) {
+    async resume(jobId, { collectVisible = false } = {}) {
         if (this.task) {
             if (this.job.id !== jobId) throw new Error('Outra pesquisa ja esta em execucao.');
             if (!this.stopStatus) return this.snapshot();
             await this.task;
         }
-        const response = await this.api('GET', `${ROOT}/${encodeURIComponent(jobId)}`);
-        if (!response.job || !ACTIVE.has(response.job.status)) throw new Error('Esta pesquisa ja foi encerrada.');
-        return this.attach(response.job);
+        const resource = `${ROOT}/${encodeURIComponent(jobId)}`;
+        let { job } = await this.api('GET', resource);
+        if (!job || !ACTIVE.has(job.status)) throw new Error('Esta pesquisa ja foi encerrada.');
+        if (collectVisible) {
+            if (this.namesTask) throw new Error('Aguarde a recuperação dos nomes antes de retomar a pesquisa.');
+            const checkCategoryPause = current => {
+                assertMarketplaceRetryAllowed(current?.checkpoint);
+                const access = marketplacePause(current);
+                if (access?.status !== 403 || access.stage !== 'category') {
+                    throw new Error('O estado da pesquisa mudou. Confira o progresso antes de retomar.');
+                }
+            };
+            checkCategoryPause(job);
+            if (job.checkpoint.collectVisible !== true) {
+                ({ job } = await this.api('PATCH', resource + '/checkpoint', {
+                    collect_visible: true, generation: Number(job.generation || 0)
+                }));
+                checkCategoryPause(job);
+            }
+        }
+        return this.attach(job);
     }
 
     async recoverIncomplete(jobId, expectedRevision) {
@@ -1016,6 +1038,22 @@ class PesquisaMercadoRunner {
         } catch (_error) { return ''; }
     }
 
+    async inspectCategoryDenial(error) {
+        if (error.status !== 403 || error.stage !== 'category' || !error.publicUrl || !this.browser.inspectMercadoLivreAuth) return;
+        const deniedDocumentIsCurrent = () => {
+            const response = this.browser.getNavigationStatus?.();
+            return response?.statusCode === 403 && !response.didNotCommit && publicMarketplacePage(response.url) === error.publicUrl
+                && publicMarketplacePage(this.browser.getURL()) === error.publicUrl;
+        };
+        if (!deniedDocumentIsCurrent()) return;
+        const reason = await this.browser.inspectMercadoLivreAuth().catch(() => '');
+        this.check();
+        if (deniedDocumentIsCurrent() && isMercadoLivreAuthReason(reason)) {
+            error.waitingLogin = true;
+            error.marketplaceAuthReason = reason;
+        }
+    }
+
     async read(url, purpose = 'category', navigationCategoryId = '', expectedChild = null, browseTransition = false) {
         if (!allowedUrl(url)) throw new Error('Link de pesquisa fora do Mercado Livre.');
         let pendingBrowseUrl = '';
@@ -1028,6 +1066,8 @@ class PesquisaMercadoRunner {
             const isCategory = purpose === 'category' || purpose === 'navigation' || purpose === 'category-transport' || purpose === 'category-route';
             const stage = purpose === 'first-page' || purpose === 'seller' ? 'seller' : purpose === 'item' ? 'product' : 'category';
             const isCategoryOptions = purpose === 'category-options';
+            const isCategoryEntry = purpose === 'navigation' || isCategoryOptions
+                || isOfficialIndex && !!this.officialNavigation || purpose === 'category-route' && !!expectedChild;
             const recoveringTrendsLanding = purpose === 'navigation' && expectedChild?.preferTrendsChildren === true;
             const verifyDestination = isCategory || isOfficialIndex;
             const categoryId = isOfficialIndex ? '' : ['navigation', 'category-transport', 'category-route'].includes(purpose) ? navigationCategoryId : this.officialCategoryId();
@@ -1038,12 +1078,21 @@ class PesquisaMercadoRunner {
             for (let poll = 0; poll < maxPolls; poll += 1) {
                 await this.wait(450);
                 this.check();
-                assertMarketplaceNavigation(this.browser, stage);
+                try { assertMarketplaceNavigation(this.browser, stage); }
+                catch (error) {
+                    await this.inspectCategoryDenial(error);
+                    if (!error.waitingLogin && isCategoryEntry && error.status === 403 && error.publicUrl
+                        && canonicalUrl(error.publicUrl) === canonicalUrl(url)) error.categoryEntryDenied = true;
+                    throw error;
+                }
                 if (purpose === 'category-route') {
                     const status = this.categoryRouteStatus(this.browser.getURL());
                     if (status >= 400) throw Object.assign(new Error('A listagem da categoria nao esta disponivel.'), {
                         status, waitingLogin: status === 401
                     });
+                } else if ((isCategory || isCategoryOptions || isOfficialIndex)
+                    && this.categoryRouteStatus(this.browser.getURL()) === 404) {
+                    throw new CategoryNavigationError('category_not_found', categoryId || navigationCategoryId);
                 }
                 page = await this.browser.executeJavaScript(this.scripts.discoveryScript());
                 if (page.authRequired || page.avantAuthRequired) {
@@ -1324,6 +1373,29 @@ class PesquisaMercadoRunner {
         catch (_error) { return null; } // Local availability does not change marketplace results.
     }
 
+    async categoryReviewTarget(checkpoint) {
+        if (!checkpoint?.currentCategory || !checkpoint.officialTaxonomy?.ancestry) return null;
+        try { validateCheckpointTaxonomy(checkpoint); }
+        catch (_error) { return null; }
+        const path = officialTaxonomyPath(checkpoint, checkpoint.currentCategory.key);
+        if (path.some(node => {
+            const category = normalizeCategory(node);
+            return !category || category.key !== node.key || category.nome !== node.nome || /[\u0000-\u001f\u007f]/.test(node.nome);
+        })) return null;
+
+        const pathIds = path.map(node => node.key);
+        const safeListing = value => validCategoryRouteUrl(value) && publicMarketplacePage(value);
+        for (let index = path.length - 1; index >= 0; index--) {
+            const { key, nome, url } = path[index];
+            if (safeListing(url) || (departmentPermalink(url) && publicMarketplacePage(url))) return { key, nome, url };
+            const ids = pathIds.slice(0, index + 1);
+            const cached = await this.categoryRouteStorage('get', ids);
+            const candidate = [cached, publishedCategoryListing(ids), publishedLeafPermalink(checkpoint, key)].find(safeListing);
+            if (candidate) return { key, nome, url: candidate };
+        }
+        return null;
+    }
+
     async readKnownCategory(key, expectedChild = null, rejectedRoutes = null) {
         const pathIds = this.officialNavigation?.pathIds?.(key);
         if (!pathIds?.length) return null;
@@ -1390,6 +1462,7 @@ class PesquisaMercadoRunner {
         if (!ancestry.length) return null;
         const result = await this.nameStep(() => discoverCategoryRouteResult({ browser: this.browser, scripts: this.scripts,
             expected: category, ancestry, seedCategoryIds, useHomeSearch, wait: this.wait, signal: this.controller.signal,
+            deniedEntryUrl: primaryError?.categoryEntryDenied ? primaryError.publicUrl : '',
             assertNavigation: () => assertMarketplaceNavigation(this.browser, 'category') }), this.controller.signal);
         const route = result.route && this.officialNavigation?.route(result.route, category);
         if (primaryError) primaryError.discoveryOutcome = result.route && !route ? 'unconfirmed' : result.outcome;
@@ -1601,8 +1674,9 @@ class PesquisaMercadoRunner {
                 if (!recoveredAncestor && (page.empty || page.anuncios?.length)) await this.rememberCategoryRoute(category.key, url, page);
             }
             catch (error) {
-                if (!canDiscover(error)) throw error;
-                const ancestor = error.navigationDependencyKey && this.findNavigationAncestor(category.key, key => key === error.navigationDependencyKey);
+                if (!error.categoryEntryDenied && !canDiscover(error)) throw error;
+                const ancestor = !error.categoryEntryDenied && error.navigationDependencyKey
+                    && this.findNavigationAncestor(category.key, key => key === error.navigationDependencyKey);
                 if (ancestor && !url) {
                     try {
                         if (await this.recoverCategoryAncestor(category, ancestor)) {
@@ -1624,6 +1698,8 @@ class PesquisaMercadoRunner {
                 if (!discovered || attemptedRoutes.has(discovered.url)) throw error;
                 try { page = await readRoute(discovered.url, true); }
                 catch (routeError) {
+                    // Retain the original access pause if the alternate listing cannot be confirmed.
+                    if (error.categoryEntryDenied && canDiscover(routeError)) throw error;
                     if (error.discoveryOutcome) routeError.discoveryOutcome = error.discoveryOutcome;
                     throw routeError;
                 }
@@ -2793,19 +2869,21 @@ class PesquisaMercadoRunner {
                 avant_extension_missing: 'avant_extension_missing',
                 research_chrome_manual_open: 'Feche a janela do Chrome dedicada ao login e clique em Retomar.'
             };
-            const marketplacePaused = isMarketplaceAccessPause(err);
+            const marketplaceDenied = isMarketplaceAccessPause(err);
+            const marketplaceAuthReason = err.marketplaceAuthReason || (isMercadoLivreAuthReason(err.code) ? err.code : '');
+            const marketplacePaused = marketplaceDenied && !marketplaceAuthReason;
             const browserPaused = ['research_browser_closed', 'research_chrome_manual_open', CHROME_CLEANUP_PENDING].includes(err.code);
             const detailPaused = err.code === AVANT_DETAIL_UNCONFIRMED;
             this.job.status = this.stopStatus || (marketplacePaused || browserPaused || detailPaused ? 'paused'
                 : err.waitingLogin || err.status === 401 || err.status === 403 ? 'waiting_login' : 'failed');
-            if (marketplacePaused) {
+            if (marketplaceDenied) {
                 this.checkpoint.marketplaceAccess = { status: err.status, stage: err.stage, retryAt: err.retryAt };
                 if (err.status === 403 && err.publicUrl) this.checkpoint.marketplaceAccess.url = err.publicUrl;
             }
             if (!this.stopStatus) {
                 const browserMessage = marketplacePaused || detailPaused || err.code === CHROME_CLEANUP_PENDING
                     ? err.message : Object.hasOwn(browserMessages, err.code) ? browserMessages[err.code] : '';
-                this.setProgress(this.job.status, browserMessage || (err.waitingLogin ? err.message
+                this.setProgress(this.job.status, marketplaceAuthReason || browserMessage || (err.waitingLogin ? err.message
                     : this.job.status === 'waiting_login' ? 'Atualize o login e clique em Retomar.' : 'Pesquisa interrompida; o progresso foi preservado.'));
             }
             try { await this.save(); } catch (_saveError) { this.emit(this.snapshot()); }

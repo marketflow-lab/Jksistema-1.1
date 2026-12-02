@@ -163,7 +163,8 @@ function exactSeeds(page, categoryIds) {
 const noRoute = Object.freeze({ outcome: 'unconfirmed', route: null });
 const ambiguous = Object.freeze({ outcome: 'ambiguous', route: null });
 
-async function discoverCategoryRouteResult({ browser, scripts, expected, ancestry, seedCategoryIds = [], useHomeSearch = false, wait, signal, assertNavigation }) {
+async function discoverCategoryRouteResult({ browser, scripts, expected, ancestry, seedCategoryIds = [], useHomeSearch = false,
+    deniedEntryUrl = '', wait, signal, assertNavigation }) {
     if (!expected || !ID.test(expected.key || '') || typeof expected.nome !== 'string' || !expected.nome.trim() || expected.nome.length > 400
         || !Array.isArray(ancestry) || !ancestry.length || ancestry.length > 32
         || ancestry.some(node => !node || !ID.test(node.key || '') || typeof node.nome !== 'string' || !node.nome.trim())
@@ -218,6 +219,12 @@ async function discoverCategoryRouteResult({ browser, scripts, expected, ancestr
             code: 'category_access_denied', categoryUnavailable: true, navigationDependencyKey: expected.key, status: status.statusCode
         });
     };
+    const assertPageAccess = page => {
+        if (page?.authRequired || page?.avantAuthRequired) {
+            const reason = page.authReason || (page.authRequired ? 'ml_login_required' : 'avant_login_required');
+            throw Object.assign(new Error(reason), { waitingLogin: true, reason });
+        }
+    };
     const pageState = async () => {
         checkAccess();
         let page;
@@ -225,10 +232,7 @@ async function discoverCategoryRouteResult({ browser, scripts, expected, ancestr
         catch (error) { if (navigationContextChanged(error)) return { page: {}, url: '', settled: false }; throw error; }
         checkAccess();
         if (!page || typeof page !== 'object') return { page: {}, url: '', settled: false };
-        if (page.authRequired || page.avantAuthRequired) {
-            const reason = page.authReason || (page.authRequired ? 'ml_login_required' : 'avant_login_required');
-            throw Object.assign(new Error(reason), { waitingLogin: true, reason });
-        }
+        assertPageAccess(page);
         const actual = publicUrl(browser.getURL()), observed = publicUrl(page.url);
         return { page, url: actual, settled: !!actual && actual === observed && page.readyState !== 'loading'
             && !(typeof browser.isLoading === 'function' && browser.isLoading()) };
@@ -236,9 +240,23 @@ async function discoverCategoryRouteResult({ browser, scripts, expected, ancestr
     try {
         check();
         if (useHomeSearch === true) {
-            // An independent form is for route failures. A pending account check or HTTP denial still owns the current page.
             const current = browser.getURL();
-            if (current && current !== 'about:blank' && entryPageKey(current) !== entryKey) {
+            const deniedEntry = publicUrl(deniedEntryUrl);
+            const deniedResponse = deniedEntry && browser.getNavigationStatus?.();
+            const isDeniedEntry = response => response?.statusCode === 403 && publicUrl(response.url) === deniedEntry;
+            // A committed 403 page can still display a verification request.
+            if (isDeniedEntry(deniedResponse) && (deniedResponse.didNotCommit || publicUrl(current) === deniedEntry)
+                && entryPageKey(deniedEntry) !== entryKey) {
+                if (!deniedResponse.didNotCommit) {
+                    const page = await step(() => browser.executeJavaScript(scripts.discoveryScript()));
+                    if (publicUrl(browser.getURL()) !== deniedEntry || !isDeniedEntry(browser.getNavigationStatus?.())) {
+                        checkAccess();
+                        return noRoute;
+                    }
+                    if (publicUrl(page?.url) === deniedEntry) assertPageAccess(page);
+                }
+                await step(() => browser.navigate(searchEntry, controller.signal));
+            } else if (current && current !== 'about:blank' && entryPageKey(current) !== entryKey) {
                 checkAccess();
                 if (!publicUrl(current) || !(await pageState()).settled) return noRoute;
             }
@@ -310,10 +328,10 @@ async function discoverCategoryRouteResult({ browser, scripts, expected, ancestr
         return routes.size ? ambiguous : noRoute;
     } catch (error) {
         if (signal?.aborted) throw abortError();
-        if (error.code === 'marketplace_http_403' || error.code === 'marketplace_http_429') throw error;
+        if (error.waitingLogin || error.code === 'marketplace_http_403' || error.code === 'marketplace_http_429') throw error;
         assertNavigation?.();
         if (error.discoveryTimedOut || controller.signal.aborted) return { outcome: 'timeout', route: null };
-        if (error.waitingLogin || ['category_access_denied', 'research_chrome_cleanup_pending'].includes(error.code)) throw error;
+        if (['category_access_denied', 'research_chrome_cleanup_pending'].includes(error.code)) throw error;
         if (error.code === 'category_load_timeout' || error.name === 'TimeoutError') return { outcome: 'timeout', route: null };
         return noRoute;
     } finally {
