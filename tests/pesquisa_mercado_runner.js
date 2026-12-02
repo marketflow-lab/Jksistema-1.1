@@ -899,6 +899,59 @@ async function publishedSkateBrakeListingReachesItsSeller() {
     }
 }
 
+async function publishedHuntingPartsListingUsesTheExactCategory() {
+    const home = base + '/';
+    const department = { key: 'MLB1276', nome: 'Esportes e Fitness', url: base + '/c/esportes-e-fitness' };
+    const alias = (key, nome) => ({ key, nome, url: 'https://lista.mercadolivre.com.br/_CatId_' + key });
+    const camping = alias('MLB1362', 'Camping, Caça e Pesca');
+    const hunting = alias('MLB438947', 'Artigos para Caça');
+    const parts = alias('MLB412088', 'Peças');
+    const path = [department, camping, hunting, parts];
+    const pathIds = path.map(node => node.key);
+    const listing = 'https://lista.mercadolivre.com.br/esportes-fitness/camping-caca-pesca/artigos-caca/pecas/*_NoIndex_True';
+    const httpStatus = url => url === department.url || url === home ? 403 : 200;
+    const fixture = (documentId, verificationUrl) => {
+        const store = memoryCategoryRoutes();
+        const result = categoryRouteFixture(path, offer => ({
+            [listing]: verificationUrl
+                ? { url: verificationUrl, readyState: 'complete', authRequired: true, authReason: 'ml_verification_required' }
+                : { readyState: 'complete', categoryDocumentIdentity: true, effectiveCategoryId: documentId, anuncios: [offer] }
+        }), store, httpStatus);
+        if (verificationUrl) {
+            const { browser } = result.h.runner;
+            const getURL = browser.getURL.bind(browser);
+            browser.getURL = () => getURL() === listing ? verificationUrl : getURL();
+        }
+        return { ...result, store };
+    };
+
+    const direct = fixture(parts.key);
+    await direct.run();
+    assert.equal(direct.h.visited[0], listing, 'the published listing opens first without a saved route');
+    assert(!direct.h.visited.includes(department.url) && !direct.h.visited.includes(home));
+    assert.equal(direct.h.saved().status, 'completed');
+    assert.equal(direct.h.saved().counters.pages, 1);
+    assert.equal(direct.h.vendors.get('id:111').anuncios[0].categoria_key, parts.key);
+    assert.equal(await direct.store.get(pathIds), listing);
+
+    const wrongCategory = fixture(hunting.key);
+    await wrongCategory.run();
+    assert.equal(wrongCategory.h.visited[0], listing);
+    assert.equal(wrongCategory.h.saved().counters.pages, 0);
+    assert.equal(wrongCategory.h.vendors.size, 0);
+    assert(!wrongCategory.h.visited.includes(wrongCategory.offer.url));
+    assert.equal(await wrongCategory.store.get(pathIds), null);
+
+    const verification = fixture(null, base + '/gz/account-verification');
+    await verification.run();
+    assert.deepEqual(verification.h.visited, [listing], 'a verification redirect stops navigation');
+    assert.equal(verification.h.saved().status, 'waiting_login');
+    assert.equal(verification.h.saved().message, 'ml_verification_required');
+    assert.equal(verification.h.saved().counters.pages, 0);
+    assert.equal(verification.h.vendors.size, 0);
+    assert.equal(await verification.store.get(pathIds), null);
+}
+
 async function recoveredCategoryListingIsRevalidatedBeforeReuse() {
     const listings = 'https://lista.mercadolivre.com.br/';
     const leaf = { key: 'MLB122194', nome: 'Elastômeros', url: listings + 'fixture-rota-anterior/' };
@@ -3680,6 +3733,7 @@ async function manualChromeOpenPausesWithoutLosingScope() {
     await officialTaxonomyScope();
     await motorcycleChassisHandles();
     await publishedSkateBrakeListingReachesItsSeller();
+    await publishedHuntingPartsListingUsesTheExactCategory();
     await recoveredCategoryListingIsRevalidatedBeforeReuse();
     await categoryEntryFailureTriesAnIndependentOfficialRoute();
     await gateAutomationParts();

@@ -10,7 +10,8 @@ const listingPaths = new Map([
     ['MLB1574', '/casa-moveis-decoracao/'],
     ['MLB5672', '/acessorios-veiculos/'],
     ['MLB1368', '/arte-papelaria-armarinho/'],
-    ['MLB1276/MLB1293/MLB455558/MLB417840', '/esportes-fitness/patin-skateboard/pecas/freios-patins/']
+    ['MLB1276/MLB1293/MLB455558/MLB417840', '/esportes-fitness/patin-skateboard/pecas/freios-patins/'],
+    ['MLB1276/MLB1362/MLB438947/MLB412088', '/esportes-fitness/camping-caca-pesca/artigos-caca/pecas/*_NoIndex_True']
 ]);
 
 function publishedCategoryListing(pathIds) {
