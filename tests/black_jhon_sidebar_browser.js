@@ -986,7 +986,9 @@ async function run() {
       const scenario = await newScenario(browser, baseUrl, { full: false, statusReady: false, taskStatus: 503 });
       const { context, page, calls, pageErrors } = scenario;
       await page.locator('#jk-codex-panel.aberto').waitFor();
-      assert.match(await page.locator('#jk-codex-status').textContent(), /indisponivel/i);
+      const status = page.locator('#jk-codex-status');
+      await status.filter({ hasText: /indisponivel/i }).waitFor();
+      assert.match(await status.textContent(), /indisponivel/i);
       await page.locator('#jk-codex-input').fill('Explique este teste em leitura.');
       await page.locator('#jk-codex-readonly').click();
       await page.waitForTimeout(200);
