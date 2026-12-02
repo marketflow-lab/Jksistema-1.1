@@ -207,13 +207,60 @@ def test_ten_percent_consistent_change_is_classified_symmetrically(recente, tend
     assert abs(resultado["variacao_vendas_percentual"]) == pytest.approx(10)
 
 
-def test_isolated_sales_spike_requires_review_and_counts_once_in_the_average():
+def test_isolated_sales_spike_keeps_the_displayed_average_and_limits_the_forecast():
     resultado = planejar(vendas=historico([100] * 11 + [1000]))
 
     assert resultado["tendencia_vendas"] == "indeterminada"
     assert resultado["planejamento_requer_revisao"] is True
-    assert resultado["media_mensal_prevista"] == 250
-    assert resultado["compra_sugerida"] == 1750
+    assert resultado["media_mensal"] == 250
+    assert resultado["media_mensal_prevista"] == 100
+    assert resultado["compra_sugerida"] == 600
+
+
+@pytest.mark.parametrize("mes_atual", [0, 500])
+def test_concentrated_sales_use_recent_closed_months_and_ignore_open_month(mes_atual):
+    vendas = historico([26, 70, 30, 3, 7, 0], mes_atual=mes_atual)
+    resultado = planejar(
+        vendas=vendas, saldo=0, transito=270, ciclo_compra_dias=30,
+        entradas=[{"quantidade": 270, "confirmada": False}],
+        disponibilidade_mensal={"2026-10": True},
+    )
+
+    assert resultado["media_mensal"] == pytest.approx((110 + mes_atual) / 6)
+    assert resultado["media_mensal_prevista"] == pytest.approx(10 / 3)
+    assert resultado["estoque_alvo_apos_chegada"] == 6.67
+    assert resultado["posicao_estoque"] == 270
+    assert resultado["falta_antes_chegada_quantidade"] == 20
+    assert resultado["compra_sugerida"] == 10
+
+
+@pytest.mark.parametrize(("valores", "previsao"), [
+    ([5, 5, 5, 15, 30, 40], 10),
+    ([5, 5, 6, 15, 30, 39], 95 / 6),
+])
+def test_concentration_threshold_includes_seventy_percent(valores, previsao):
+    resultado = planejar(vendas=historico(valores, mes_atual=0), saldo=0, ciclo_compra_dias=30)
+
+    assert resultado["media_mensal"] == pytest.approx(95 / 6)
+    assert resultado["media_mensal_prevista"] == pytest.approx(previsao)
+
+
+@pytest.mark.parametrize(("valores", "disponibilidade"), [
+    ([26, 70, 30, 3, 7, 0], None),
+    ([26, 70, 30, 3, 7, 0], {"2026-09": False, "2026-10": True}),
+    ([120, 0, 0, 0, 0, 5], dict.fromkeys(MESES_FECHADOS[-5:-1], True)),
+])
+def test_concentrated_sales_require_review_when_forecast_is_unreliable(valores, disponibilidade):
+    resultado = planejar(
+        vendas=historico(valores), saldo=0, ciclo_compra_dias=30,
+        disponibilidade_mensal=disponibilidade,
+    )
+
+    assert resultado["media_mensal_prevista"] is None
+    assert resultado["compra_sugerida"] == 0
+    assert resultado["planejamento_requer_revisao"] is True
+    assert resultado["motivo_revisao_previsao"]
+    json.dumps(resultado, allow_nan=False)
 
 
 def test_months_without_sales_require_confirmation_of_product_availability():

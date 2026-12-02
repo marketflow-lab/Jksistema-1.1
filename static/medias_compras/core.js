@@ -111,6 +111,7 @@
             alertaContaMotivo: String(item.alerta_estoque_conta_motivo || ''),
             reservaAtendida: item.reserva_antes_chegada_atendida === true,
             revisar: item.planejamento_requer_revisao === true,
+            motivoRevisaoPrevisao: String(item.motivo_revisao_previsao || ''),
             motivo: String(item.tendencia_motivo || ''),
             chegada: String(item.data_chegada_prevista || '').replace(/^(\d{4})-(\d{2})-(\d{2})$/, '$3/$2/$1'),
             avisos,
@@ -132,20 +133,23 @@
 
     function renderizarSetaTendenciaCompra(item) {
         const plano = obterPlanejamentoCompra(item);
-        if (!plano || !['alta', 'queda'].includes(plano.tendencia)) return '';
+        if (!plano || plano.motivoRevisaoPrevisao || !['alta', 'queda'].includes(plano.tendencia)) return '';
         return '<span class="previsao-seta previsao-seta--' + plano.tendencia + '" aria-hidden="true">' + (plano.tendencia === 'alta' ? '↑' : '↓') + '</span>';
     }
 
     function renderizarTendenciaCompra(item) {
         const plano = obterPlanejamentoCompra(item);
         if (!plano) return '';
+        if (plano.motivoRevisaoPrevisao) {
+            return '<span class="previsao-tendencia previsao-tendencia--indeterminada" title="' + escaparHtml(plano.motivoRevisaoPrevisao) + '">Revisar previsão</span>';
+        }
         return '<span class="previsao-tendencia previsao-tendencia--' + plano.tendencia + '" title="' + escaparHtml(plano.motivo) + '">' + escaparHtml(plano.textoTendencia) + '</span>';
     }
 
     function textosPlanejamentoCompra(item) {
         const plano = obterPlanejamentoCompra(item);
         if (!plano) return [numero(item && item.compra_sugerida)];
-        return [numero(item.compra_sugerida), plano.textoTendencia];
+        return [numero(item.compra_sugerida), plano.motivoRevisaoPrevisao ? 'Revisar previsão' : plano.textoTendencia];
     }
 
     function renderizarDetalhesPlanejamento(item, manual) {

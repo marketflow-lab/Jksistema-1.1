@@ -216,10 +216,10 @@ def test_sku_12_inclui_mes_atual_e_mes_zerado_excluindo_mes_anterior_ao_periodo(
         "2026-06": 12, "2026-07": 1, "2026-08": 0, "2026-09": 6, "2026-10": 15, "2026-11": 23,
     }
     assert linha["total_vendas_periodo"] == 57
-    assert linha["media_mensal"] == linha["media_mensal_prevista"] == 9.5
+    assert linha["media_mensal"] == 9.5
     assert linha["tendencia_vendas"] == "indeterminada"
-    assert linha["estoque_previsto_antes_chegada"] == 197
-    assert linha["estoque_alvo_apos_chegada"] == 66.5
+    assert linha["media_mensal_prevista"] is None
+    assert linha["motivo_revisao_previsao"]
     assert linha["compra_sugerida"] == 0
 
 
@@ -415,6 +415,56 @@ def test_ciclo_da_visao_e_do_excel_considera_mes_de_reserva(ambiente, cliente_ci
     criada = next(lista for lista in common._carregar_listas_pedidos("tenant-a") if lista["id"] == lista_id)
     quantidades = {item["SKU"]: item["Quantidade"] for item in criada["itens"]}
     assert quantidades["CICLO"] == 300
+
+
+def test_vendas_concentradas_usam_o_historico_da_conta_na_visao_e_na_lista(ambiente, cliente_ciclo):
+    raiz = ambiente / "tenant-a"
+    sku = "CONCENTRADO"
+    with (raiz / "produtos_compilado.csv").open("a", encoding="utf-8") as arquivo:
+        arquivo.write(f"{sku},0,91,Loja A\n")
+    with sqlite3.connect(raiz / "vendas_historico.db") as conn:
+        conn.executemany("INSERT INTO vendas VALUES (?,?,?,?,?,?)", [
+            (f"{sku}-{mes}", sku, f"2026-{mes:02d}-01", sku, quantidade, "Loja A")
+            for mes, quantidade in enumerate((26, 70, 30, 3, 7), start=5)
+        ])
+    banco = raiz / "estoque_historico.db"
+    with sqlite3.connect(banco) as conn:
+        conn.execute("CREATE TABLE estoque_historico (sku TEXT, data_ref TEXT, loja_sync TEXT, saldo_loja REAL)")
+        conn.execute("INSERT INTO estoque_historico VALUES (?,?,?,?)", (sku, "2026-10-10", "Loja B", 91))
+
+    item = _consultar_ciclo(cliente_ciclo, "store-a", 30)[sku]
+    assert item["media_mensal"] == pytest.approx(110 / 6)
+    assert item["media_mensal_prevista"] is None
+    assert item["compra_sugerida"] == 0
+    motivo = item["motivo_revisao_previsao"]
+
+    resposta = cliente_ciclo.post("/api/medias-compras/gerar-lista-sugestao", json={
+        "meses": 6, "store_id": "store-a", "ciclo_compra_dias": 30, "hidden_skus": [],
+    })
+    planilha = _baixar_excel_ciclo(cliente_ciclo, resposta)
+    skus_com_compra = {row[0] for row in planilha.active.iter_rows(min_row=2, values_only=True)}
+    assert sku not in skus_com_compra
+    alertas = {row[0]: row[4] for row in planilha["Alertas de estoque"].iter_rows(min_row=2, values_only=True)}
+    assert alertas[sku] == motivo
+
+    with sqlite3.connect(banco) as conn:
+        conn.execute("INSERT INTO estoque_historico VALUES (?,?,?,?)", (sku, "2026-10-10", "Loja A", 91))
+
+    item = _consultar_ciclo(cliente_ciclo, "store-a", 30)[sku]
+    assert "motivo_revisao_previsao" not in item
+    assert item["media_mensal_prevista"] == pytest.approx(10 / 3)
+    assert item["estoque_alvo_apos_chegada"] == 6.67
+    assert item["compra_sugerida"] == 10
+
+    resposta = cliente_ciclo.post("/api/medias-compras/gerar-lista-compra", json={
+        "opcao": "media_6m", "nome_lista": "Pedido de baixo giro", "loja": "Loja A",
+        "store_id": "store-a", "fornecedor_id": "supplier", "ciclo_compra_dias": 30,
+    })
+    assert resposta.status_code == 200, resposta.text
+    lista_id = resposta.json()["lista_id"]
+    lista = next(lista for lista in common._carregar_listas_pedidos("tenant-a") if lista["id"] == lista_id)
+    quantidades = {item["SKU"]: item["Quantidade"] for item in lista["itens"]}
+    assert quantidades[sku] == 10
 
 
 def test_alerta_por_conta_distingue_falta_de_saldo_desconhecido(ambiente, cliente_ciclo):

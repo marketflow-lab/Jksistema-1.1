@@ -36,7 +36,9 @@
             const tem = expressao => plano.avisos.some(texto => expressao.test(texto));
             const saldoIncerto = tem(/estoque indisponível|estoque.*incompleto/i);
             let alerta = obterAlertaFaltaPlanejamento(plano);
-            if (saldoIncerto && alerta?.tipo !== 'info') {
+            if (plano.motivoRevisaoPrevisao) {
+                alerta = { detalhe: plano.motivoRevisaoPrevisao, tipo: 'aviso' };
+            } else if (saldoIncerto && alerta?.tipo !== 'info') {
                 alerta = { detalhe: 'Saldo não confirmado. Confira o estoque atual.', tipo: 'aviso' };
             } else if (!alerta && !plano.reservaAtendida) {
                 alerta = { detalhe: 'Reserva insuficiente: a sobra não cobre 1 mês de vendas.', tipo: 'aviso' };
@@ -50,17 +52,19 @@
                 [/histórico insuficiente|não há vendas suficientes/i, 'Faltam meses de vendas para confirmar a tendência.'],
             ];
             const incerta = ['insuficiente', 'indeterminada'].includes(plano.tendencia);
-            const motivo = incerta ? (motivos.find(([expressao]) => expressao.test(plano.motivo))?.[1] || plano.motivo) : '';
+            const motivo = incerta && !plano.motivoRevisaoPrevisao
+                ? (motivos.find(([expressao]) => expressao.test(plano.motivo))?.[1] || plano.motivo) : '';
             const semData = tem(/compras confirmadas sem previsão/i);
             const regras = [
                 [/compras confirmadas sem previsão/i, 'Quantidade provisória: confirme as datas dos pedidos em andamento.'],
                 [/recebimentos com data estimada/i, 'Confirme o prazo das entregas em andamento.'],
                 [/recebimentos posteriores/i, 'Há outra entrega depois desta. Confira para evitar excesso.'],
                 [/orçamentos.*sem compra confirmada/i, 'Só compras confirmadas entram nessa conta.'],
+                [/vendas concentradas em poucos meses/i, 'A previsão usa o menor ritmo entre o mês típico e os três meses mais recentes.'],
             ];
             const avisos = [];
             for (const aviso of plano.avisos) {
-                if (iguais(aviso, plano.motivo) || /há previsão de falta|a sobra prevista|estoque indisponível|estoque.*incompleto/i.test(aviso)) continue;
+                if (iguais(aviso, plano.motivo) || iguais(aviso, plano.motivoRevisaoPrevisao) || /há previsão de falta|a sobra prevista|estoque indisponível|estoque.*incompleto/i.test(aviso)) continue;
                 if (semData && /recebimentos com data estimada/i.test(aviso)) continue;
                 const texto = regras.find(([expressao]) => expressao.test(aviso))?.[1] || aviso;
                 if (!avisos.includes(texto)) avisos.push(texto);

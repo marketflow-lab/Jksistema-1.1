@@ -62,6 +62,12 @@ const itens = [
       'Orçamentos ou outras quantidades sem compra confirmada não abastecem esta previsão.',
       'Há previsão de falta antes da chegada. A nova compra não repõe as vendas perdidas nesse intervalo.',
     ] },
+  { ...base, sku: '006', media_mensal_prevista: null, compra_sugerida: 0,
+    tendencia_vendas: 'indeterminada', planejamento_requer_revisao: true,
+    estoque_previsto_antes_chegada: null, estoque_previsto_apos_chegada: null,
+    reserva_antes_chegada_quantidade: null,
+    motivo_revisao_previsao: 'Houve registro de saldo zerado na loja. Revise a demanda antes de comprar.',
+  },
   { ...base, sku: '79', media_mensal: 124.33, total_vendas_periodo: 770,
     saldo_atual_estoque: 0, estoque_em_transito: 700, posicao_estoque: 700,
     transito_confirmado: 0, transito_em_analise_quantidade: 700,
@@ -210,6 +216,12 @@ const itens = [
     assert.strictEqual(await balao.locator('.compra-planejamento-alerta').count(), 1, 'A falta e a reserva não devem gerar alertas duplicados');
     assert(resumoBaixoGiro.includes('29 un antes da entrega'), 'O resumo deve preservar a quantidade prevista em falta');
     assert.strictEqual(resumoBaixoGiro.split('Houve meses sem venda.').length - 1, 1);
+    assert.strictEqual((await linha('006').locator('.previsao-tendencia').textContent()).trim(), 'Revisar previsão');
+    assert.strictEqual((await linha('006').locator('.previsao-detalhe').textContent()).trim(), 'Prev. —');
+    await linha('006').locator('.compra-sugerida-editavel').hover();
+    await balao.waitFor({ state: 'visible' });
+    assert((await balao.locator('.compra-planejamento-alerta').textContent()).includes('registro de saldo zerado na loja'));
+    assert.strictEqual(await metrica('Após receber').textContent(), '—');
     assert(!resumoBaixoGiro.includes('Reserva insuficiente'), 'O alerta de falta já explica o risco principal');
     assert(!resumoBaixoGiro.includes('33,83'), 'A meta em unidades não precisa repetir o saldo após receber');
     assert(resumoBaixoGiro.includes('Só compras confirmadas entram nessa conta.'));

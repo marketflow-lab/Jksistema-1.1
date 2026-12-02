@@ -19,6 +19,7 @@ from backend.services.medias_compras_historico import ler_historico_vendas
 from backend.services.cadastro_compatibilidade import resolver_loja_ativa_para_leitura
 from backend.services.medias_compras_planejamento import (
     campos_planejamento,
+    disponibilidade_mensal_por_sku,
     entradas_planejamento_por_sku,
     filtrar_estoque_loja,
     validar_ciclo_compra_dias,
@@ -342,6 +343,10 @@ def _api_medias_compras_visao_sync(
             if etapas is not None else carregar_estoque()
         )
         saldo_por_sku = estoque.saldo
+        disponibilidade_por_sku = disponibilidade_mensal_por_sku(
+            client_id, tenant_path=get_tenant_path(client_id), loja=loja_sel,
+            store_id=store_id_escopo, data_referencia=fim_periodo,
+        ) if historico_planejamento else {}
 
         # Estoque presente no fluxo de Importacoes, com detalhamento por lista.
         @etapa("transito")
@@ -424,6 +429,7 @@ def _api_medias_compras_visao_sync(
                 data_referencia=fim_periodo,
                 entradas_previstas=entradas_por_sku.get(sku, []),
                 ciclo_compra_dias=ciclo_compra_dias,
+                disponibilidade_mensal=disponibilidade_por_sku.get(sku),
             )
             if not estoque.completo and reposicao.get("planejamento_versao"):
                 reposicao["planejamento_requer_revisao"] = True

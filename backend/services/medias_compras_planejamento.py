@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import calendar
 import math
+import sqlite3
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
 from fastapi import HTTPException
 
 from backend.services import medias_compras_common as common
+from backend.services.cadastro_compatibilidade import resolver_loja_ativa_para_leitura
 
 
 _STATUS_CONFIRMADOS = {
@@ -147,6 +150,46 @@ def _entradas_por_sku(listas, *, loja, store_id, data_referencia,
     return mapa
 
 
+def disponibilidade_mensal_por_sku(client_id, *, tenant_path, loja, store_id, data_referencia):
+    """Read store stock snapshots without repairing or initializing the history."""
+    referencia = _data(data_referencia)
+    if not store_id or referencia is None:
+        return {}
+    root = Path(tenant_path).resolve()
+    banco = (root / "estoque_historico.db").resolve()
+    if banco.parent != root or not banco.is_file():
+        return {}
+    loja_validada = resolver_loja_ativa_para_leitura(client_id, loja)
+    if loja_validada.get("store_id") != store_id:
+        return {}
+
+    fim = referencia.replace(day=1)
+    inicio = _somar_meses(fim, -6)
+    disponibilidade = {}
+    try:
+        conexao = sqlite3.connect(banco.as_uri() + "?mode=ro", uri=True, timeout=0.5)
+        try:
+            linhas = conexao.execute(
+                """
+                SELECT sku, substr(data_ref, 1, 7), MIN(saldo_loja)
+                FROM estoque_historico
+                WHERE loja_sync = ? COLLATE NOCASE AND data_ref >= ? AND data_ref < ?
+                GROUP BY sku, substr(data_ref, 1, 7)
+                """,
+                (loja, inicio.isoformat(), fim.isoformat()),
+            )
+            for sku, mes, menor_saldo in linhas:
+                sku = common._normalizar_sku_mes(sku)
+                if sku and menor_saldo is not None:
+                    meses = disponibilidade.setdefault(sku, {})
+                    meses[mes] = meses.get(mes, True) and _numero(menor_saldo) > 0
+        finally:
+            conexao.close()
+    except sqlite3.Error:
+        return {}
+    return disponibilidade
+
+
 def campos_planejamento(resultado):
     """Keep existing response fields intact and expose only additive forecasts."""
     nomes = (
@@ -159,7 +202,7 @@ def campos_planejamento(resultado):
         "risco_ruptura_antes_chegada", "avisos_planejamento", "transito_confirmado",
         "planejamento_requer_revisao", "transito_sem_previsao_quantidade",
         "transito_em_analise_quantidade", "pedidos_considerados_quantidade",
-        "abatimento_pedidos_quantidade", "ciclo_compra_dias",
+        "abatimento_pedidos_quantidade", "ciclo_compra_dias", "motivo_revisao_previsao",
     )
     return {nome: resultado[nome] for nome in nomes if nome in resultado}
 

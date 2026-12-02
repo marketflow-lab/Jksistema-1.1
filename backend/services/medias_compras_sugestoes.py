@@ -29,6 +29,7 @@ from backend.services.medias_compras_fiscal import *
 from backend.services.medias_compras_visao import api_medias_compras_visao
 from backend.services.medias_compras_historico import ler_historico_vendas
 from backend.services.medias_compras_planejamento import (
+    disponibilidade_mensal_por_sku,
     entradas_planejamento_por_sku,
     filtrar_estoque_loja,
     validar_ciclo_compra_dias,
@@ -272,6 +273,11 @@ def _api_medias_compras_gerar_lista_compra_sync(
                 for sku, item in vendas_por_sku.items()
             }
 
+        disponibilidade_por_sku = disponibilidade_mensal_por_sku(
+            client_id, tenant_path=get_tenant_path(client_id), loja=loja_sel,
+            store_id=store_id_escopo, data_referencia=fim_periodo,
+        ) if historico_planejamento else {}
+
         # Estoque atual por SKU considerando a loja selecionada.
         saldo_por_sku = {}
         estoque_completo = False
@@ -406,6 +412,7 @@ def _api_medias_compras_gerar_lista_compra_sync(
                 data_referencia=fim_periodo,
                 entradas_previstas=entradas_por_sku.get(sku, []),
                 ciclo_compra_dias=req.ciclo_compra_dias,
+                disponibilidade_mensal=disponibilidade_por_sku.get(sku),
             )
             planejamento_requer_revisao = planejamento_requer_revisao or bool(reposicao.get("planejamento_requer_revisao"))
             avisos_planejamento.update(reposicao.get("avisos_planejamento") or [])
@@ -762,7 +769,8 @@ def _api_medias_compras_gerar_lista_sugestao_sync(
         if sku.strip().upper() in skus_ocultos:
             continue
         if ciclo_compra_dias is not None:
-            motivo = item_original.get("alerta_estoque_conta_motivo")
+            motivo = (item_original.get("alerta_estoque_conta_motivo")
+                      or item_original.get("motivo_revisao_previsao"))
             if motivo or item_original.get("risco_ruptura_antes_chegada"):
                 alertas_estoque.append((
                     sku,

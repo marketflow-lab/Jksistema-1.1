@@ -19,6 +19,8 @@ def _categoria_diagnostico(path):
         return "fotos"
     if name.startswith("vendas_historico"):
         return "vendas_wal" if name.endswith("-wal") else "vendas_journal" if name.endswith("-journal") else "vendas_db"
+    if name in ("estoque_historico.db", "estoque_historico.db-wal", "estoque_historico.db-journal"):
+        return "estoque"
     if name.startswith("cadastro_produtos"):
         return "cadastro"
     if name.startswith("cadastro_custos"):
@@ -205,7 +207,7 @@ def capturar_fontes(tenant, *, detalhe=False, extras=(), alvo="", snapshot=None,
     if detalhe:
         fixed.add("favoritos_planilhas_lojas.json")
     else:
-        fixed.add("listas_pedidos.json")
+        fixed.update(("listas_pedidos.json", "estoque_historico.db"))
     paths.update(root / name for name in fixed)
     # Inventory only files actually consulted. Sync progress and unrelated
     # settings must not invalidate a result or exhaust its consistency retry.
