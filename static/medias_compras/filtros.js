@@ -15,6 +15,24 @@
             });
         }
 
+        function atualizarControlesPlanejamento() {
+            document.querySelectorAll('[data-jk-action="ciclo-compra"]').forEach(btn => {
+                const ativo = Number(btn.dataset.cicloCompraDias) === cicloCompraDiasAtual;
+                btn.classList.toggle('active', ativo);
+                btn.setAttribute('aria-pressed', String(ativo));
+            });
+            const meta = obterMetaAposReceber(cicloCompraDiasAtual);
+            document.querySelectorAll('[data-meta-compra]').forEach(el => { el.textContent = meta + ' meses'; });
+            const cicloModal = document.getElementById('cicloCompraModal');
+            if (cicloModal) cicloModal.textContent = cicloCompraDiasAtual + ' dias';
+            const escopo = document.getElementById('planejamentoEscopo');
+            if (escopo) {
+                escopo.textContent = lojaEspecificaSelecionada()
+                    ? 'Alerta de falta antes da entrega · ' + lojaSelecionada
+                    : 'Projeção consolidada. Selecione uma loja para ver o alerta por conta.';
+            }
+        }
+
         function renderBotoesLojas(lojas) {
             const box = document.getElementById('lojaBotoes');
             if (!box) return;
@@ -317,6 +335,7 @@
 
         return {
             atualizarBotoesPeriodo,
+            atualizarControlesPlanejamento,
             renderBotoesLojas,
             carregarLojas,
             setStatus,

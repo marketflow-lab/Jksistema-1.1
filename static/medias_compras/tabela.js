@@ -226,7 +226,7 @@
                 }
                 th.dataset.colKey = chavesColunasAtuais[idx] || ('col_' + idx);
                 if (th.dataset.colKey === 'media_mensal') th.title = 'Venda média mensal (VMM) do período. O sistema divide o total vendido pelo número de meses exibidos, incluindo o mês atual.';
-                if (th.dataset.colKey === 'compra_sugerida') th.title = 'A sugestão usa a média mensal do período para completar 7 meses de estoque após a entrega. Passe o mouse sobre a quantidade para ver o saldo previsto antes da entrega e a reserva de 1 mês.';
+                if (th.dataset.colKey === 'compra_sugerida') th.title = 'Meta de ' + obterMetaAposReceber(cicloCompraDiasAtual) + ' meses após receber, incluindo a reserva de 1 mês. Passe o mouse sobre a quantidade para ver a projeção.';
                 if (th.dataset.colKey.startsWith('mes_')) {
                     th.classList.add('col-venda-mes', (idx - inicioMeses) % 2 === 0 ? 'col-venda-mes-a' : 'col-venda-mes-b');
                     if (idx === inicioMeses) th.classList.add('col-venda-mes-primeira');
@@ -256,11 +256,12 @@
             const posicaoEstoqueNivel = Number(i.posicao_estoque || 0);
             const mesesRestantesNivel = calcularCoberturaMeses(posicaoEstoqueNivel, mediaMensalNivel) ?? 999;
             const planejamento = obterPlanejamentoCompra(i);
+            const alertaFalta = obterAlertaFaltaPlanejamento(planejamento);
 
             if (modo !== 'ocultados' && planejamento) {
-                if (planejamento.riscoRuptura) {
+                if (alertaFalta?.tipo === 'aviso') {
                     tr.classList.add('risco-critico');
-                } else if (!planejamento.reservaAtendida || planejamento.revisar || compraSugeridaNivel > 0) {
+                } else if (alertaFalta || !planejamento.reservaAtendida || planejamento.revisar || compraSugeridaNivel > 0) {
                     tr.classList.add('risco-atencao');
                 }
             } else if (modo !== 'ocultados' && compraSugeridaNivel > 0) {
@@ -283,7 +284,11 @@
             const alertaSemVenda = String(i.aviso_sem_venda || '').trim();
             const tituloAnuncio = escaparHtml(i.titulo_anuncio || '');
             const alertaHtml = alertaSemVenda ? '<div class="produto-alerta-sem-venda">' + escaparHtml(alertaSemVenda) + '</div>' : '';
-            tds.push('<td class="titulo-anuncio" title="' + tituloAnuncio + '">' + tituloAnuncio + alertaHtml + '</td>');
+            const faltaHtml = alertaFalta
+                ? '<span class="previsao-alerta-estoque previsao-alerta-estoque--' + alertaFalta.tipo
+                    + '" title="' + escaparHtml(alertaFalta.detalhe) + '">' + escaparHtml(alertaFalta.texto) + '</span>'
+                : '';
+            tds.push('<td class="titulo-anuncio" title="' + tituloAnuncio + '">' + tituloAnuncio + alertaHtml + faltaHtml + '</td>');
 
             colunasMeses.forEach((c, idxMes) => {
                 const v = i.vendas_mensais ? i.vendas_mensais[c.key] : 0;

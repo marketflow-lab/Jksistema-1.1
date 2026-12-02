@@ -79,6 +79,8 @@ const itens = [
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     const errors = [];
+    const consultas = [];
+    const exportacoes = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.route('**/*', async route => {
       const url = new URL(route.request().url());
@@ -91,10 +93,34 @@ const itens = [
         return route.fulfill({ status: 200, contentType: relativePath.endsWith('.css') ? 'text/css' : 'application/javascript', body });
       }
       if (url.pathname === '/api/lojas') {
-        return route.fulfill({ json: [{ nome: 'Loja simulada', store_id: 'store-simulado' }] });
+        return route.fulfill({ json: [
+          { nome: 'Loja simulada', store_id: 'store-simulado' },
+          { nome: 'Loja sem saldo', store_id: 'store-sem-saldo' },
+        ] });
       }
       if (url.pathname === '/api/medias-compras/preferencias-skus-ocultos') return route.fulfill({ json: { skus_ocultos: [] } });
-      if (url.pathname === '/api/medias-compras/visao') return route.fulfill({ json: { colunas_meses: [{ key: '2026-10' }], itens } });
+      if (url.pathname === '/api/medias-compras/visao') {
+        const storeId = url.searchParams.get('store_id');
+        const ciclo = Number(url.searchParams.get('ciclo_compra_dias'));
+        consultas.push({ storeId, ciclo, meses: Number(url.searchParams.get('meses')) });
+        const itensVisao = storeId ? itens.map(item => {
+          const resultado = { ...item, meses_estoque_apos_chegada: ciclo === 60 ? 3 : 2, lead_time_meses: 6 };
+          if (item.sku === '001') resultado.compra_sugerida = ciclo === 60 ? 180 : 80;
+          if (storeId === 'store-sem-saldo' && item.sku === '004') {
+            resultado.alerta_estoque_conta_disponivel = false;
+            resultado.alerta_estoque_conta_motivo = 'O estoque desta conta está indisponível.';
+          }
+          return resultado;
+        }) : itens;
+        return route.fulfill({ json: { colunas_meses: [{ key: '2026-10' }], itens: itensVisao } });
+      }
+      if (url.pathname === '/api/medias-compras/gerar-lista-sugestao') {
+        exportacoes.push(route.request().postDataJSON());
+        return route.fulfill({ json: { file_id: 'simulado', filename: 'sugestao.xlsx', total_itens: 4 } });
+      }
+      if (url.pathname === '/api/medias-compras/download/simulado') {
+        return route.fulfill({ contentType: 'application/octet-stream', body: 'Excel simulado' });
+      }
       if (url.pathname === '/auth.js') {
         return route.fulfill({ contentType: 'application/javascript', body: 'window.verificarSessao=()=>true;window.obterAuthHeaders=()=>({});' });
       }
@@ -213,7 +239,10 @@ const itens = [
     }
     await page.mouse.move(12, 12);
     await balao.waitFor({ state: 'hidden' });
-    assert((await page.locator('#planejamentoPolitica').textContent()).includes('7 meses no total após receber'));
+    assert((await page.locator('#planejamentoPolitica').textContent()).includes('Meta de 2 meses após receber'));
+    assert((await page.locator('#planejamentoEscopo').textContent()).includes('Selecione uma loja para ver o alerta por conta.'));
+    assert((await linha('004').locator('.previsao-alerta-estoque').textContent()).includes('600 un antes da entrega · Consolidado'));
+    assert(consultas.some(({ storeId, ciclo, meses }) => storeId === null && ciclo === 30 && meses === 6));
     await botao.click();
     await page.locator('.compra-sugerida-input').fill('500');
     await page.locator('.compra-sugerida-input').press('Enter');
@@ -233,6 +262,48 @@ const itens = [
     assert(await balao.evaluate(el => { const r = el.getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight; }), 'Balão deve caber no celular');
     const transbordamento = await linha('001').locator('.previsao-tendencia, .planejamento-detalhe').evaluateAll(els => els.some(el => el.scrollWidth > el.clientWidth + 1));
     assert.strictEqual(transbordamento, false, 'Detalhes precisam quebrar linha em colunas estreitas');
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.getByRole('button', { name: /^Loja simulada\./ }).click();
+    const faltaConta = linha('004').locator('.previsao-alerta-estoque');
+    await faltaConta.getByText('Falta prevista de 600 un antes da entrega · Loja simulada').waitFor();
+    assert.strictEqual((await linha('004').locator('.compra-sugerida-editavel').textContent()).trim(), '0');
+    assert.strictEqual((await linha('001').locator('.compra-sugerida-editavel').textContent()).trim(), '80');
+    const editarQuantidade = async valor => {
+      await linha('001').locator('.compra-sugerida-editavel').click();
+      await page.locator('.compra-sugerida-input').fill(String(valor));
+      await page.locator('.compra-sugerida-input').press('Enter');
+    };
+    await editarQuantidade(75);
+    const ciclo30 = page.getByRole('button', { name: '30 dias', exact: true });
+    const ciclo60 = page.getByRole('button', { name: '60 dias', exact: true });
+    await ciclo60.click();
+    await linha('001').getByText('180', { exact: true }).waitFor();
+    assert.strictEqual(await ciclo60.getAttribute('aria-pressed'), 'true');
+    assert.strictEqual(await ciclo30.getAttribute('aria-pressed'), 'false');
+    assert((await page.locator('#planejamentoPolitica').textContent()).includes('Meta de 3 meses após receber'));
+    assert(consultas.some(({ storeId, ciclo, meses }) => storeId === 'store-simulado' && ciclo === 60 && meses === 6));
+    await linha('001').locator('.compra-sugerida-editavel').hover();
+    await balao.waitFor({ state: 'visible' });
+    assert((await balao.textContent()).includes('Meta: 3 meses após receber.'));
+    assert((await balao.textContent()).includes('17/05/2027 · em 6 meses'));
+    await editarQuantidade(165);
+    const download = page.waitForEvent('download');
+    await page.getByRole('button', { name: /Lista sugestão/ }).click();
+    assert.strictEqual((await download).suggestedFilename(), 'sugestao.xlsx');
+    assert.deepStrictEqual(exportacoes.map(({ ciclo_compra_dias, meses, store_id, quantidades_sugeridas }) => ({
+      ciclo_compra_dias, meses, store_id, quantidades_sugeridas,
+    })), [{ ciclo_compra_dias: 60, meses: 6, store_id: 'store-simulado', quantidades_sugeridas: { '001': 165 } }]);
+    await ciclo30.click();
+    await linha('001').getByText('75', { exact: true }).waitFor();
+    await page.getByRole('button', { name: /^Loja sem saldo\./ }).click();
+    const saldoIncerto = linha('004').locator('.previsao-alerta-estoque--info');
+    await saldoIncerto.getByText('Saldo individual a confirmar · Loja sem saldo').waitFor();
+    assert(!(await linha('004').getAttribute('class')).includes('risco-critico'));
+    await linha('004').locator('.compra-sugerida-editavel').hover();
+    await balao.waitFor({ state: 'visible' });
+    const detalheConta = await balao.locator('.compra-planejamento-alerta--info').textContent();
+    assert(detalheConta.includes('O estoque desta conta está indisponível.'));
+    assert(!detalheConta.includes('600 un'));
     assert.deepStrictEqual(errors, []);
     console.log('medias previsao compras browser: OK');
   } finally {

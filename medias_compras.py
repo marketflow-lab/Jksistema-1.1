@@ -37,18 +37,16 @@ def calcular_reposicao_periodo(
     data_referencia: Any = None,
     entradas_previstas: list[dict[str, Any]] | None = None,
     primeira_venda: Any = None,
+    ciclo_compra_dias: int | None = None,
 ) -> dict[str, Any]:
-    """Keep legacy callers stable; monthly history enables arrival-based planning.
-
-    The new policy projects available stock before receipt and completes seven
-    months in total after receipt. The legacy purchase-cycle parameter applies
-    only to callers without monthly history.
-    """
-    if vendas_mensais is not None:
+    """Plan stock by receipt date when given a purchase interval or sales history."""
+    if ciclo_compra_dias is not None and ciclo_compra_dias not in (30, 60):
+        raise ValueError("O intervalo entre compras deve ser de 30 ou 60 dias.")
+    if vendas_mensais is not None or ciclo_compra_dias is not None:
         return _calcular_planejamento_reposicao(
-            total_vendido_periodo, vendas_mensais, saldo_atual, estoque_em_transito, periodo_meses,
+            total_vendido_periodo, vendas_mensais or {}, saldo_atual, estoque_em_transito, periodo_meses,
             lead_time_meses, margem_seguranca_meses, fator_crescimento,
-            data_referencia, entradas_previstas, primeira_venda,
+            data_referencia, entradas_previstas, primeira_venda, ciclo_compra_dias,
         )
     periodo = max(_to_float(periodo_meses, 6.0), 1.0)
     lead = max(_to_float(lead_time_meses, 6.0), 0.0)
@@ -216,7 +214,7 @@ def _classificar_tendencia_vendas(vendas, referencia, saldo, primeira_venda):
 def _calcular_planejamento_reposicao(
     total_vendido_periodo, vendas, saldo_atual, estoque_em_transito, periodo_meses, lead_time_meses,
     margem_seguranca_meses, fator_crescimento, data_referencia, entradas,
-    primeira_venda,
+    primeira_venda, ciclo_compra_dias,
 ):
     referencia = _data_planejamento(data_referencia) or date.today()
     periodo = min(12, max(1, int(_numero_planejamento(periodo_meses, 6))))
@@ -229,13 +227,16 @@ def _calcular_planejamento_reposicao(
     media = _numero_planejamento(total_vendido_periodo) / periodo
     ritmo = media * fator
     chegada = _somar_meses_planejamento(referencia, lead)
-    alvo = ritmo * 7  # Total AFTER receipt; already includes the safety month.
+    ciclo_meses = ciclo_compra_dias // 30 if ciclo_compra_dias is not None else 6.0
+    meses_alvo = ciclo_meses + reserva_meses if ciclo_compra_dias is not None else 7
+    alvo = ritmo * meses_alvo
     reserva = ritmo * reserva_meses
     avisos = []
     revisar = tendencia["tendencia_vendas"] in {"insuficiente", "indeterminada"}
     if revisar:
         avisos.append(tendencia["tendencia_motivo"])
     eventos = []
+    eventos_apos_chegada = []
     mesmo_dia = sem_data = confirmado = em_analise = analise_abatida = posteriores = 0.0
     for entrada in entradas or []:
         if not isinstance(entrada, dict):
@@ -245,19 +246,15 @@ def _calcular_planejamento_reposicao(
             continue
         prevista = _data_planejamento(entrada.get("data_prevista"))
         if entrada.get("confirmada", True) is False:
-            # These quantities already appear in the application's in-transit
-            # position. Reserve them against a duplicate purchase, but never
-            # assume an unconfirmed order can supply stock before arrival.
             em_analise += quantidade
-            if prevista is not None and prevista > chegada:
-                posteriores += quantidade
-            else:
-                analise_abatida += quantidade
+            if ciclo_compra_dias is None:
+                if prevista is not None and prevista > chegada:
+                    posteriores += quantidade
+                else:
+                    analise_abatida += quantidade
             continue
         confirmado += quantidade
         if prevista is None or prevista < referencia:
-            # Prevent duplicate purchasing without pretending an undated order
-            # can protect stock before arrival. The result is explicitly provisional.
             sem_data += quantidade
             continue
         if entrada.get("data_estimada"):
@@ -267,7 +264,11 @@ def _calcular_planejamento_reposicao(
         if prevista == chegada:
             mesmo_dia += quantidade
         elif prevista > chegada:
-            posteriores += quantidade
+            dias_apos_chegada = (prevista - chegada).days
+            if ciclo_compra_dias is not None and dias_apos_chegada < ciclo_compra_dias:
+                eventos_apos_chegada.append((dias_apos_chegada, quantidade))
+            else:
+                posteriores += quantidade
         else:
             meses = 0
             while _somar_meses_planejamento(referencia, meses + 1) <= prevista:
@@ -285,15 +286,30 @@ def _calcular_planejamento_reposicao(
     consumo = ritmo * (lead - instante_anterior)
     faltante += max(0.0, consumo - saldo)
     antes = max(0.0, saldo - consumo)
-    necessidade = max(0.0, alvo - antes - mesmo_dia - sem_data - analise_abatida)
+    saldo_na_chegada = antes + mesmo_dia
+    if ciclo_compra_dias is None:
+        saldo_na_chegada = saldo_na_chegada + sem_data + analise_abatida
+        necessidade = max(0.0, alvo - antes - mesmo_dia - sem_data - analise_abatida)
+        pedidos_considerados = confirmado + em_analise
+    else:
+        # Before each receipt, the reserve must still be covered by stock already available.
+        recebimentos = necessidade = 0.0
+        for dias, quantidade in sorted(eventos_apos_chegada):
+            consumo_ate_entrega = ritmo * (dias / 30)
+            necessidade = max(necessidade, reserva + consumo_ate_entrega - saldo_na_chegada - recebimentos)
+            recebimentos += quantidade
+        necessidade = max(necessidade, alvo - saldo_na_chegada - recebimentos)
+        pedidos_considerados = mesmo_dia + recebimentos + sum(quantidade for _, quantidade in eventos)
     # Ignore floating point dust at exact pack boundaries.
     compra = max(0, int(math.ceil((necessidade - 1e-9) / 5) * 5))
-    depois = antes + mesmo_dia + sem_data + analise_abatida + compra
+    depois = saldo_na_chegada + compra
     sem_pedidos = max(0.0, alvo - max(0.0, fisico - ritmo * lead))
     compra_sem_pedidos = max(0, int(math.ceil((sem_pedidos - 1e-9) / 5) * 5))
     if em_analise:
         revisar = True
-        if analise_abatida:
+        if ciclo_compra_dias is not None:
+            avisos.append("Há pedidos em análise. Confirme a compra e o prazo antes de fechar a sugestão.")
+        elif analise_abatida:
             quantidade_texto = f"{analise_abatida:g}".replace(".", ",")
             avisos.append(
                 f"Pedidos em análise: {quantidade_texto} un consideradas provisoriamente. "
@@ -301,10 +317,12 @@ def _calcular_planejamento_reposicao(
             )
     if sem_data:
         revisar = True
-        avisos.append(
-            "Há compras confirmadas sem previsão válida de recebimento. Elas reduzem provisoriamente "
-            "o novo pedido, mas não garantem a reserva antes da chegada; confirme as datas."
+        orientacao = (
+            "Confirme as datas para atualizar a quantidade sugerida."
+            if ciclo_compra_dias is not None
+            else "Elas reduzem provisoriamente o novo pedido, mas não garantem a reserva antes da chegada; confirme as datas."
         )
+        avisos.append("Há compras confirmadas sem previsão válida de recebimento. " + orientacao)
     if transito_legado > confirmado + em_analise + 0.01:
         avisos.append("Quantidades fora do saldo pendente não reduzem a compra. Confira a loja e os recebimentos.")
     if posteriores:
@@ -313,16 +331,16 @@ def _calcular_planejamento_reposicao(
         avisos.append("Há previsão de falta antes da chegada. A nova compra não repõe as vendas perdidas nesse intervalo.")
     elif antes + 1e-7 < reserva:
         avisos.append("A sobra prevista antes da chegada é menor que a reserva de um mês.")
-    return {
+    resultado = {
         "periodo_meses": periodo,
         "lead_time_meses": lead,
-        "ciclo_compra_meses": 6.0,
+        "ciclo_compra_meses": ciclo_meses,
         "margem_seguranca_meses": reserva_meses,
-        "meses_cobertura": lead + 7,
+        "meses_cobertura": lead + meses_alvo,
         "fator_crescimento": round(fator, 4),
         "media_mensal": media,
         "media_mensal_ajustada": ritmo,
-        "demanda_total": round(ritmo * (lead + 7), 2),
+        "demanda_total": round(ritmo * (lead + meses_alvo), 2),
         "estoque_fisico": round(fisico, 2),
         "estoque_em_transito": round(transito_legado, 2),
         "posicao_estoque": round(fisico + transito_legado, 2),
@@ -337,7 +355,7 @@ def _calcular_planejamento_reposicao(
         "tendencia_motivo": tendencia["tendencia_motivo"],
         "meses_historico": tendencia["meses_historico"],
         "data_chegada_prevista": chegada.isoformat(),
-        "meses_estoque_apos_chegada": 7,
+        "meses_estoque_apos_chegada": meses_alvo,
         "reserva_antes_chegada_quantidade": round(reserva, 2),
         "estoque_previsto_antes_chegada": round(antes, 2),
         "estoque_previsto_apos_chegada": round(depois, 2),
@@ -348,11 +366,14 @@ def _calcular_planejamento_reposicao(
         "avisos_planejamento": avisos,
         "transito_confirmado": round(confirmado, 2),
         "transito_em_analise_quantidade": round(em_analise, 2),
-        "pedidos_considerados_quantidade": round(confirmado + em_analise, 2),
+        "pedidos_considerados_quantidade": round(pedidos_considerados, 2),
         "abatimento_pedidos_quantidade": max(0, compra_sem_pedidos - compra),
         "transito_sem_previsao_quantidade": round(sem_data, 2),
         "planejamento_requer_revisao": revisar,
     }
+    if ciclo_compra_dias is not None:
+        resultado["ciclo_compra_dias"] = ciclo_compra_dias
+    return resultado
 
 
 def calcular_medias_compras(itens: list[ItemEntrada], meses_cobertura: float = 2.0) -> ResultadoCalculo:

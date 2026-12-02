@@ -6,12 +6,19 @@ import calendar
 import math
 from datetime import date, datetime, timedelta
 
+from fastapi import HTTPException
+
 from backend.services import medias_compras_common as common
 
 
 _STATUS_CONFIRMADOS = {
     "Pedido Aprovado", "Pedido emitido", "Em produção", "Em trânsito", "Em desembaraço",
 }
+
+
+def validar_ciclo_compra_dias(ciclo_compra_dias):
+    if ciclo_compra_dias is not None and ciclo_compra_dias not in (30, 60):
+        raise HTTPException(400, "O ciclo de compra deve ser de 30 ou 60 dias.")
 
 
 def _numero(valor):
@@ -152,7 +159,7 @@ def campos_planejamento(resultado):
         "risco_ruptura_antes_chegada", "avisos_planejamento", "transito_confirmado",
         "planejamento_requer_revisao", "transito_sem_previsao_quantidade",
         "transito_em_analise_quantidade", "pedidos_considerados_quantidade",
-        "abatimento_pedidos_quantidade",
+        "abatimento_pedidos_quantidade", "ciclo_compra_dias",
     )
     return {nome: resultado[nome] for nome in nomes if nome in resultado}
 

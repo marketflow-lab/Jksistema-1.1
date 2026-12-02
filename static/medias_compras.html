@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Médias e Pedidos - JK Sistema</title>
-    <link rel="stylesheet" href="/medias_compras/styles.css?v=20261118-cursor-fotos-v1">
+    <link rel="stylesheet" href="/medias_compras/styles.css?v=20261202-ciclo-compra">
     <link rel="stylesheet" href="/medias_compras/layout.css?v=20261111-cabecalho-fundo-estoque-v3">
     <link rel="stylesheet" href="/medias_compras/atualizacao-arquivo.css?v=20261029-v1">
     <script src="/auth.js?v=20261016-carregamento-integral-v2"></script>
@@ -93,7 +93,19 @@
             </div>
         </div>
         <div id="statusOcultados" class="muted"></div>
-        <p id="planejamentoPolitica" class="planejamento-politica"><span>Entrega em <strong>6 meses</strong></span><span>Reserva de <strong>1 mês antes</strong> da chegada</span><span>Meta de <strong>7 meses no total após receber</strong></span></p>
+        <div id="planejamentoPolitica" class="planejamento-politica">
+            <div class="planejamento-ciclo" role="group" aria-labelledby="cicloCompraLabel">
+                <strong id="cicloCompraLabel">Comprar a cada</strong>
+                <button class="btn-periodo active" type="button" data-jk-action="ciclo-compra" data-ciclo-compra-dias="30" aria-pressed="true">30 dias</button>
+                <button class="btn-periodo" type="button" data-jk-action="ciclo-compra" data-ciclo-compra-dias="60" aria-pressed="false">60 dias</button>
+            </div>
+            <div class="planejamento-metas">
+                <span>Entrega em <strong>6 meses</strong></span>
+                <span>Reserva de <strong>1 mês</strong></span>
+                <span>Meta de <strong data-meta-compra>2 meses</strong> após receber</span>
+            </div>
+            <span id="planejamentoEscopo" class="planejamento-escopo">Projeção consolidada. Selecione uma loja para ver o alerta por conta.</span>
+        </div>
         <div id="secaoTabelaPrincipal" class="table-wrap">
         <table id="tblResultado" data-jk-no-enhance="1">
             <thead>
@@ -160,7 +172,7 @@
 <div id="modalListaCompra" class="modal-backdrop" aria-hidden="true">
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="tituloModalListaCompra">
         <h2 id="tituloModalListaCompra" class="modal-title">Gerar lista de compra</h2>
-        <p class="modal-subtitle">Previsão por produto: entrega em 6 meses, reserva de 1 mês antes e meta de 7 meses no total após receber. Quantidades editadas manualmente prevalecem.</p>
+        <p class="modal-subtitle">Compra a cada <strong id="cicloCompraModal">30 dias</strong>, entrega em 6 meses e reserva de 1 mês. Meta de <strong data-meta-compra>2 meses</strong> após receber. Quantidades editadas manualmente prevalecem.</p>
 
         <div class="campo-lista">
             <label for="nomeListaPedido">Nome da lista</label>
@@ -244,18 +256,18 @@
     </div>
 </div>
 
-<script src="/medias_compras/core.js?v=20261117-resumo-compra-v1"></script>
-<script src="/medias_compras/state.js?v=20261029-periodo-inicial-6-meses"></script>
+<script src="/medias_compras/core.js?v=20261202-ciclo-compra"></script>
+<script src="/medias_compras/state.js?v=20261202-ciclo-compra"></script>
 <script src="/medias_compras/api.js?v=20261016-carregamento-integral-v2"></script>
 <script src="/medias_compras/resultados.js?v=20261020-medias-carregamento"></script>
 <script src="/medias_compras/listas-cache.js?v=20261028-listas-cache-v1"></script>
-<script src="/medias_compras/visao-carregamento.js?v=20261106-fotos-adiadas"></script>
+<script src="/medias_compras/visao-carregamento.js?v=20261202-ciclo-compra"></script>
 <script src="/medias_compras/fornecedores.js?v=20261002-fornecedor-listas-v1"></script>
 <script src="/medias_compras/transito.js?v=20260826-medias-modular-v1"></script>
-<script src="/medias_compras/compra-tooltip.js?v=20261117-resumo-compra-v1"></script>
+<script src="/medias_compras/compra-tooltip.js?v=20261202-ciclo-compra"></script>
 <script src="/medias_compras/soma-selecao.js?v=20261117-selecao-excel-v1"></script>
 <script src="/medias_compras/selecao-celulas.js?v=20261117-selecao-excel-v1"></script>
-<script src="/medias_compras/filtros.js?v=20261126-preservar-rolagem"></script>
+<script src="/medias_compras/filtros.js?v=20261202-ciclo-compra"></script>
 <script src="/medias_compras/tabela-colunas.js?v=20261117-previsao-hover-v2"></script>
 <script src="/medias_compras/listas-carregamento.js?v=20261028-listas-cache-v1"></script>
 <script src="/medias_compras/listas.js?v=20261029-uniao-listas-v1"></script>
@@ -264,12 +276,12 @@
 <script src="/medias_compras/editor-produtos.js?v=20261029-atualizacao-arquivo-v1"></script>
 <script src="/medias_compras/editor-salvamento.js?v=20261029-atualizacao-arquivo-v1"></script>
 <script src="/medias_compras/atualizacao-arquivo.js?v=20261029-v1"></script>
-<script src="/medias_compras/importacao.js?v=20261126-sugestao-skus-visiveis"></script>
+<script src="/medias_compras/importacao.js?v=20261202-ciclo-compra"></script>
 <script src="/medias_compras/tabela-virtual.js?v=20261106-fotos-adiadas"></script>
 <script src="/medias_compras/tabela-fotos.js?v=20261118-cursor-fotos-v1"></script>
-<script src="/medias_compras/tabela.js?v=20261126-media-periodo-rolagem"></script>
+<script src="/medias_compras/tabela.js?v=20261202-ciclo-compra"></script>
 <script src="/medias_compras/listas-uniao.js?v=20261029-uniao-listas-v1"></script>
-<script src="/medias_compras/init.js?v=20261117-selecao-excel-v1"></script>
+<script src="/medias_compras/init.js?v=20261202-ciclo-compra"></script>
 <script src="/table_columns.js"></script>
 <script src="/ia-sidebar.js"></script>
 </body>

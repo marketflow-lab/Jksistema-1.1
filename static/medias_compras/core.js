@@ -81,6 +81,10 @@
         return '<strong>' + numero(meses) + '</strong>';
     }
 
+    function obterMetaAposReceber(cicloDias) {
+        return cicloDias === 60 ? 3 : 2;
+    }
+
     function obterPlanejamentoCompra(item) {
         if (!item || Number(item.planejamento_versao) !== 1) return null;
         const numeroValido = valor => valor !== null && valor !== undefined && valor !== '' && Number.isFinite(Number(valor)) ? Number(valor) : null;
@@ -101,6 +105,10 @@
             faltaAntes: numeroValido(item.falta_antes_chegada_quantidade),
             reserva: numeroValido(item.reserva_antes_chegada_quantidade),
             riscoRuptura: item.risco_ruptura_antes_chegada === true,
+            metaMeses: numeroValido(item.meses_estoque_apos_chegada) ?? 7,
+            prazoMeses: numeroValido(item.lead_time_meses) ?? 6,
+            alertaContaDisponivel: item.alerta_estoque_conta_disponivel !== false && !item.alerta_estoque_conta_motivo,
+            alertaContaMotivo: String(item.alerta_estoque_conta_motivo || ''),
             reservaAtendida: item.reserva_antes_chegada_atendida === true,
             revisar: item.planejamento_requer_revisao === true,
             motivo: String(item.tendencia_motivo || ''),
@@ -132,70 +140,6 @@
         const plano = obterPlanejamentoCompra(item);
         if (!plano) return '';
         return '<span class="previsao-tendencia previsao-tendencia--' + plano.tendencia + '" title="' + escaparHtml(plano.motivo) + '">' + escaparHtml(plano.textoTendencia) + '</span>';
-    }
-
-    function resumoPlanejamentoCompra(item, manual) {
-        const plano = obterPlanejamentoCompra(item);
-        if (!plano) return null;
-        const valor = n => n !== null && Number.isFinite(Number(n)) ? numero(n) + ' un' : '—';
-        const iguais = (a, b) => a.trim().replace(/\s+/g, ' ').toLowerCase() === b.trim().replace(/\s+/g, ' ').toLowerCase();
-        const tem = expressao => plano.avisos.some(texto => expressao.test(texto));
-        const saldoIncerto = tem(/estoque indisponível|estoque.*incompleto/i);
-        const falta = plano.faltaAntes > 0 ? 'Podem faltar cerca de ' + numero(plano.faltaAntes) + ' un antes da entrega.'
-            : 'Pode faltar estoque antes da entrega.';
-        const alerta = saldoIncerto ? 'Saldo não confirmado. Confira o estoque atual.'
-            : plano.riscoRuptura ? falta
-            : !plano.reservaAtendida ? 'Reserva insuficiente: a sobra não cobre 1 mês de vendas.' : '';
-        const motivos = [
-            [/meses sem vendas/i, 'Houve meses sem venda. Confira se faltou produto.'],
-            [/estoque.*zerado/i, 'O produto está sem estoque; a queda nas vendas precisa ser confirmada.'],
-            [/diverge/i, 'As vendas recentes e o histórico apontam direções diferentes.'],
-            [/concentrada em um mês/i, 'Um mês fora do padrão impede confirmar a tendência.'],
-            [/baixas ou esporádicas/i, 'As vendas são poucas ou irregulares para definir uma tendência.'],
-            [/histórico insuficiente|não há vendas suficientes/i, 'Faltam meses de vendas para confirmar a tendência.'],
-        ];
-        const incerta = ['insuficiente', 'indeterminada'].includes(plano.tendencia);
-        const motivo = incerta ? (motivos.find(([expressao]) => expressao.test(plano.motivo))?.[1] || plano.motivo) : '';
-        const semData = tem(/compras confirmadas sem previsão/i);
-        const regras = [
-            [/compras confirmadas sem previsão/i, 'Quantidade provisória: confirme as datas dos pedidos em andamento.'],
-            [/recebimentos com data estimada/i, 'Confirme o prazo das entregas em andamento.'],
-            [/recebimentos posteriores/i, 'Há outra entrega depois desta. Confira para evitar excesso.'],
-            [/orçamentos.*sem compra confirmada/i, 'Só compras confirmadas entram nessa conta.'],
-        ];
-        const avisos = [];
-        for (const aviso of plano.avisos) {
-            if (iguais(aviso, plano.motivo) || /há previsão de falta|a sobra prevista|estoque indisponível|estoque.*incompleto/i.test(aviso)) continue;
-            if (semData && /recebimentos com data estimada/i.test(aviso)) continue;
-            const texto = regras.find(([expressao]) => expressao.test(aviso))?.[1] || aviso;
-            if (!avisos.includes(texto)) avisos.push(texto);
-        }
-        if (plano.revisar && !alerta && !motivo && !avisos.length) avisos.push('Confira os dados antes de comprar.');
-        return {
-            titulo: 'Sugestão de compra', quantidade: valor(item.compra_sugerida),
-            entrega: (plano.chegada ? plano.chegada + ' · ' : '') + 'em 6 meses',
-            metricas: [
-                { rotulo: 'Antes de receber', valor: valor(plano.saldoAntes) },
-                { rotulo: 'Reserva de 1 mês', valor: valor(plano.reserva) },
-                { rotulo: 'Após receber', valor: valor(plano.saldoDepois) },
-            ],
-            alerta: alerta ? { texto: alerta, tipo: 'aviso' } : null,
-            tendencia: {
-                texto: plano.textoTendencia === 'Tendência indeterminada' ? 'Alta ou queda não confirmada' : plano.textoTendencia,
-                explicacao: motivo,
-            }, avisos,
-            rodape: 'Meta: 7 meses após receber.', manual: !!manual,
-            notaManual: manual ? 'Quantidade ajustada por você. Os saldos são do cálculo automático.' : '',
-        };
-    }
-
-    function descricaoPlanejamentoCompra(item, manual) {
-        const resumo = resumoPlanejamentoCompra(item, manual);
-        if (!resumo) return 'Clique para editar a sugestão de compra';
-        return [resumo.titulo + ': ' + resumo.quantidade, resumo.entrega,
-            ...resumo.metricas.map(metrica => metrica.rotulo + ': ' + metrica.valor),
-            resumo.alerta?.texto, resumo.tendencia.texto, resumo.tendencia.explicacao,
-            ...resumo.avisos, resumo.rodape, resumo.notaManual].filter(Boolean).join('\n');
     }
 
     function textosPlanejamentoCompra(item) {
@@ -451,13 +395,12 @@
         numero,
         calcularCoberturaMeses,
         formatarCoberturaMeses,
+        obterMetaAposReceber,
         obterPlanejamentoCompra,
         textosPrevisaoMensal,
         renderizarPrevisaoMensal,
         renderizarSetaTendenciaCompra,
         renderizarTendenciaCompra,
-        resumoPlanejamentoCompra,
-        descricaoPlanejamentoCompra,
         textosPlanejamentoCompra,
         renderizarDetalhesPlanejamento,
         formatarMoedaUSD,

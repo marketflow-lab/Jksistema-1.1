@@ -6,6 +6,7 @@
         function executarAcao(elemento) {
             const action = elemento.dataset.jkAction;
             if (action === 'periodo') return carregarVisao(Number(elemento.dataset.periodo));
+            if (action === 'ciclo-compra') return carregarVisao(periodoAtual, Number(elemento.dataset.cicloCompraDias));
             if (action === 'aba') return selecionarAba(elemento.dataset.aba || 'lista');
             if (action === 'limpar-pesquisa') return limparPesquisaSku();
             if (action === 'produtos-sem-venda') return abrirPaginaProdutosSemVenda();

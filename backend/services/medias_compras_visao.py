@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import re
 import sys
@@ -15,7 +16,13 @@ from typing import Literal, NamedTuple
 import pandas as pd
 from backend.services.medias_compras_leitura import ler_csv, consulta_medias, fotos_da_consulta, registrar_tempo, leitura_atual, etapa
 from backend.services.medias_compras_historico import ler_historico_vendas
-from backend.services.medias_compras_planejamento import entradas_planejamento_por_sku, campos_planejamento, filtrar_estoque_loja
+from backend.services.cadastro_compatibilidade import resolver_loja_ativa_para_leitura
+from backend.services.medias_compras_planejamento import (
+    campos_planejamento,
+    entradas_planejamento_por_sku,
+    filtrar_estoque_loja,
+    validar_ciclo_compra_dias,
+)
 from fastapi import Depends, HTTPException
 
 from backend.schemas import MediasComprasRequest, MediasVisaoFotosRequest
@@ -76,6 +83,7 @@ async def api_medias_compras_visao(
     client_id: str = Depends(medias_common.get_tenant_id),
     cache_mode: Literal["stale"] | None = None,
     fotos: Literal["adiadas"] | None = None,
+    ciclo_compra_dias: int | None = None,
 ):
     from backend.services.medias_compras_cache import resultados_medias
     from backend.services.medias_compras_fontes import capturar_fontes, extras_runtime
@@ -84,10 +92,15 @@ async def api_medias_compras_visao(
 
     if meses not in (3, 6, 12):
         raise HTTPException(400, "O periodo deve ser 3, 6 ou 12 meses")
+    validar_ciclo_compra_dias(ciclo_compra_dias)
     tenant = get_tenant_path(client_id)
     tenant_key = chave_arquivo(tenant)
     fotos_adiadas = fotos == "adiadas"
     modo_cache = ("fotos_adiadas",) if fotos_adiadas else ()
+    opcoes_ciclo = {}
+    if ciclo_compra_dias is not None:
+        modo_cache += ("ciclo_compra_dias", ciclo_compra_dias)
+        opcoes_ciclo["ciclo_compra_dias"] = ciclo_compra_dias
 
     def probe():
         if chave_arquivo(get_tenant_path(client_id)) != tenant_key:
@@ -115,7 +128,7 @@ async def api_medias_compras_visao(
         resultado = _api_medias_compras_visao_sync(
             meses=meses, loja=loja, store_id=store_id, client_id=client_id,
             _escopo_validado=source.snapshot["escopo"], _db_paths=source.snapshot["db_paths"],
-            _fontes_snapshot=source.snapshot, **opcoes_fotos,
+            _fontes_snapshot=source.snapshot, **opcoes_fotos, **opcoes_ciclo,
         )
         if fotos_adiadas:
             resultado["fotos_adiadas"] = True
@@ -242,7 +255,9 @@ def _api_medias_compras_visao_sync(
     store_id: str = "",
     client_id: str = "default",
     *, _escopo_validado=None, _db_paths=None, _fontes_snapshot=None, _incluir_fotos: bool = True,
+    ciclo_compra_dias: int | None = None,
 ):
+    validar_ciclo_compra_dias(ciclo_compra_dias)
     try:
         if meses not in (3, 6, 12):
             raise HTTPException(status_code=400, detail="O perÃƒÂ­odo deve ser 3, 6 ou 12 meses")
@@ -289,6 +304,12 @@ def _api_medias_compras_visao_sync(
         )
         loja_sel = escopo_loja["loja"]
         store_id_escopo = escopo_loja["store_id"]
+        alerta_por_conta = ciclo_compra_dias is not None and bool(store_id_escopo)
+        vendas_conta_confirmadas = True
+        if alerta_por_conta:
+            # O histórico filtra pelo nome; confirme que ele identifica esta conta.
+            loja_vendas = resolver_loja_ativa_para_leitura(client_id, loja_sel)
+            vendas_conta_confirmadas = loja_vendas.get("store_id") == store_id_escopo
 
         # Vendas por SKU e por mÃƒÂªs (somatÃƒÂ³rio de quantidade), consolidando todos os bancos do tenant.
         inicio_historico = time.perf_counter()
@@ -402,12 +423,27 @@ def _api_medias_compras_visao_sync(
                 primeira_venda=(historico_planejamento.get(sku) or {}).get("primeira_venda", ""),
                 data_referencia=fim_periodo,
                 entradas_previstas=entradas_por_sku.get(sku, []),
+                ciclo_compra_dias=ciclo_compra_dias,
             )
             if not estoque.completo and reposicao.get("planejamento_versao"):
                 reposicao["planejamento_requer_revisao"] = True
                 reposicao.setdefault("avisos_planejamento", []).append(
                     "Estoque indisponível ou incompleto; confira o saldo antes de comprar.",
                 )
+
+            alerta_conta = {}
+            if alerta_por_conta:
+                motivo = ""
+                if not vendas_conta_confirmadas:
+                    motivo = "As vendas desta conta não puderam ser identificadas pelo nome da loja."
+                elif not estoque.completo or sku not in estoque.saldos_confirmados:
+                    motivo = "O saldo deste SKU nesta conta não está confirmado."
+                elif not db_paths:
+                    motivo = "O histórico de vendas desta conta está indisponível."
+                alerta_conta["alerta_estoque_conta_disponivel"] = not motivo
+                if motivo:
+                    alerta_conta["alerta_estoque_conta_motivo"] = motivo
+                    reposicao["planejamento_requer_revisao"] = True
 
             cad_principal = cadastro.produtos.get(sku, {})
             foto_cadastro = str(cad_principal.get("foto") or "").strip()
@@ -436,6 +472,7 @@ def _api_medias_compras_visao_sync(
                 "meses_cobertura": float(reposicao.get("meses_cobertura", 0) or 0),
                 "compra_sugerida": int(reposicao.get("compra_sugerida", 0) or 0),
                 **campos_planejamento(reposicao),
+                **alerta_conta,
                 "ultima_venda": ultima_venda,
                 "meses_sem_vender": int(meses_sem_vender),
                 "aviso_sem_venda": aviso_sem_venda,
@@ -446,6 +483,7 @@ def _api_medias_compras_visao_sync(
         return {
             "success": True,
             "periodo_meses": meses,
+            **({"ciclo_compra_dias": ciclo_compra_dias} if ciclo_compra_dias is not None else {}),
             "loja": loja_sel,
             "store_id": cadastro.store_id or store_id_escopo,
             "colunas_meses": colunas_meses,
@@ -512,6 +550,7 @@ def _primeiro_titulo_lista(valor: str) -> str:
 class _EstoqueVisao(NamedTuple):
     saldo: dict
     completo: bool
+    saldos_confirmados: frozenset[str] = frozenset()
 
 
 @etapa("estoque")
@@ -524,31 +563,35 @@ def _carregar_estoque_visao(client_id, loja_sel, store_id=""):
             df_est = ler_csv(arquivo_estoque).fillna("")
             if df_est.empty:
                 return _EstoqueVisao({}, False)
-            if not df_est.empty:
-                colunas_lower = {str(c).strip().lower(): c for c in df_est.columns}
-                col_sku = colunas_lower.get("sku") or next((c for c in df_est.columns if str(c).strip().lower() == "sku"), None)
-                df_est = filtrar_estoque_loja(df_est, loja_sel, store_id)
-                if col_sku is None or not any(nome in colunas_lower for nome in ("saldo_loja", "saldo", "saldo_total")):
-                    return _EstoqueVisao({}, False)
+            colunas_lower = {str(c).strip().lower(): c for c in df_est.columns}
+            col_sku = colunas_lower.get("sku")
+            coluna_saldo = next(
+                (colunas_lower[nome] for nome in ("saldo_loja", "saldo", "saldo_total") if nome in colunas_lower),
+                None,
+            )
+            if col_sku is None or coluna_saldo is None:
+                return _EstoqueVisao({}, False)
 
-                if col_sku is not None:
-                    for _, row in df_est.iterrows():
-                        sku_raw = str(row.get(col_sku, "") or "").strip()
-                        if not sku_raw:
-                            continue
-                        sku_norm = _normalizar_sku_mes(sku_raw)
+            df_est = filtrar_estoque_loja(df_est, loja_sel, store_id)
+            origem_da_conta = bool(store_id and {"store_id", "loja_sync"} & colunas_lower.keys())
+            saldos_invalidos = set()
+            for _, row in df_est.iterrows():
+                sku_raw = str(row.get(col_sku, "") or "").strip()
+                if not sku_raw:
+                    continue
+                sku_norm = _normalizar_sku_mes(sku_raw)
 
-                        # A real zero in the store column must not become total/Full stock.
-                        coluna_saldo = next((colunas_lower[nome] for nome in (
-                            "saldo_loja", "saldo", "saldo_total",
-                        ) if nome in colunas_lower), None)
-                        saldo_total = _safe_float(row.get(coluna_saldo, 0), 0.0)
-
-                        saldo_por_sku[sku_norm] = saldo_por_sku.get(sku_norm, 0.0) + saldo_total
+                # A real zero in the store column must not become total/Full stock.
+                saldo = _safe_float(row.get(coluna_saldo), None)
+                if saldo is None or not math.isfinite(saldo):
+                    saldos_invalidos.add(sku_norm)
+                    saldo = 0.0
+                saldo_por_sku[sku_norm] = saldo_por_sku.get(sku_norm, 0.0) + saldo
+            saldos_confirmados = frozenset(saldo_por_sku.keys() - saldos_invalidos) if origem_da_conta else frozenset()
         except Exception:
             # Se o estoque estiver invalido, nÃ£o quebra a tela; retorna com saldo zero.
             return _EstoqueVisao(saldo_por_sku, False)
-        return _EstoqueVisao(saldo_por_sku, True)
+        return _EstoqueVisao(saldo_por_sku, True, saldos_confirmados)
     return _EstoqueVisao(saldo_por_sku, False)
 
 

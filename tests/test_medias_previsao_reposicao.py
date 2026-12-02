@@ -473,6 +473,52 @@ def test_manual_growth_scales_the_forecast_instead_of_disabling_product_trend():
     assert acrescimo["compra_sugerida"] > base["compra_sugerida"]
 
 
+@pytest.mark.parametrize("ciclo,meses_alvo,compra", [(30, 2, 25), (60, 3, 35)])
+def test_purchase_interval_sets_the_target_without_adding_prearrival_lost_sales(ciclo, meses_alvo, compra):
+    resultado = planejar(total=65, saldo=55, ciclo_compra_dias=ciclo)
+
+    assert resultado["ciclo_compra_dias"] == ciclo
+    assert resultado["meses_estoque_apos_chegada"] == meses_alvo
+    assert resultado["reserva_antes_chegada_quantidade"] == pytest.approx(65 / 6, abs=0.01)
+    assert resultado["estoque_previsto_antes_chegada"] == 0
+    assert resultado["falta_antes_chegada_quantidade"] == 10
+    assert resultado["risco_ruptura_antes_chegada"] is True
+    assert resultado["compra_sugerida"] == compra
+
+
+@pytest.mark.parametrize("data_entrega,compra,consideradas", [
+    ("2027-05-01", 0, 500),
+    ("2027-05-16", 50, 500),
+    ("2027-05-31", 100, 0),
+])
+def test_confirmed_supply_is_available_only_from_its_receipt_date(data_entrega, compra, consideradas):
+    resultado = planejar(
+        ciclo_compra_dias=30, transito=500,
+        entradas=[{"quantidade": 500, "data_prevista": data_entrega}],
+    )
+
+    assert resultado["risco_ruptura_antes_chegada"] is False
+    assert resultado["pedidos_considerados_quantidade"] == consideradas
+    assert resultado["compra_sugerida"] == compra
+
+
+def test_provisional_supply_does_not_reduce_order_or_hide_prearrival_shortage():
+    resultado = planejar(
+        ciclo_compra_dias=60, saldo=200, transito=700,
+        entradas=[
+            {"quantidade": 200, "data_prevista": "2026-12-01", "confirmada": False},
+            {"quantidade": 500, "data_prevista": None},
+        ],
+    )
+
+    assert resultado["falta_antes_chegada_quantidade"] == 400
+    assert resultado["transito_em_analise_quantidade"] == 200
+    assert resultado["transito_sem_previsao_quantidade"] == 500
+    assert resultado["pedidos_considerados_quantidade"] == 0
+    assert resultado["compra_sugerida"] == 300
+    assert resultado["planejamento_requer_revisao"] is True
+
+
 def test_calls_without_monthly_history_preserve_the_legacy_calculation():
     resultado = calcular_reposicao_periodo(
         total_vendido_periodo=600, saldo_atual=700, estoque_em_transito=0, periodo_meses=6,

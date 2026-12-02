@@ -734,6 +734,7 @@ def _gerar_excel_lista_pedido_bytes(
     client_id: str | None = None,
     *,
     loja: str = "",
+    alertas_estoque: list[tuple] | None = None,
 ) -> bytes:
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -873,6 +874,23 @@ def _gerar_excel_lista_pedido_bytes(
         "L": 18,
     }.items():
         ws.column_dimensions[col].width = width
+
+    if alertas_estoque is not None:
+        alertas = wb.create_sheet("Alertas de estoque")
+        alertas.append(("SKU", "Conta", "Chegada prevista", "Unidades em falta", "Alerta"))
+        for valores in alertas_estoque:
+            alertas.append(valores)
+            for celula in alertas[alertas.max_row]:
+                if isinstance(celula.value, str):
+                    celula.data_type = "s"
+        for celula in alertas[1]:
+            celula.fill = cabecalho_fill
+            celula.font = cabecalho_font
+            celula.alignment = cabecalho_alignment
+        for coluna, largura in {"A": 16, "B": 32, "C": 21, "D": 23, "E": 76}.items():
+            alertas.column_dimensions[coluna].width = largura
+        alertas.freeze_panes = "A2"
+        alertas.auto_filter.ref = alertas.dimensions
 
     buffer = io.BytesIO()
     wb.save(buffer)

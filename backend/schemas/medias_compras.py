@@ -36,6 +36,7 @@ class ListaCompraRequest(BaseModel):
     store_id: str | None = None
     fornecedor_id: str | None = None
     periodo_meses: int | None = None
+    ciclo_compra_dias: Literal[30, 60] | None = None
     quantidades_sugeridas: dict[str, int] | None = None
 
 
@@ -46,6 +47,7 @@ class MediasListaSugestaoRequest(BaseModel):
     loja: str = "__todas"
     store_id: str = ""
     hidden_skus: list[str]
+    ciclo_compra_dias: Literal[30, 60] | None = None
     quantidades_sugeridas: dict[str, Any] = Field(default_factory=dict)
 
 

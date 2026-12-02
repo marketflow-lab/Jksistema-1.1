@@ -13,6 +13,24 @@
   },
   "routes_sha256": "cf1aee33b4df3491d3199eb8e2d92c55d3a4981b11f020bba2e802e6f508c7b9",
   "additive_fields": {
+    "ListaCompraRequest": {
+      "ciclo_compra_dias": {
+        "anyOf": [
+          {
+            "enum": [
+              30,
+              60
+            ],
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Ciclo Compra Dias"
+      }
+    },
     "ListaPedidoSkuAnaliseConcorrentesRequest": {
       "revisao_fontes_custo": {
         "anyOf": [

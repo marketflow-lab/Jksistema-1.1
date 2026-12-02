@@ -3,16 +3,24 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
 import sqlite3
 from datetime import datetime
 
+import openpyxl
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
+from backend.routers.medias_compras import create_medias_compras_router
 from backend.schemas.medias_compras import ListaCompraRequest
 from backend.services import cadastro_compatibilidade
+from backend.services import medias_compras_cache as cache
 from backend.services import medias_compras_common as common
+from backend.services import medias_compras_excel as excel
 from backend.services import medias_compras_historico as historico
+from backend.services import medias_compras_listas as listas_pedidos
 from backend.services import medias_compras_planejamento as planejamento
 from backend.services import medias_compras_sugestoes as sugestoes
 from backend.services import medias_compras_visao as visao
@@ -329,3 +337,115 @@ def test_estoque_ausente_e_fonte_incompleta_exigem_revisao(ambiente):
     caminho.write_text("sku,saldo_loja,loja_sync\n", encoding="utf-8")
     assert visao._carregar_estoque_visao("tenant-a", "Loja A", "store-a").completo is False
     assert _visao()["STABLE"]["planejamento_requer_revisao"] is True
+
+
+@pytest.fixture
+def cliente_ciclo(ambiente, monkeypatch):
+    lojas = [{"nome": "Loja A", "store_id": "store-a"}, {"nome": "Loja B", "store_id": "store-b"}]
+    monkeypatch.setattr(cadastro_compatibilidade, "_lojas_atuais", lambda _client: lojas)
+    monkeypatch.setattr(cadastro_compatibilidade._store, "get_tenant_path", lambda client: str(ambiente / client))
+    for modulo in (visao, sugestoes):
+        monkeypatch.setattr(modulo, "_resolver_escopo_loja_medias", common._resolver_escopo_loja_medias)
+    monkeypatch.setattr(cache, "resultados_medias", cache.ResultadoCache())
+    monkeypatch.setattr(sugestoes, "_gerar_excel_lista_pedido_bytes", excel._gerar_excel_lista_pedido_bytes)
+    monkeypatch.setattr(excel, "_resolver_caminho_foto_cadastro_seguro", lambda *_args: None)
+    monkeypatch.setattr(cadastro_compatibilidade, "visao_produtos_cadastro_contexto_loja",
+                        lambda _client, loja: {"store_id": loja})
+    monkeypatch.setattr(listas_pedidos, "TEMP_FILES_STORAGE", sugestoes.TEMP_FILES_STORAGE)
+    monkeypatch.setattr(listas_pedidos, "TEMP_FILES_META", sugestoes.TEMP_FILES_META)
+
+    app = FastAPI()
+    app.include_router(create_medias_compras_router())
+    app.dependency_overrides[common.get_tenant_id] = lambda: "tenant-a"
+    with TestClient(app) as client:
+        yield client
+
+
+def _inserir_vendas_para_ciclo(raiz, sku, *lojas):
+    linhas = [
+        (f"{sku}-{loja}-{mes}", sku, f"2026-{mes:02d}-01", sku, 100, loja)
+        for loja in lojas for mes in range(6, 12)
+    ]
+    with sqlite3.connect(raiz / "vendas_historico.db") as conn:
+        conn.executemany("INSERT INTO vendas VALUES (?,?,?,?,?,?)", linhas)
+
+
+def _consultar_ciclo(client, store_id, dias, **params):
+    resposta = client.get("/api/medias-compras/visao", params={
+        "meses": 6, "store_id": store_id, "ciclo_compra_dias": dias, **params,
+    })
+    assert resposta.status_code == 200, resposta.text
+    return {item["sku"]: item for item in resposta.json()["itens"]}
+
+
+def _baixar_excel_ciclo(client, resposta):
+    assert resposta.status_code == 200, resposta.text
+    arquivo = client.get(f'/api/medias-compras/download/{resposta.json()["file_id"]}')
+    assert arquivo.status_code == 200, arquivo.text
+    return openpyxl.load_workbook(io.BytesIO(arquivo.content))
+
+
+def test_ciclo_da_visao_e_do_excel_considera_mes_de_reserva(ambiente, cliente_ciclo):
+    raiz = ambiente / "tenant-a"
+    _inserir_vendas_para_ciclo(raiz, "CICLO", "Loja A")
+    with (raiz / "produtos_compilado.csv").open("a", encoding="utf-8") as arquivo:
+        arquivo.write("CICLO,600,600,Loja A\n")
+
+    rota = "/api/medias-compras/gerar-lista-sugestao"
+    for dias, esperado in ((30, 200), (60, 300)):
+        item = _consultar_ciclo(cliente_ciclo, "store-a", dias)["CICLO"]
+        assert item["reserva_antes_chegada_quantidade"] == 100
+        assert item["compra_sugerida"] == esperado
+        parametros = {"meses": 6, "store_id": "store-a", "ciclo_compra_dias": dias}
+        resposta = (cliente_ciclo.get(rota, params=parametros) if dias == 30
+                    else cliente_ciclo.post(rota, json={**parametros, "hidden_skus": []}))
+        planilha = _baixar_excel_ciclo(cliente_ciclo, resposta)
+        linhas = {row[0]: row[6] for row in planilha.active.iter_rows(min_row=2, values_only=True)}
+        assert linhas["CICLO"] == esperado
+
+    item_30 = _consultar_ciclo(cliente_ciclo, "store-a", 30, cache_mode="stale")["CICLO"]
+    assert item_30["compra_sugerida"] == 200
+
+    resultado = cliente_ciclo.post("/api/medias-compras/gerar-lista-compra", json={
+        "opcao": "media_6m", "nome_lista": "Pedido sintético bimestral", "loja": "Loja A",
+        "store_id": "store-a", "fornecedor_id": "supplier", "periodo_meses": 6, "ciclo_compra_dias": 60,
+    })
+    assert resultado.status_code == 200, resultado.text
+    lista_id = resultado.json()["lista_id"]
+    criada = next(lista for lista in common._carregar_listas_pedidos("tenant-a") if lista["id"] == lista_id)
+    quantidades = {item["SKU"]: item["Quantidade"] for item in criada["itens"]}
+    assert quantidades["CICLO"] == 300
+
+
+def test_alerta_por_conta_distingue_falta_de_saldo_desconhecido(ambiente, cliente_ciclo):
+    raiz = ambiente / "tenant-a"
+    _inserir_vendas_para_ciclo(raiz, "RISCO", "Loja A", "Loja B")
+    _inserir_vendas_para_ciclo(raiz, "SEMSALDO", "Loja A")
+    with (raiz / "produtos_compilado.csv").open("a", encoding="utf-8") as arquivo:
+        arquivo.write("RISCO,0,0,Loja A\nRISCO,1000,1000,Loja B\nSEMSALDO,2000,2000,Loja B\n")
+    listas = common._carregar_listas_pedidos("tenant-a")
+    listas.append(_lista("Em trânsito", id="recebimento-risco", promised_delivery_date="2027-05-17",
+                         itens=[{"SKU": "RISCO", "Quantidade": 300}]))
+    common._salvar_listas_pedidos("tenant-a", listas)
+
+    conta_a = _consultar_ciclo(cliente_ciclo, "store-a", 30)
+    conta_b = _consultar_ciclo(cliente_ciclo, "store-b", 30)
+    assert conta_a["RISCO"]["alerta_estoque_conta_disponivel"] is True
+    assert conta_a["RISCO"]["risco_ruptura_antes_chegada"] is True
+    assert conta_a["RISCO"]["falta_antes_chegada_quantidade"] == 600
+    assert conta_a["RISCO"]["compra_sugerida"] == 0
+    assert conta_b["RISCO"]["alerta_estoque_conta_disponivel"] is True
+    assert conta_b["RISCO"]["risco_ruptura_antes_chegada"] is False
+    assert conta_a["SEMSALDO"]["alerta_estoque_conta_disponivel"] is False
+
+    resposta = cliente_ciclo.post("/api/medias-compras/gerar-lista-sugestao", json={
+        "meses": 6, "store_id": "store-a", "ciclo_compra_dias": 30, "hidden_skus": [],
+    })
+    planilha = _baixar_excel_ciclo(cliente_ciclo, resposta)
+    skus_com_compra = {row[0] for row in planilha.active.iter_rows(min_row=2, values_only=True)}
+    assert "RISCO" not in skus_com_compra
+    alertas = {row[0]: row[1:] for row in planilha["Alertas de estoque"].iter_rows(min_row=2, values_only=True)}
+    assert alertas["RISCO"][0] == "Loja A"
+    assert alertas["RISCO"][2] == 600
+    assert alertas["SEMSALDO"][2] is None
+    assert alertas["SEMSALDO"][3]

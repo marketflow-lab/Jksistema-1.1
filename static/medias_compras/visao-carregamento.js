@@ -73,13 +73,19 @@
             return aplicada;
         }
 
-        async function carregarVisao(meses) {
+        async function carregarVisao(meses, cicloDias) {
             if ([3, 6, 12].includes(Number(meses))) periodoAtual = Number(meses);
+            if (cicloDias === 30 || cicloDias === 60) cicloCompraDiasAtual = cicloDias;
             atualizarBotoesPeriodo();
+            atualizarControlesPlanejamento();
             if (abaAtual === 'listas_pedidos') { cancelarCarregamentoVisao(); return; }
             if (app.state.inicializacaoMediasPendente) return;
             const lojaSolicitada = lojaSelecionada;
-            const params = new URLSearchParams({ meses: String(periodoAtual), fotos: 'adiadas' });
+            const params = new URLSearchParams({
+                meses: String(periodoAtual),
+                fotos: 'adiadas',
+                ciclo_compra_dias: String(cicloCompraDiasAtual),
+            });
             if (lojaSolicitada && lojaSolicitada !== '__todas') {
                 params.set('loja', lojaSolicitada);
                 params.set('store_id', String(storeIdSelecionado || ''));

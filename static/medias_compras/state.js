@@ -122,6 +122,7 @@
             frameBalaoEstoqueEmTransito: null,
             eventosGlobaisBalaoEstoqueEmTransitoConfigurados: false,
             periodoAtual: 6,
+            cicloCompraDiasAtual: 30,
             carregandoSkusPesquisaListas: false,
         });
 
@@ -134,7 +135,7 @@
             'itensVisaoAtual', 'comprasSugeridasEditadas', 'colunasMesesAtuais', 'abaAtual',
             'filtroSkuAtual', 'listasPedidosResumo', 'listaPedidoAtual', 'geracaoCarregamentoVisao',
             'alvoBalaoEstoqueEmTransitoAtual', 'frameBalaoEstoqueEmTransito',
-            'eventosGlobaisBalaoEstoqueEmTransitoConfigurados', 'periodoAtual',
+            'eventosGlobaisBalaoEstoqueEmTransitoConfigurados', 'periodoAtual', 'cicloCompraDiasAtual',
             'carregandoSkusPesquisaListas',
         ];
         const readonlyNames = [

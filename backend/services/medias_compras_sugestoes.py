@@ -28,7 +28,11 @@ from backend.services.medias_compras_excel import (
 from backend.services.medias_compras_fiscal import *
 from backend.services.medias_compras_visao import api_medias_compras_visao
 from backend.services.medias_compras_historico import ler_historico_vendas
-from backend.services.medias_compras_planejamento import entradas_planejamento_por_sku, filtrar_estoque_loja
+from backend.services.medias_compras_planejamento import (
+    entradas_planejamento_por_sku,
+    filtrar_estoque_loja,
+    validar_ciclo_compra_dias,
+)
 from backend.services.runtime_bridge import bind_runtime_globals
 from medias_compras import calcular_reposicao_periodo
 
@@ -401,6 +405,7 @@ def _api_medias_compras_gerar_lista_compra_sync(
                 primeira_venda=(historico_planejamento.get(sku) or {}).get("primeira_venda", ""),
                 data_referencia=fim_periodo,
                 entradas_previstas=entradas_por_sku.get(sku, []),
+                ciclo_compra_dias=req.ciclo_compra_dias,
             )
             planejamento_requer_revisao = planejamento_requer_revisao or bool(reposicao.get("planejamento_requer_revisao"))
             avisos_planejamento.update(reposicao.get("avisos_planejamento") or [])
@@ -651,8 +656,10 @@ async def api_medias_compras_gerar_lista_compra_get(
     periodo_meses: int = 6,
     quantidades_sugeridas: str = "",
     fornecedor_id: str = "",
-    client_id: str = Depends(medias_common.get_tenant_id)
+    client_id: str = Depends(medias_common.get_tenant_id),
+    ciclo_compra_dias: int | None = None,
 ):
+    validar_ciclo_compra_dias(ciclo_compra_dias)
     req = ListaCompraRequest(
         opcao=opcao,
         crescimento_percent=crescimento_percent,
@@ -662,6 +669,7 @@ async def api_medias_compras_gerar_lista_compra_get(
         store_id=store_id,
         fornecedor_id=fornecedor_id,
         periodo_meses=periodo_meses,
+        ciclo_compra_dias=ciclo_compra_dias,
         quantidades_sugeridas=_normalizar_quantidades_sugeridas(quantidades_sugeridas),
     )
     return await api_medias_compras_gerar_lista_compra(req, client_id)
@@ -675,6 +683,7 @@ async def api_medias_compras_gerar_lista_sugestao(
     client_id: str = Depends(medias_common.get_tenant_id),
     *,
     request: Request = None,
+    ciclo_compra_dias: int | None = None,
 ):
     from backend.services.blocking_workers import run_heavy
 
@@ -687,6 +696,7 @@ async def api_medias_compras_gerar_lista_sugestao(
         quantidades_sugeridas=quantidades_sugeridas,
         client_id=client_id,
         username=username,
+        ciclo_compra_dias=ciclo_compra_dias,
     )
 
 
@@ -704,6 +714,7 @@ async def api_medias_compras_gerar_lista_sugestao_post(
         quantidades_sugeridas=req.quantidades_sugeridas,
         client_id=client_id,
         hidden_skus=req.hidden_skus,
+        ciclo_compra_dias=req.ciclo_compra_dias,
     )
 
 
@@ -716,8 +727,11 @@ def _api_medias_compras_gerar_lista_sugestao_sync(
     *,
     hidden_skus: list[str] | None = None,
     username: str = "",
+    ciclo_compra_dias: int | None = None,
 ):
     from backend.services.medias_compras_visao import _api_medias_compras_visao_sync
+
+    validar_ciclo_compra_dias(ciclo_compra_dias)
 
     escopo_loja = _resolver_escopo_loja_medias(
         client_id,
@@ -727,11 +741,13 @@ def _api_medias_compras_gerar_lista_sugestao_sync(
     )
     loja = escopo_loja["loja"]
     store_id = escopo_loja["store_id"]
+    opcoes_ciclo = {"ciclo_compra_dias": ciclo_compra_dias} if ciclo_compra_dias is not None else {}
     data = _api_medias_compras_visao_sync(
         meses=meses,
         loja=loja,
         store_id=store_id,
         client_id=client_id,
+        **opcoes_ciclo,
     )
     quantidades_ajustadas = _normalizar_quantidades_sugeridas(quantidades_sugeridas)
     if hidden_skus is None and username:
@@ -740,10 +756,21 @@ def _api_medias_compras_gerar_lista_sugestao_sync(
     skus_ocultos = {sku.strip().upper() for sku in (hidden_skus or [])}
     quantidades_ajustadas_aplicadas = set()
     itens = []
+    alertas_estoque = []
     for item_original in (data.get("itens") or []):
         sku = str(item_original.get("sku") or "")
         if sku.strip().upper() in skus_ocultos:
             continue
+        if ciclo_compra_dias is not None:
+            motivo = item_original.get("alerta_estoque_conta_motivo")
+            if motivo or item_original.get("risco_ruptura_antes_chegada"):
+                alertas_estoque.append((
+                    sku,
+                    loja,
+                    item_original.get("data_chegada_prevista", ""),
+                    None if motivo else item_original.get("falta_antes_chegada_quantidade"),
+                    motivo or "Falta prevista antes da entrega",
+                ))
         item = dict(item_original)
         item["compra_sugerida"] = _resolver_quantidade_sugerida(
             sku,
@@ -773,47 +800,13 @@ def _api_medias_compras_gerar_lista_sugestao_sync(
         loja=store_id,
     )
 
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = "Sugestões"
-    headers = [
-        "SKU",
-        "Nome do Produto",
-        "VMM",
-        "Posição de Estoque (Físico + Trânsito)",
-        "Quantidade Sugerida de Compra",
-    ]
-    ws.append(headers)
-
-    cabecalho_fill = PatternFill(fill_type="solid", fgColor="1F4E78")
-    cabecalho_font = Font(color="FFFFFF", bold=True, size=11)
-    for idx in range(1, len(headers) + 1):
-        c = ws.cell(row=1, column=idx)
-        c.fill = cabecalho_fill
-        c.font = cabecalho_font
-        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-
-    for item in itens:
-        ws.append([
-            str(item.get("sku", "") or ""),
-            str(item.get("titulo_anuncio", "") or ""),
-            float(item.get("media_mensal", 0) or 0),
-            float(item.get("posicao_estoque", 0) or 0),
-            int(item.get("compra_sugerida", 0) or 0),
-        ])
-
-    for col, width in {"A": 16, "B": 52, "C": 12, "D": 20, "E": 20}.items():
-        ws.column_dimensions[col].width = width
-    ws.freeze_panes = "A2"
-
-    buffer = io.BytesIO()
-    wb.save(buffer)
-    file_bytes = buffer.getvalue()
+    opcoes_excel = {"alertas_estoque": alertas_estoque} if ciclo_compra_dias is not None else {}
     file_bytes = _gerar_excel_lista_pedido_bytes(
         "sugestao_compra",
         itens_lista,
         client_id=client_id,
         loja=store_id,
+        **opcoes_excel,
     )
     file_id = str(uuid.uuid4())
     filename = f"sugestao_compra_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
@@ -832,6 +825,7 @@ def _api_medias_compras_gerar_lista_sugestao_sync(
         "loja": str(data.get("loja") or loja),
         "store_id": store_id,
         "periodo_meses": meses,
+        **opcoes_ciclo,
         "total_quantidades_ajustadas": len(quantidades_ajustadas_aplicadas),
     }
 

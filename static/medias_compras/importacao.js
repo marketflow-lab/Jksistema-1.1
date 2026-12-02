@@ -231,6 +231,7 @@
                 payload.loja = lojaSelecionada || '__todas';
                 payload.store_id = storeIdSelecionado || '';
                 payload.periodo_meses = Number(periodoAtual || 12);
+                payload.ciclo_compra_dias = cicloCompraDiasAtual;
                 payload.quantidades_sugeridas = obterQuantidadesSugeridasEditadas();
                 let resp = await fetch('/api/medias-compras/gerar-lista-compra', {
                     method: 'POST',
@@ -255,6 +256,7 @@
                     params.set('loja', String(payload.loja || '__todas'));
                     params.set('store_id', String(payload.store_id || ''));
                     params.set('periodo_meses', String(Number(payload.periodo_meses || 12)));
+                    params.set('ciclo_compra_dias', String(payload.ciclo_compra_dias));
                     if (Object.keys(payload.quantidades_sugeridas || {}).length) {
                         params.set('quantidades_sugeridas', JSON.stringify(payload.quantidades_sugeridas));
                     }
@@ -310,6 +312,7 @@
                 await confirmarVisaoAtualizada();
                 const payload = {
                     meses: Number(periodoAtual || 12),
+                    ciclo_compra_dias: cicloCompraDiasAtual,
                     loja: String(lojaSelecionada || '__todas'),
                     store_id: String(storeIdSelecionado || ''),
                     hidden_skus: Array.from(skusOcultosSet),
