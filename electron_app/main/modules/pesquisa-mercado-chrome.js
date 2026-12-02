@@ -560,6 +560,7 @@ function createChromeResearchSession({ profileDir, allowedUrl, getChromium, crea
                 await getPage(revision, epoch, { prepareOnly: true });
             },
             navigate, executeJavaScript: code => evaluate(code),
+            inspectMercadoLivreAuth: () => evaluate(mercadoLivreAuthScript(), { inspectLogin: true }),
             readLoadingPanel: (code, signal) => evaluate(code, { waitForPanel: true, signal }),
             ensureAvantSession, deferRecommendationMedia, getURL, getResumeURL: () => lastUrl,
             isLoading: () => loading,

@@ -93,6 +93,10 @@ function isMarketplaceAccessPause(error) {
     return error?.code === 'marketplace_http_403' || error?.code === 'marketplace_http_429';
 }
 
+function isMercadoLivreAuthReason(reason) {
+    return reason === 'ml_login_required' || reason === 'ml_verification_required';
+}
+
 function isResearchNavigationPause(error) {
     return isMarketplaceAccessPause(error) || error?.code === CHROME_CLEANUP_PENDING;
 }
@@ -1016,6 +1020,22 @@ class PesquisaMercadoRunner {
         } catch (_error) { return ''; }
     }
 
+    async inspectCategoryDenial(error) {
+        if (error.status !== 403 || error.stage !== 'category' || !error.publicUrl || !this.browser.inspectMercadoLivreAuth) return;
+        const deniedDocumentIsCurrent = () => {
+            const response = this.browser.getNavigationStatus?.();
+            return response?.statusCode === 403 && !response.didNotCommit && publicMarketplacePage(response.url) === error.publicUrl
+                && publicMarketplacePage(this.browser.getURL()) === error.publicUrl;
+        };
+        if (!deniedDocumentIsCurrent()) return;
+        const reason = await this.browser.inspectMercadoLivreAuth().catch(() => '');
+        this.check();
+        if (deniedDocumentIsCurrent() && isMercadoLivreAuthReason(reason)) {
+            error.waitingLogin = true;
+            error.marketplaceAuthReason = reason;
+        }
+    }
+
     async read(url, purpose = 'category', navigationCategoryId = '', expectedChild = null, browseTransition = false) {
         if (!allowedUrl(url)) throw new Error('Link de pesquisa fora do Mercado Livre.');
         let pendingBrowseUrl = '';
@@ -1042,7 +1062,8 @@ class PesquisaMercadoRunner {
                 this.check();
                 try { assertMarketplaceNavigation(this.browser, stage); }
                 catch (error) {
-                    if (isCategoryEntry && error.status === 403 && error.publicUrl
+                    await this.inspectCategoryDenial(error);
+                    if (!error.waitingLogin && isCategoryEntry && error.status === 403 && error.publicUrl
                         && canonicalUrl(error.publicUrl) === canonicalUrl(url)) error.categoryEntryDenied = true;
                     throw error;
                 }
@@ -2807,19 +2828,21 @@ class PesquisaMercadoRunner {
                 avant_extension_missing: 'avant_extension_missing',
                 research_chrome_manual_open: 'Feche a janela do Chrome dedicada ao login e clique em Retomar.'
             };
-            const marketplacePaused = isMarketplaceAccessPause(err);
+            const marketplaceDenied = isMarketplaceAccessPause(err);
+            const marketplaceAuthReason = err.marketplaceAuthReason || (isMercadoLivreAuthReason(err.code) ? err.code : '');
+            const marketplacePaused = marketplaceDenied && !marketplaceAuthReason;
             const browserPaused = ['research_browser_closed', 'research_chrome_manual_open', CHROME_CLEANUP_PENDING].includes(err.code);
             const detailPaused = err.code === AVANT_DETAIL_UNCONFIRMED;
             this.job.status = this.stopStatus || (marketplacePaused || browserPaused || detailPaused ? 'paused'
                 : err.waitingLogin || err.status === 401 || err.status === 403 ? 'waiting_login' : 'failed');
-            if (marketplacePaused) {
+            if (marketplaceDenied) {
                 this.checkpoint.marketplaceAccess = { status: err.status, stage: err.stage, retryAt: err.retryAt };
                 if (err.status === 403 && err.publicUrl) this.checkpoint.marketplaceAccess.url = err.publicUrl;
             }
             if (!this.stopStatus) {
                 const browserMessage = marketplacePaused || detailPaused || err.code === CHROME_CLEANUP_PENDING
                     ? err.message : Object.hasOwn(browserMessages, err.code) ? browserMessages[err.code] : '';
-                this.setProgress(this.job.status, browserMessage || (err.waitingLogin ? err.message
+                this.setProgress(this.job.status, marketplaceAuthReason || browserMessage || (err.waitingLogin ? err.message
                     : this.job.status === 'waiting_login' ? 'Atualize o login e clique em Retomar.' : 'Pesquisa interrompida; o progresso foi preservado.'));
             }
             try { await this.save(); } catch (_saveError) { this.emit(this.snapshot()); }

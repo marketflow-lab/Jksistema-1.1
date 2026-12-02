@@ -952,6 +952,59 @@ async function publishedHuntingPartsListingUsesTheExactCategory() {
     assert.equal(await verification.store.get(pathIds), null);
 }
 
+async function deniedCategoryListingDistinguishesLoginFromAnAccessDenial() {
+    const department = { key: 'MLB1276', nome: 'Esportes e Fitness', url: base + '/c/esportes-e-fitness' };
+    const alias = (key, nome) => ({ key, nome, url: 'https://lista.mercadolivre.com.br/_CatId_' + key });
+    const leaf = alias('MLB417840', 'Freios para Patins');
+    const path = [department, alias('MLB1293', 'Patins e Skates'), alias('MLB455558', 'Peças'), leaf];
+    const listing = 'https://lista.mercadolivre.com.br/esportes-fitness/patin-skateboard/pecas/freios-patins/';
+    const otherDocument = base + '/categorias';
+    const cases = [
+        { description: 'verification on the denied listing', authReason: 'ml_verification_required', waiting: true },
+        { description: 'login on the denied listing', authReason: 'ml_login_required', waiting: true },
+        { description: '403 without a recognized login form' },
+        { description: '403 with an unreadable document', readFails: true },
+        { description: '403 with verification from a different document', authReason: 'ml_verification_required', changesDocument: true },
+        { description: '403 without a committed document', didNotCommit: true },
+        { description: '429 with a committed document', status: 429 }
+    ];
+
+    for (const { description, authReason = '', waiting = false, readFails = false, changesDocument = false,
+        didNotCommit = false, status = 403 } of cases) {
+        const store = memoryCategoryRoutes();
+        const { h, run } = categoryRouteFixture(path, offer => ({
+            [listing]: { readyState: 'complete', categoryDocumentIdentity: true, effectiveCategoryId: leaf.key, anuncios: [offer] }
+        }), store);
+        const { browser } = h.runner;
+        const currentUrl = browser.getURL.bind(browser);
+        browser.getURL = () => didNotCommit && currentUrl() === listing ? 'about:blank' : currentUrl();
+        browser.getNavigationStatus = () => {
+            const url = currentUrl();
+            return { url, statusCode: url === listing ? status : 200, didNotCommit: url === listing && didNotCommit };
+        };
+        let inspections = 0;
+        browser.inspectMercadoLivreAuth = async () => {
+            inspections++;
+            if (readFails) throw new Error('Could not read the committed document');
+            if (changesDocument) await browser.navigate(otherDocument);
+            return authReason;
+        };
+        await run();
+
+        const job = h.saved();
+        assert.equal(job.status, waiting ? 'waiting_login' : 'paused', description);
+        if (waiting) assert.equal(job.message, authReason, description);
+        assert.equal(job.checkpoint.marketplaceAccess.status, status, description);
+        assert.equal(job.checkpoint.marketplaceAccess.stage, 'category', description);
+        assert.equal(job.checkpoint.marketplaceAccess.url, status === 403 ? listing : undefined, description);
+        assert.equal(inspections, status === 403 && !didNotCommit ? 1 : 0, description);
+        assert.deepEqual(h.visited, changesDocument ? [listing, otherDocument] : [listing], description);
+        assert.equal(job.counters.pages, 0, description);
+        assert.equal(h.vendors.size, 0, description);
+        assert.equal(await store.get(path.map(node => node.key)), null, description);
+    }
+}
+
 async function recoveredCategoryListingIsRevalidatedBeforeReuse() {
     const listings = 'https://lista.mercadolivre.com.br/';
     const leaf = { key: 'MLB122194', nome: 'Elastômeros', url: listings + 'fixture-rota-anterior/' };
@@ -3734,6 +3787,7 @@ async function manualChromeOpenPausesWithoutLosingScope() {
     await motorcycleChassisHandles();
     await publishedSkateBrakeListingReachesItsSeller();
     await publishedHuntingPartsListingUsesTheExactCategory();
+    await deniedCategoryListingDistinguishesLoginFromAnAccessDenial();
     await recoveredCategoryListingIsRevalidatedBeforeReuse();
     await categoryEntryFailureTriesAnIndependentOfficialRoute();
     await gateAutomationParts();
