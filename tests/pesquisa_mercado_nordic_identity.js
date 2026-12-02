@@ -337,6 +337,24 @@ async function main() {
         assert.deepEqual(browse.categoryBrowse, { key: 'MLB122156', nome: 'Coroas', url: base + '*_NoIndex_True' }, 'only the exact emitted query placeholder is materialized');
         assert.equal(browse.categoryDocumentIdentity, false, 'a transition is not evidence for the next document');
         assert.equal(browse.effectiveCategoryId, '');
+        const listed = base + '_NoIndex_True?original_category_landing=true';
+        const markedLink = url => '<a href="' + url + '">Ver todos os produtos</a>';
+        const withLinks = (state, links) => read(state, '', '_n.ctx.r=', '__NORDIC_RENDERING_CTX__', trendBody + links);
+        const sameLeaf = await withLinks(browseState(), markedLink(listed));
+        assert.equal(sameLeaf.categoryBrowse.url, base + '*_NoIndex_True');
+        assert.equal(sameLeaf.listingUrl, listed);
+        for (const mutate of [
+            state => { state.appProps.pageProps.categories[0].permalink = listing + '$query_NoIndex_True'; },
+            state => { state.appProps.pageProps.categories[0].value = 'MLB999999'; }
+        ]) {
+            const state = browseState(); mutate(state);
+            const mismatch = await withLinks(state, markedLink(listed));
+            assert.equal(mismatch.listingUrl, '', 'a contradictory published template cannot be hidden by a matching visible CTA');
+            assert.equal(mismatch.categoryBrowse, null);
+        }
+        const otherCta = await withLinks(browseState(), markedLink(listed) + markedLink(listing + '_NoIndex_True?original_category_landing=true'));
+        assert.equal(otherCta.listingUrl, '', 'two visible category calls to different neutral bases are ambiguous');
+        assert.equal(otherCta.categoryBrowse, null);
         assert.equal((await read(browseState())).categoryBrowse, null, 'regular documents do not emit trend transitions');
         for (const mutate of [
             state => { state.appProps.pageProps.categories = []; },

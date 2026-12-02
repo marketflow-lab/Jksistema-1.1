@@ -8,6 +8,10 @@ const listingPaths = new Map([
     ['MLB1196', '/livros-revistas-comics/'],
     ['MLB1196/MLB437616', '/livros-revistas-comics/livros-fisicos/'],
     ['MLB1574', '/casa-moveis-decoracao/'],
+    // The refrigeration parts index publishes its children, and leaf landings can open on Trends.
+    ['MLB5726/MLB1576/MLB438215', '/eletrodomesticos/refrigeracao/pecas-acessorios/'],
+    ['MLB5726/MLB1576/MLB438215/MLB271848', '/eletrodomesticos/refrigeracao/pecas-acessorios/borrachas/'],
+    ['MLB5726/MLB1576/MLB438215/MLB455782', '/eletrodomesticos/refrigeracao/pecas-acessorios/capas-freezers/'],
     ['MLB5672', '/acessorios-veiculos/'],
     ['MLB1368', '/arte-papelaria-armarinho/'],
     ['MLB1276/MLB1293/MLB455558/MLB417840', '/esportes-fitness/patin-skateboard/pecas/freios-patins/'],

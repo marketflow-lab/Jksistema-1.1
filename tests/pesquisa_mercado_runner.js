@@ -2595,6 +2595,69 @@ async function interruptedUnpublishedSellerFailurePreservesItsCheckpoint() {
     assert.equal(h.saved().status, 'completed');
 }
 
+async function refrigerationRecoveryContinuesAfterMissingDepartmentFilters() {
+    const category = (key, nome, url = 'https://lista.mercadolivre.com.br/_CatId_' + key) => ({ key, nome, url });
+    const department = category('MLB5726', 'Eletrodomésticos', base + '/c/eletrodomesticos');
+    const refrigeration = category('MLB1576', 'Refrigeração'), scope = category('MLB438215', 'Peças e Acessórios');
+    const gaskets = category('MLB271848', 'Borrachas'), covers = category('MLB455782', 'Capas para Freezers');
+    const hinges = category('MLB271907', 'Dobradiças'), leaves = [gaskets, covers, hinges];
+    const refrigerationUrl = 'https://lista.mercadolivre.com.br/eletrodomesticos/refrigeracao/';
+    const scopeUrl = refrigerationUrl + 'pecas-acessorios/', gasketUrl = scopeUrl + 'borrachas/', coverUrl = scopeUrl + 'capas-freezers/';
+    const coverSeed = { id: 'MLB1000000301', url: base + '/product-freezer-cover' };
+    const carouselSeed = { id: 'MLB1000000302', url: base + '/product-carousel' };
+    const listing = (node, url, anuncios) => ({ readyState: 'complete', categoryDocumentIdentity: true,
+        effectiveCategoryId: node.key, categoryContext: { key: node.key, baseUrl: url }, anuncios, empty: !anuncios.length });
+    const pages = {
+        [base + '/']: { readyState: 'complete' },
+        [department.url]: { readyState: 'complete', categories: [] },
+        [base + '/categorias']: { readyState: 'complete', categoryTree: [{ ...department, children: [] }] },
+        [scopeUrl]: { readyState: 'complete', categoryTrends: true, categoryContext: { key: scope.key, baseUrl: scopeUrl }, categories: [] },
+        [gasketUrl]: { readyState: 'complete', categoryTrends: true, categoryContext: { key: gaskets.key, baseUrl: gasketUrl }, anuncios: [carouselSeed] },
+        [coverUrl]: listing(covers, coverUrl, [coverSeed]),
+        [coverSeed.url]: seller('111'), [base + '/perfil/111']: seller('111'), [base + '/anuncios/111']: {}
+    };
+    const h = harness(pages);
+    h.runner.browser.getNavigationStatus = () => ({ statusCode: 200, url: h.runner.browser.getURL() });
+    const evaluate = h.runner.browser.executeJavaScript;
+    h.runner.browser.executeJavaScript = code => code.includes('function submitObservedSearch') ? false : evaluate(code);
+    h.restoreCheckpoint({ ...h.saved(), status: 'failed', revision: 18, generation: 3,
+        counters: { ...h.saved().counters, categories: 1 },
+        checkpoint: { scope: { category: scope }, categories: [scope, ...leaves], categoryIndex: 1, currentCategory: gaskets,
+            discoveryInitialized: true, countedCategoryKeys: [scope.key], salesCollectionVersion: 2,
+            officialTaxonomy: { updatedAt: '2026-12-02T13:03:33Z', ancestry: [department, refrigeration, scope],
+                children: { [scope.key]: leaves, [gaskets.key]: [], [covers.key]: [], [hinges.key]: [] } },
+            incompleteCategories: [{ ...gaskets, code: 'category_filters_unavailable', dependency_key: department.key,
+                stage: 'navigation', discovery_outcome: 'unconfirmed' }],
+            recovery: { version: 1, generation: 3, categoryKeys: [gaskets.key], index: 0, started: true } } });
+    await h.runner.recoverIncomplete('run-1', 18); await h.runner.task;
+    const first = h.saved();
+    assert.equal(first.status, 'completed_partial', 'a missing department filter cannot prevent an independent sibling listing');
+    assert.equal(first.checkpoint.recovery.index, 1);
+    assert.equal(first.checkpoint.categoryIndex, 4);
+    assert.deepEqual(first.checkpoint.incompleteCategories.map(item => item.key), [gaskets.key, hinges.key]);
+    assert.equal(first.counters.pages, 1);
+    assert.equal(first.counters.sellers, 1);
+    assert.equal(first.counters.ads, 1);
+    assert(!h.visited.includes(carouselSeed.url));
+    assert.equal(h.visited.filter(url => url === department.url).length, 1, 'two leaves share the same missing link to Refrigeração in this attempt');
+
+    pages[gasketUrl] = listing(gaskets, gasketUrl, []);
+    const hingeUrl = scopeUrl + 'dobradicas/', groupListing = scopeUrl + '*_NoIndex_True';
+    pages[department.url].categories = [{ ...refrigeration, url: refrigerationUrl }];
+    pages[refrigerationUrl] = { readyState: 'complete', categories: [{ ...scope, url: groupListing }] };
+    pages[groupListing] = { ...listing(scope, groupListing, []), categories: [{ ...hinges, url: hingeUrl }] };
+    pages[hingeUrl] = listing(hinges, hingeUrl, []);
+    await h.runner.recoverIncomplete('run-1', first.revision); await h.runner.task;
+    const last = h.saved();
+    assert.equal(last.status, 'completed', 'a new recovery reads the department again and can confirm the remaining categories');
+    assert.deepEqual(last.checkpoint.incompleteCategories, []);
+    assert.equal(last.counters.categories, 4);
+    assert.equal(last.counters.pages, 3);
+    assert.equal(h.visited.filter(url => url === department.url).length, 2);
+    assert.equal(h.visited.filter(url => url === coverUrl).length, 1, 'the previously completed sibling and its seller are preserved');
+    assert.equal(last.counters.ads, 1);
+}
+
 async function lateCategoryFiltersAndSharedFailure() {
     const index = base + '/categorias';
     const node = (key, nome, url = `https://lista.mercadolivre.com.br/_CatId_${key}`) => ({ key, nome, url });
@@ -2627,13 +2690,13 @@ async function lateCategoryFiltersAndSharedFailure() {
     blocked.runner.taxonomy = taxonomy;
     await blocked.runner.start(scope); await blocked.runner.task;
     assert.equal(blocked.saved().status, 'failed');
-    assert.equal(blocked.saved().checkpoint.categoryIndex, 1, 'shared ancestor failure preserves the first leaf for recovery');
-    assert.equal(blocked.saved().checkpoint.incompleteCategories.length, 1, 'one failed dependency does not fabricate independent leaf failures');
-    assert.equal(blocked.saved().checkpoint.incompleteCategories[0].code, 'category_filters_unavailable');
-    assert.equal(blocked.saved().checkpoint.incompleteCategories[0].dependency_key, scope.key);
-    assert.equal(blocked.saved().checkpoint.incompleteCategories[0].discovery_outcome, 'unconfirmed');
-    assert.equal(blocked.runner.snapshot().job.incompleteCategories[0].dependency_name, scope.nome);
-    assert.equal(blocked.visited.filter(url => url === scopeUrl).length, 2, 'shared loading failures get at most one explicit navigation retry');
+    assert.equal(blocked.saved().counters.pages, 0);
+    assert.equal(blocked.saved().checkpoint.categoryIndex, 3, 'both leaves had a chance to resolve independently');
+    const pending = blocked.runner.snapshot().job.incompleteCategories;
+    assert.deepEqual(pending.map(item => item.key), [a.key, b.key]);
+    assert(pending.every(item => item.code === 'category_filters_unavailable' && item.dependency_key === scope.key
+        && item.dependency_name === scope.nome && item.discovery_outcome === 'unconfirmed'));
+    assert.equal(blocked.visited.filter(url => url === scopeUrl).length, 4, 'each distinct child filter gets at most one navigation retry');
     assert(!blocked.visited.includes(aUrl) && !blocked.visited.includes(bUrl));
 
     const denied = harness({ [index]: { readyState: 'complete', categories: [] } });
@@ -3849,6 +3912,7 @@ async function manualChromeOpenPausesWithoutLosingScope() {
     await parallelDetailsPauseKeepsOutOfOrderAttempts();
     await parallelDetailsLoginUsesBlockedBrowser();
     await parallelDetailTimeoutOnlyStopsItsBrowser();
+    await refrigerationRecoveryContinuesAfterMissingDepartmentFilters();
     await lateCategoryFiltersAndSharedFailure();
     await recoverOnlyIncompleteAndFailedSeeds();
     await pauseAndResumeIncompleteRecovery();

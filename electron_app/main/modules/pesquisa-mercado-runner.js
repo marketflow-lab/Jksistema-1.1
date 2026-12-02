@@ -1054,14 +1054,50 @@ class PesquisaMercadoRunner {
         }
     }
 
-    async read(url, purpose = 'category', navigationCategoryId = '', expectedChild = null, browseTransition = false) {
+    trendsListingUrl(page, requested, key) {
+        const base = originalCategoryLandingBase(page.listingUrl);
+        const browse = page.categoryBrowse;
+        const children = this.checkpoint?.officialTaxonomy?.children?.[key];
+        if (!base || !validCategoryRouteUrl(page.listingUrl) || !publicMarketplacePage(page.listingUrl)
+            || !Array.isArray(children) || children.length || this.officialCategoryId() !== key
+            || !page.categoryTrends || page.categoryIdentityConflict || page.categoryNotFound
+            || browse && (browse.key !== key || !validCategoryRouteUrl(browse.url)
+                || !/\/\*_NoIndex_True$/.test(browse.url) || !neutralCategoryPage(base, browse.url))
+            || page.readyState !== 'complete' || page.categoryContext?.key !== key
+            || (page.categoryDocumentIdentity || page.effectiveCategoryId) && page.effectiveCategoryId !== key
+            || !exactDirectoryUrl(requested, base) || !exactDirectoryUrl(page.url, base)
+            || !exactDirectoryUrl(page.categoryContext.baseUrl, base)) return '';
+        const status = this.categoryRouteStatus(page.url);
+        return status >= 200 && status < 300 ? page.listingUrl : '';
+    }
+
+    canUseListingAfterTemplate(error, requested, openedUrl) {
+        if (!openedUrl || this.browser.getURL() !== openedUrl || this.browser.isLoading?.()
+            || error.name === 'AbortError' || error.waitingLogin || error.avantSessionRejected || isResearchNavigationPause(error)) return false;
+        const status = this.categoryRouteStatus(openedUrl);
+        const sameRoute = validCategoryRouteUrl(openedUrl) && neutralCategoryPage(requested, openedUrl);
+        if (status === 404) return sameRoute && (error.status === 404 || error.code === 'category_not_found');
+        const page = error.categoryPage;
+        if (status < 200 || status >= 300 || !['category_scope_mismatch', 'category_not_found', 'category_load_timeout'].includes(error.code)
+            || page?.url !== openedUrl || page.readyState !== 'complete' || page.authRequired || page.avantAuthRequired || page.categoryIdentityConflict) return false;
+        if (error.code === 'category_load_timeout' && page.categoryDocumentIdentity) return false;
+        if (sameRoute) return true;
+        return error.code === 'category_scope_mismatch' && page.categoryDocumentIdentity && validCategoryRouteUrl(openedUrl)
+            && page.categoryContext?.key === page.effectiveCategoryId && neutralCategoryPage(page.categoryContext.baseUrl, openedUrl)
+            && this.checkpoint?.officialTaxonomy?.ancestry?.length > 0
+            && officialTaxonomyPath(this.checkpoint, this.officialCategoryId()).slice(0, -1).some(node => node.key === page.effectiveCategoryId);
+    }
+
+    async read(url, purpose = 'category', navigationCategoryId = '', expectedChild = null, browseTransition = false, alternateListingUrl = '') {
         if (!allowedUrl(url)) throw new Error('Link de pesquisa fora do Mercado Livre.');
-        let pendingBrowseUrl = '';
+        let pendingBrowseUrl = '', pendingAlternate = '', openedTemplateUrl = '';
+        const fromListingCta = browseTransition && !!originalCategoryLandingBase(url);
         const isOfficialIndex = purpose === 'index' && exactDirectoryUrl(url, 'https://www.mercadolivre.com.br/categorias');
         const directoryEvidence = isOfficialIndex || purpose === 'navigation' && departmentPermalink(url);
         const result = await this.attempt(async avantState => {
             this.check();
             await this.browser.navigate(url, this.controller.signal);
+            if (alternateListingUrl) openedTemplateUrl = this.browser.getURL();
             let page;
             const isCategory = purpose === 'category' || purpose === 'navigation' || purpose === 'category-transport' || purpose === 'category-route';
             const stage = purpose === 'first-page' || purpose === 'seller' ? 'seller' : purpose === 'item' ? 'product' : 'category';
@@ -1161,7 +1197,10 @@ class PesquisaMercadoRunner {
                     // On the first visit it remains available if the child link cannot be proven.
                     if (recoveringTrendsLanding || signature && poll + 1 < maxPolls) continue;
                 }
-                if (isCategory && page.categoryBrowse && !browseTransition && !loading
+                const hasListingCta = isCategory && purpose !== 'navigation' && !expectedChild && !browseTransition && !loading
+                    && page.categoryTrends && page.listingUrl && this.checkpoint?.officialTaxonomy?.children?.[categoryId]?.length === 0;
+                const listingCta = hasListingCta ? this.trendsListingUrl(page, url, categoryId) : '';
+                if (isCategory && page.categoryBrowse && !browseTransition && !loading && (!hasListingCta || listingCta)
                     && canonicalUrl(page.url) === canonicalUrl(this.browser.getURL())) {
                     const browse = page.categoryBrowse;
                     const target = allowedUrl(browse.url) && new URL(browse.url);
@@ -1172,8 +1211,13 @@ class PesquisaMercadoRunner {
                         // The template is emitted by this category's Trends
                         // document. Its destination must then prove the same ID.
                         pendingBrowseUrl = browse.url;
+                        pendingAlternate = listingCta;
                         return null;
                     }
+                }
+                if (listingCta && !page.categoryBrowse) {
+                    pendingBrowseUrl = listingCta;
+                    return null;
                 }
                 if ((purpose === 'navigation' || purpose === 'category-route') && expectedChild) {
                     const scopedHub = !loading && this.navigationHubCandidate(page, url, navigationCategoryId, expectedChild, true);
@@ -1210,7 +1254,9 @@ class PesquisaMercadoRunner {
                     await this.ensureAvantSession(this.controller.signal, avantState);
                     if (!attemptedBefore && avantState.attempted) { poll -= 1; continue; }
                 }
-                const ready = (purpose === 'navigation' || purpose === 'category-route') && expectedChild ? page.categoryNotFound || childConflict || !!page.categoryFilterMoreUrl || (page.categories || []).some(child =>
+                const candidateWithCta = fromListingCta || !!alternateListingUrl;
+                const ready = candidateWithCta ? (listings || page.empty) && this.provenCategoryRoute(categoryId, url, page)
+                    : (purpose === 'navigation' || purpose === 'category-route') && expectedChild ? page.categoryNotFound || childConflict || !!page.categoryFilterMoreUrl || (page.categories || []).some(child =>
                     child.key === expectedChild.key || categoryLabel(child.nome) === categoryLabel(expectedChild.nome))
                     : purpose === 'seller' ? !!page.allAdsUrl
                     : purpose === 'item' ? page.internationalOffer === true || !!sellerFromPage(page)
@@ -1226,7 +1272,7 @@ class PesquisaMercadoRunner {
                             error.categoryPage = page;
                             throw error;
                         }
-                        return page;
+                        return candidateWithCta ? { ...page, listingUrl: '' } : page;
                     }
                 } else if (ready) return page;
             }
@@ -1269,10 +1315,15 @@ class PesquisaMercadoRunner {
             error.code = 'category_load_timeout';
             error.categoryPage = page;
             throw error;
-        }, this.controller.signal, this.browser, purpose === 'category-route' || isOfficialIndex && expectedChild ? 1 : 3);
+        }, this.controller.signal, this.browser, alternateListingUrl || fromListingCta || purpose === 'category-route' || isOfficialIndex && expectedChild ? 1 : 3).catch(error => {
+            if (!alternateListingUrl || !this.canUseListingAfterTemplate(error, url, openedTemplateUrl)) throw error;
+            this.check();
+            pendingBrowseUrl = alternateListingUrl;
+            return null;
+        });
         // Keep the transition outside attempt(): a retry of the destination
         // must not reopen the Trends hub and repeat the transition.
-        return pendingBrowseUrl ? this.read(pendingBrowseUrl, purpose, navigationCategoryId, expectedChild, true) : result;
+        return pendingBrowseUrl ? this.read(pendingBrowseUrl, purpose, navigationCategoryId, expectedChild, true, pendingAlternate) : result;
     }
 
     enqueueCategories(categories) {
@@ -2777,7 +2828,9 @@ class PesquisaMercadoRunner {
                         if (isResearchNavigationPause(err) || err.avantSessionRejected || err.waitingLogin || err.name === 'AbortError' || err.status === 401 || err.status === 403) throw err;
                         const failure = categoryFailure(err, err.navigationDependencyKey ? 'navigation' : 'category');
                         this.incomplete(failure.motivo, failure);
-                        if (err.sharedCategoryFailure) throw err;
+                        // Missing department filters can affect many leaves, but each leaf has its own listing and search.
+                        const triedLeafSearch = err.code === 'category_filters_unavailable' && DISCOVERY_OUTCOMES.has(err.discoveryOutcome);
+                        if (err.sharedCategoryFailure && !triedLeafSearch) throw err;
                         await this.finishCategory();
                         continue;
                     }

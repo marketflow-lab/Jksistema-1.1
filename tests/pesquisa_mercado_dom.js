@@ -1063,6 +1063,14 @@ async function run() {
         assert.equal(finalLanding.hasChildren, false, 'Ver tudo nao cria uma categoria filha artificial');
         await page.setContent('<main><section class="recommendations"><a href="' + listingUrl + '">Ver tudo</a></section></main>');
         assert.equal((await page.evaluate(scripts.discoveryScript())).listingUrl, '', 'link de recomendacoes nao representa a listagem da categoria');
+        const trendsLink = href => '<a href="' + href + '">Ver todos os produtos</a>';
+        const trendsPage = links => '<main><div class="ui-category-trends">' + links + '</div></main>';
+        const extras = trendsLink(listingUrl + '&q=outro') + trendsLink(listingUrl + '#outra-secao')
+            + '<aside hidden>' + trendsLink(listingUrl) + '</aside><section class="carousel">' + trendsLink(listingUrl) + '</section>';
+        await page.setContent(trendsPage(extras));
+        assert.equal((await page.evaluate(scripts.discoveryScript())).listingUrl, '', 'em Tendências os atalhos filtrados, ocultos e de carrosséis não abrem a categoria');
+        await page.setContent(trendsPage(extras + trendsLink(listingUrl)));
+        assert.equal((await page.evaluate(scripts.discoveryScript())).listingUrl, listingUrl, 'a CTA visível usa o href neutro exatamente como publicado');
         await page.setContent('<main><ol class="andes-pagination"><li class="andes-pagination__button--next"><a class="andes-pagination__link" title="Seguinte" data-andes-pagination-control="next" href="">Seguinte</a></li></ol></main>');
         await page.evaluate(() => {
             window.nextClicks = 0;

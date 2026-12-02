@@ -952,7 +952,178 @@ async function recoverSharedAlignmentParent() {
     assert.deepEqual(denied.discoveries, [alignment.key], 'access denial stops discovery immediately');
 }
 
+async function observedListingCtaRequiresTheOfficialLeaf() {
+    const source = 'https://lista.mercadolivre.com.br/fixture/folha/';
+    const browse = source + '_NoIndex_True?original_category_landing=true';
+    const leaf = node('MLB990188', 'Folha', source);
+    const context = { key: leaf.key, baseUrl: source };
+    const trends = { categoryTrends: true, categoryContext: context, listingUrl: browse, anuncios: [{ id: 'carousel' }] };
+    const document = { categoryDocumentIdentity: true, effectiveCategoryId: leaf.key, categoryContext: context,
+        anuncios: [{ id: 'confirmed-offer' }], listingUrl: source + 'outra-lista/' };
+    const fixture = (start = trends, end = document) => runnerFixture({ [source]: start, [browse]: end }, leaf);
+    const read = h => h.runner.read(source, 'category-route', leaf.key);
+    const good = fixture();
+    const results = await read(good);
+    assert.deepEqual(results.anuncios, document.anuncios);
+    assert.equal(results.listingUrl, '', 'a confirmed first page completes this transition');
+    assert.deepEqual(good.visited, [source, browse]);
+
+    for (const change of [
+        { categoryContext: null }, { categoryContext: { ...context, key: 'MLB999' } },
+        { categoryContext: { ...context, baseUrl: source + 'irmas/' } }, { categoryIdentityConflict: true },
+        { categoryNotFound: true }, { categoryBrowse: { key: 'MLB999', url: source + '*_NoIndex_True' } },
+        { listingUrl: browse + '&q=parte' }, { listingUrl: browse + '#ofertas' }, { listingUrl: source + '_Desde_49_NoIndex_True' },
+        { listingUrl: source + 'extra/_NoIndex_True?original_category_landing=true' }
+    ]) {
+        const h = fixture({ ...trends, ...change });
+        await assert.rejects(read(h));
+        assert.deepEqual(h.visited, [source]);
+    }
+    const group = fixture();
+    group.runner.checkpoint.officialTaxonomy.children[leaf.key] = [node('MLB990189', 'Filha')];
+    await assert.rejects(read(group));
+    assert.deepEqual(group.visited, [source], 'the direct call to collect all offers is limited to leaves');
+
+    for (const end of [trends, { ...document, categoryDocumentIdentity: false }, { ...document, effectiveCategoryId: 'MLB999' },
+        { ...document, categoryContext: null }, { ...document, categoryContext: { ...context, baseUrl: source + 'termo/' } },
+        { ...document, anuncios: [], empty: false }]) {
+        const h = fixture(trends, end);
+        await assert.rejects(read(h));
+        assert.deepEqual(h.visited, [source, browse], 'unproven destinations supply no offers and cannot trigger another CTA');
+    }
+    const denied = fixture();
+    denied.runner.browser.getNavigationStatus = () => ({ url: denied.runner.browser.getURL(), statusCode: denied.runner.browser.getURL() === browse ? 403 : 200 });
+    await assert.rejects(read(denied), error => error.status === 403);
+    assert.deepEqual(denied.visited, [source, browse]);
+
+    const template = source + '*_NoIndex_True';
+    const parent = node('MLB990180', 'Grupo', 'https://lista.mercadolivre.com.br/fixture/');
+    const both = { ...trends, categoryBrowse: { key: leaf.key, url: template } };
+    const parentDocument = { categoryDocumentIdentity: true, effectiveCategoryId: parent.key,
+        categoryContext: { key: parent.key, baseUrl: parent.url }, anuncios: [{ id: 'outside-leaf' }] };
+    function dual(templateDocument, status = 200, actualTemplateUrl = template, start = both) {
+        const h = runnerFixture({ [source]: start, [template]: { url: actualTemplateUrl, ...templateDocument }, [browse]: document }, leaf);
+        h.runner.checkpoint.officialTaxonomy.ancestry = [parent, leaf];
+        const browser = h.runner.browser, current = browser.getURL;
+        browser.getURL = () => current() === template ? actualTemplateUrl : current();
+        browser.getNavigationStatus = () => ({ url: browser.getURL(), statusCode: current() === template ? status : 200 });
+        return h;
+    }
+    const first = dual(document);
+    assert.deepEqual((await read(first)).anuncios, document.anuncios);
+    assert.deepEqual(first.visited, [source, template]);
+    for (const h of [dual(parentDocument), dual(parentDocument, 200, parent.url), dual({}), dual({}, 404)]) {
+        assert.deepEqual((await read(h)).anuncios, document.anuncios);
+        assert.deepEqual(h.visited, [source, template, browse], 'only the two links published for this leaf can be tried');
+    }
+    for (const start of [{ ...both, listingUrl: browse + '&q=termo' },
+        { ...both, categoryBrowse: { key: parent.key, url: template } },
+        { ...both, categoryBrowse: { key: leaf.key, url: parent.url + '*_NoIndex_True' } }]) {
+        const h = dual(document, 200, template, start);
+        await assert.rejects(read(h));
+        assert.deepEqual(h.visited, [source], 'conflicting evidence cannot select either link');
+    }
+    for (const h of [dual({}, 401), dual({}, 403), dual({}, 429), dual({}, 500),
+        dual({ authRequired: true, authReason: 'ml_login_required' }), dual({ ...document, anuncios: [] }),
+        dual({ ...document, categoryIdentityConflict: true }), dual(parentDocument, 200, parent.url + 'outra-pagina/')]) {
+        await assert.rejects(read(h));
+        assert.deepEqual(h.visited, [source, template]);
+    }
+    const cancelled = dual({});
+    const navigate = cancelled.runner.browser.navigate;
+    cancelled.runner.browser.navigate = async (url, signal) => {
+        await navigate(url, signal);
+        if (url === template) cancelled.runner.controller.abort();
+    };
+    await assert.rejects(read(cancelled), error => error.name === 'AbortError');
+    assert.deepEqual(cancelled.visited, [source, template]);
+    const changed = dual(parentDocument);
+    const browser = changed.runner.browser, current = browser.getURL, execute = browser.executeJavaScript.bind(browser);
+    let leftTemplate = false;
+    browser.getURL = () => leftTemplate ? parent.url : current();
+    browser.executeJavaScript = async script => {
+        const page = await execute(script);
+        if (current() === template) { leftTemplate = true; return { ...page, url: parent.url }; }
+        return page;
+    };
+    await assert.rejects(read(changed));
+    assert.deepEqual(changed.visited, [source, template], 'leaving the committed template while it is being read stops the transition');
+}
+
+async function refrigerationGasketsHaveAnEntryWhenTheDepartmentOmitsFilters() {
+    const department = node('MLB5726', 'Eletrodomésticos', 'https://www.mercadolivre.com.br/c/eletrodomesticos');
+    const leaf = node('MLB271848', 'Borrachas');
+    const ancestry = [department, node('MLB1576', 'Refrigeração'), node('MLB438215', 'Peças e Acessórios'), leaf];
+    const entry = 'https://lista.mercadolivre.com.br/eletrodomesticos/refrigeracao/pecas-acessorios/borrachas/';
+    const fixture = document => {
+        const h = runnerFixture({ [department.url]: { categories: [], categoryFilterPresent: false },
+            'https://lista.mercadolivre.com.br/eletrodomesticos/refrigeracao/pecas-acessorios/': {},
+            'https://www.mercadolivre.com.br/categorias': { categoryTree: [{ ...department, children: [] }] }, [entry]: document }, leaf);
+        h.runner.checkpoint.officialTaxonomy = { ancestry, children: { [leaf.key]: [] } };
+        h.runner.discoverOfficialCategoryRoute = async () => null;
+        return h;
+    };
+    const trends = { categoryTrends: true, categoryDocumentIdentity: false,
+        categoryContext: { key: leaf.key, baseUrl: entry }, anuncios: [{ id: 'carousel-only' }] };
+    const noListing = fixture(trends);
+    await assert.rejects(noListing.runner.readCategory(leaf), error => error.code === 'category_filters_unavailable');
+    assert.equal(noListing.visited[0], entry, 'the published refrigeration leaf is tried even when the department cannot supply a route');
+
+    const listing = { categoryDocumentIdentity: true, effectiveCategoryId: leaf.key,
+        categoryContext: { key: leaf.key, baseUrl: entry }, anuncios: [{ id: 'scoped-listing-offer' }] };
+    const confirmed = fixture(listing);
+    assert.deepEqual((await confirmed.runner.readCategory(leaf)).anuncios, listing.anuncios);
+    assert.deepEqual(confirmed.visited, [entry]);
+    const homonym = fixture({ ...listing, effectiveCategoryId: 'MLB191717', categoryContext: { key: 'MLB191717', baseUrl: entry } });
+    homonym.runner.prepareOfficialNavigation();
+    assert.equal(await homonym.runner.readKnownCategory(leaf.key), null, 'the same name in another branch is not this leaf');
+    const otherBranch = fixture(listing);
+    otherBranch.runner.checkpoint.officialTaxonomy.ancestry = [department, node('MLB191717', 'Borrachas'), leaf];
+    otherBranch.runner.prepareOfficialNavigation();
+    assert.equal(await otherBranch.runner.readKnownCategory(leaf.key), null);
+    assert.deepEqual(otherBranch.visited, [], 'only the complete published taxonomy path selects this entry');
+    const denied = fixture(listing);
+    denied.runner.browser.getNavigationStatus = () => ({ url: denied.runner.browser.getURL(), statusCode: 403 });
+    await assert.rejects(denied.runner.readCategory(leaf), error => error.status === 403);
+    assert.deepEqual(denied.visited, [entry], 'an access denial ends the attempt');
+}
+
+async function refrigerationGroupProvidesAnObservedChildRoute() {
+    const root = node('MLB5726', 'Eletrodomésticos', 'https://www.mercadolivre.com.br/c/eletrodomesticos');
+    const group = node('MLB438215', 'Peças e Acessórios');
+    const hinge = node('MLB271907', 'Dobradiças'), filter = node('MLB271905', 'Filtros');
+    const groupUrl = 'https://lista.mercadolivre.com.br/eletrodomesticos/refrigeracao/pecas-acessorios/';
+    // Only the group is in the published map. The child href comes from this fixture document.
+    const childUrl = groupUrl + 'link-publicado-na-fixture/';
+    const groupDocument = { categoryTrends: true, categoryContext: { key: group.key, baseUrl: groupUrl },
+        categoryNavigationHub: { version: 1, url: groupUrl, canonical: groupUrl, heading: group.nome },
+        categories: [{ key: childUrl, nome: hinge.nome, url: childUrl }], anuncios: [{ id: 'group-carousel' }] };
+    const childDocument = { categoryDocumentIdentity: true, effectiveCategoryId: hinge.key,
+        categoryContext: { key: hinge.key, baseUrl: childUrl }, anuncios: [{ id: 'hinge-offer' }] };
+    function fixture(parent, child) {
+        const h = runnerFixture({ [groupUrl]: parent, [childUrl]: child, [root.url]: {},
+            'https://www.mercadolivre.com.br/categorias': { categoryTree: [{ ...root, children: [] }] } }, hinge);
+        h.runner.checkpoint.scope.category = group;
+        h.runner.checkpoint.officialTaxonomy = { ancestry: [root, node('MLB1576', 'Refrigeração'), group],
+            children: { [group.key]: [hinge, filter], [hinge.key]: [], [filter.key]: [] } };
+        h.runner.discoverOfficialCategoryRoute = async () => null;
+        return h;
+    }
+    const good = fixture(groupDocument, childDocument);
+    assert.deepEqual((await good.runner.readCategory(hinge)).anuncios, childDocument.anuncios);
+    assert.deepEqual(good.visited, [groupUrl, childUrl]);
+    const wrongGroup = fixture({ ...groupDocument, categoryContext: { key: 'MLB1576', baseUrl: groupUrl } }, childDocument);
+    await assert.rejects(wrongGroup.runner.readCategory(hinge));
+    assert.equal(wrongGroup.visited.includes(childUrl), false);
+    const wrongChild = fixture(groupDocument, { ...childDocument, effectiveCategoryId: filter.key });
+    await assert.rejects(wrongChild.runner.readCategory(hinge));
+    assert.equal(wrongChild.visited.includes(childUrl), true);
+}
+
 (async () => {
+    await refrigerationGroupProvidesAnObservedChildRoute();
+    await observedListingCtaRequiresTheOfficialLeaf();
+    await refrigerationGasketsHaveAnEntryWhenTheDepartmentOmitsFilters();
     await persistentCategoryRoutesRequireFreshDocuments();
     await loadedDepartmentCanUseItsDirectoryGroup();
     await recoverSharedAlignmentParent();

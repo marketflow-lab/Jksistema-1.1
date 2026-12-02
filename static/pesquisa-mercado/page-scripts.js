@@ -187,6 +187,12 @@
         // Read only category identity for this listing. Product/recommendation
         // category IDs and available_filters must never prove a redirect scope.
         let categoryIdentityConflict = false, categoryDocumentIdentity = false, categoryContext = null;
+        const categoryTrends = !!document.querySelector('[class*="ui-category-trends"]');
+        let trendsRouteConflict = false;
+        const setCategoryContext = (selected, baseUrl) => {
+            if (categoryTrends && categoryContext && (categoryContext.key !== selected.key || categoryContext.baseUrl !== baseUrl)) trendsRouteConflict = true;
+            categoryContext = { key: selected.key, nome: selected.nome, baseUrl };
+        };
         let categoryStructuredNavigation = null, categoryBrowse = null, categoryFilterMoreUrl = '', categoryItems = [];
         const structuredCategories = new Map(), categoryConflictingRouteIds = new Set();
         const categoryUrlsById = new Map(), categoryIdsByUrl = new Map();
@@ -391,7 +397,7 @@
                     else if (itemCategories.get(metadata.id) !== metadata.category_id) itemCategories.set(metadata.id, '');
                 }
             };
-            if (document.querySelector('[class*="ui-category-trends"]')) for (const props of nordicPageProps) {
+            if (categoryTrends) for (const props of nordicPageProps) {
                 const initial = props.initialState;
                 if (!initial || typeof initial !== 'object' || !Array.isArray(initial.search_filters) || !Array.isArray(props.categories)) continue;
                 const selectedOptions = initial.search_filters.filter(value => value && value.id === 'category');
@@ -407,7 +413,6 @@
                     || emitted.search || emitted.username || emitted.password || emitted.port && emitted.port !== '443') continue;
                 const base = new URL(search.href); base.pathname = base.pathname.slice(0, -'$query'.length);
                 const emittedBase = emitted.pathname.slice(0, -'$query_NoIndex_True'.length);
-                if (emitted.origin !== base.origin || emittedBase !== base.pathname) continue;
                 const canonical = absolute(initial.canonical_info && initial.canonical_info.canonical);
                 const sameBase = target => {
                     if (!target) return false;
@@ -417,6 +422,11 @@
                 if (!sameBase(url) || !sameBase(canonical) || !Array.isArray(initial.breadcrumb)) continue;
                 const breadcrumb = initial.breadcrumb.at(-1);
                 if (!breadcrumb || norm(breadcrumb.text) !== norm(selected.nome) || !sameBase(absolute(breadcrumb.url))) continue;
+                const emittedId = emittedOptions[0].value;
+                if (emitted.origin !== base.origin || emittedBase !== base.pathname || /^MLB\d+$/.test(emittedId) && emittedId !== selected.key) {
+                    trendsRouteConflict = true;
+                    continue;
+                }
                 // This is an observed form template, not a category document.
                 // Retain its emitted NoIndex suffix and substitute only its
                 // explicit query placeholder; the runner must verify the next document.
@@ -449,7 +459,7 @@
                     || absolute(initial.search_filter && initial.search_filter.permalink) !== selected.url) continue;
                 const template = new URL(selected.url);
                 template.pathname = template.pathname.replace(/\$query\/?$/, '');
-                categoryContext = { key: selected.key, nome: selected.nome, baseUrl: template.href };
+                setCategoryContext(selected, template.href);
                 categoryStructuredNavigation.listingTemplate = selected;
                 const basePath = template.pathname.replace(/\/+$/, '');
                 let decodedBase;
@@ -530,7 +540,7 @@
                 if (!selected || !/\/\$query\/?$/.test(new URL(selected.url).pathname)) continue;
                 const template = new URL(selected.url);
                 template.pathname = template.pathname.replace(/\$query\/?$/, '');
-                categoryContext = { key: selected.key, nome: selected.nome, baseUrl: template.href };
+                setCategoryContext(selected, template.href);
                 categoryStructuredNavigation.listingTemplate = selected;
                 const canonical = absolute(optimized.canonical_info && optimized.canonical_info.canonical);
                 const inside = target => {
@@ -638,16 +648,23 @@
         const categoryPath = value => {
             try { return new URL(value).pathname.replace(/\/_NoIndex_True\/?$/i, '').replace(/\/$/, ''); } catch (_error) { return ''; }
         };
-        const categoryListing = !isProduct(url) && !currentIdentity.id && !currentIdentity.perfilUrl
-            ? nodes('a[href]', content).find(anchor => {
-                if (!/^ver (?:tudo|todos(?: os produtos)?)$/.test(norm(anchor.textContent))) return false;
-                if (anchor.closest('[class*="carousel"], [class*="recommend"], [class*="trending"], [data-testid="trends"]')) return false;
+        let categoryListing = null;
+        if (!isProduct(url) && !currentIdentity.id && !currentIdentity.perfilUrl) {
+            for (const anchor of nodes('a[href]', content)) {
+                if (!/^ver (?:tudo|todos(?: os produtos)?)$/.test(norm(anchor.textContent))) continue;
+                if (anchor.closest('[class*="carousel"], [class*="recommend"], [class*="trending"], [data-testid="trends"]')) continue;
                 const candidate = absolute(anchor.getAttribute('href'));
-                return candidate && candidate !== url && !isProduct(candidate)
-                    && new URL(candidate).hostname === 'lista.mercadolivre.com.br'
-                    && categoryPath(candidate) === categoryPath(url);
-            }) : null;
-        const listingUrl = absolute(categoryListing && categoryListing.getAttribute('href'));
+                if (!candidate || candidate === url || isProduct(candidate) || new URL(candidate).hostname !== 'lista.mercadolivre.com.br') continue;
+                if (categoryTrends && (!visibleAuthControl(anchor) || candidate !== anchor.href
+                    || !candidate.endsWith('/_NoIndex_True?original_category_landing=true'))) continue;
+                if (categoryPath(candidate) === categoryPath(url)) {
+                    categoryListing = anchor;
+                    if (!categoryTrends) break;
+                } else if (categoryTrends) trendsRouteConflict = true;
+            }
+        }
+        if (trendsRouteConflict) categoryBrowse = null;
+        const listingUrl = trendsRouteConflict ? '' : absolute(categoryListing && categoryListing.getAttribute('href'));
         const next = document.querySelector('a[rel="next"], .andes-pagination__button--next a, [data-andes-pagination-control="next"], a.andes-pagination__link[title="Seguinte"], a[aria-label="Seguinte"]');
         const nextDisabled = next && (next.matches('[disabled], [aria-disabled="true"]') || next.closest('[aria-disabled="true"], .andes-pagination__button--disabled'));
         const hasNext = !!(next && !nextDisabled);
@@ -1292,7 +1309,6 @@
             && !categoryHeading && !categoryBreadcrumb && !categoryDocumentIdentity;
         const scrolling = document.scrollingElement || document.documentElement || document.body || {};
         const y = Number(window.scrollY || scrolling.scrollTop || 0), height = Number(scrolling.scrollHeight || 0), viewport = Number(window.innerHeight || 800);
-        const categoryTrends = !!document.querySelector('[class*="ui-category-trends"]');
         // Some official Trends hubs are static HTML without category metadata.
         // This descriptor authorizes only examining child hrefs; it cannot
         // establish a category ID or make recommendation cards into listings.

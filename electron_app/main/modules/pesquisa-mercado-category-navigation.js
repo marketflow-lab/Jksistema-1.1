@@ -114,6 +114,7 @@ class OfficialCategoryNavigation {
         this.routes = new Map();
         this.links = new Map();
         this.indexRead = null;
+        this.unresolvedDepartmentChildren = new Set();
     }
 
     pathIds(key) {
@@ -220,6 +221,13 @@ class OfficialCategoryNavigation {
     }
 
     async resolve(key) {
+        if (this.routes.has(key)) return this.routes.get(key);
+        const parentKey = this.parents.get(key);
+        if (this.unresolvedDepartmentChildren.has(key) && this.routes.get(parentKey) === this.departmentUrl && !this.links.has(parentKey)) {
+            const error = new CategoryNavigationError('category_filters_unavailable', parentKey);
+            error.sharedCategoryFailure = true;
+            throw error;
+        }
         try { return await this.resolveFromFilters(key); }
         catch (error) {
             const expected = this.records.get(key);
@@ -230,6 +238,9 @@ class OfficialCategoryNavigation {
                 const index = await this.readDirectory(root.key, expected);
                 const group = this.departmentIndexGroup(index, root);
                 selected = this.departmentIndexChild(group, root, expected, error.ambiguousLabels === true);
+                // Descendants share this lookup. Remember it for this run only when the
+                // complete directory also fails to confirm a link from the department to this child.
+                if (!selected && group && error.code === 'category_filters_unavailable') this.unresolvedDepartmentChildren.add(key);
                 if (selected && selected.key !== expected.key && !this.children[root.key]?.some(child => child.key === key)) {
                     // A leaf-only checkpoint omits its ancestors' other children. A name-only href may be a homonym.
                     const document = await this.read(selected.url, 'category-transport', key);
@@ -249,7 +260,6 @@ class OfficialCategoryNavigation {
     }
 
     async resolveFromFilters(key) {
-        if (this.routes.has(key)) return this.routes.get(key);
         const expected = this.records.get(key);
         if (!expected) throw new Error('Categoria fora da arvore selecionada.');
         const parentKey = this.parents.get(key);
