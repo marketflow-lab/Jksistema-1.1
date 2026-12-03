@@ -654,13 +654,22 @@ async function testDetailBrowserMethodsWhileAvantLoads() {
     }
 }
 
-async function testStableCatalogDetailDoesNotScheduleThreeVisits() {
+async function testStableCatalogDetailDoesNotScheduleThreeVisits(differentSeller = false, deniedWhileReading = false) {
     const { PesquisaMercadoRunner } = require('../electron_app/main/modules/pesquisa-mercado-runner');
     const fixture = detailGeometryBrowser({ height: 'oscillating', atBottom: false, catalogue: true,
         item: { avant_metrics_version: 3, data_criacao: 'mar/2024 (aprox.)',
             dataCriacaoFonte: 'avantpro_dom_estruturado', media_mensal_rotulo: 'vendas mensais' } });
     const seller = { key: 'id:123456', id: '123456', nome: 'Fixture Seller',
         perfilUrl: 'https://www.mercadolivre.com.br/perfil/FIXTURE' };
+    if (differentSeller) {
+        const execute = fixture.browser.executeJavaScript.bind(fixture.browser);
+        fixture.browser.executeJavaScript = async code => code.includes('/*pm:snapshot*/')
+            ? { url: fixture.url, readyState: 'complete', avantDetailDataRead: false, anuncios: [],
+                avantDetailSellerMismatch: { itemId: fixture.id, sellerId: '888888' } } : execute(code);
+    }
+    if (deniedWhileReading) fixture.browser.getNavigationStatus = () => ({
+        statusCode: fixture.browser.now() >= 1000 ? 403 : 200, url: fixture.url
+    });
     const waits = [];
     let runner;
     const clockedCollector = { ...collector, collectDetail: options => collector.collectDetail({ ...options, now: fixture.browser.now }) };
@@ -674,9 +683,15 @@ async function testStableCatalogDetailDoesNotScheduleThreeVisits() {
     runner.controller = new AbortController();
     // This integration isolates collection and retry policy from category navigation.
     runner.read = async () => ({});
-    const result = await runner.complementSellerListings(seller,
+    const consultation = runner.complementSellerListings(seller,
         { anuncios: [fixture.item], reason: 'avant_data_incomplete', incomplete: true },
         'https://lista.mercadolivre.com.br/_CustId_123456');
+    if (deniedWhileReading) {
+        await assert.rejects(consultation, error => error.code === 'marketplace_http_403');
+        assert.deepEqual(runner.detailRetryState().blocked, {});
+        return;
+    }
+    const result = await consultation;
     assert.equal(fixture.browser.counts.navigations, 1, 'the real collector supplies a final catalog result after one individual visit');
     assert(!waits.includes(5000) && !waits.includes(15000), 'a final structural proof failure does not enter retry backoff');
     assert.equal(result.reason, 'avant_data_incomplete');
@@ -684,6 +699,41 @@ async function testStableCatalogDetailDoesNotScheduleThreeVisits() {
     assert.equal(result.anuncios[0].media_vendas_mensal, null);
     assert.equal(result.anuncios[0].rankable, false, 'preventing repeated visits does not relax catalog provenance');
     assert.equal(result.anuncios[0].rank, null);
+    if (differentSeller) {
+        assert.match(result.anuncios[0].erro, /diferente do vendedor pesquisado/);
+        assert.equal(runner.detailRetryState().blocked[runner.detailRetryKey(seller, fixture.item)], 'seller_not_confirmed');
+    }
+}
+
+async function testDetailWaitsForStableSellerMismatch() {
+    const id = 'MLB1000000311', url = 'https://www.mercadolivre.com.br/catalogo/p/MLB9999999?wid=' + id;
+    const proof = { itemId: id, sellerId: '888888' };
+    async function collect(observations) {
+        let reads = 0, clock = 0;
+        const browser = { getURL: () => url, executeJavaScript: async code => {
+            if (!code.includes('/*pm:snapshot*/')) return {};
+            assert(reads < observations.length, 'the last observation should end collection');
+            return { url, readyState: 'complete', anuncios: [], ...observations[reads++] };
+        } };
+        return collector.collectDetail({ browser, seller: { id: '123456' }, expectedItem: { id, url }, waitForLoadingPanel: true,
+            waitForAvantData: true, now: () => clock, wait: async ms => { clock += ms; }, pollMs: 50, settleMs: 100 });
+    }
+    const other = { avantDetailSellerMismatch: proof };
+    for (const interruption of [
+        {}, { avantDetailSellerMismatch: { ...proof, sellerId: '777777' } },
+        { avantDetailSellerMismatch: { ...proof, itemId: 'MLB2000000331' } },
+        { ...other, avantDetailLoading: true }, { ...other, seller_identity_conflict: true }
+    ]) {
+        const result = await collect([other, other, interruption, other, other, other]);
+        assert.equal(result.reason, 'confirmed_seller_mismatch');
+        assert.equal(result.elapsedMs, 250, 'a different, absent or unsettled observation resets the stability window');
+        assert.equal(result.avantDataLoaded, false);
+        assert.deepEqual(result.anuncios, []);
+    }
+    const login = await collect([other, other, { ...other, avantAuthRequired: true }]);
+    assert.equal(login.reason, 'avant_login_required');
+    const changed = await collect([other, other, { ...other, avantDetailIdentityConflict: true }]);
+    assert.equal(changed.reason, 'offer_identity_mismatch');
 }
 
 async function run() {
@@ -696,6 +746,9 @@ async function run() {
     await testResearchExcludesInternationalCardsBeforeAvant();
     await testDetailBrowserMethodsWhileAvantLoads();
     await testStableCatalogDetailDoesNotScheduleThreeVisits();
+    await testStableCatalogDetailDoesNotScheduleThreeVisits(true);
+    await testStableCatalogDetailDoesNotScheduleThreeVisits(true, true);
+    await testDetailWaitsForStableSellerMismatch();
     const fake = fakeBrowser();
     let updates = 0;
     const result = await collector.collectFirstPage({ browser: fake, now: fake.now, wait: fake.wait, settleMs: 20, pollMs: 10, onProgress: () => { updates += 1; } });

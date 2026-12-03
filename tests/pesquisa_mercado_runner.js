@@ -2838,6 +2838,47 @@ async function refrigerationRecoveryContinuesAfterMissingDepartmentFilters() {
     assert.equal(last.counters.ads, 1);
 }
 
+async function agriculturalRecoveryContinuesAfterDepartmentMismatch() {
+    const category = (key, nome, url = 'https://lista.mercadolivre.com.br/_CatId_' + key) => ({ key, nome, url });
+    const agro = category('MLB271599', 'Agro', base + '/c/agro');
+    const scope = category('MLB442351', 'Peças Maquinaria Agrícola');
+    const feeders = category('MLB457205', 'Alimentadores'), batteries = category('MLB442384', 'Baterias');
+    const batteryListing = 'https://lista.mercadolivre.com.br/agro/pecas-maquinaria-agricola/baterias/';
+    const wrongSeed = { id: 'MLB1000000303', url: base + '/produto-fora-da-categoria' };
+    const rightSeed = { id: 'MLB1000000304', url: base + '/produto-da-bateria' };
+    const pages = {
+        [base + '/']: { readyState: 'complete' },
+        [agro.url]: { readyState: 'complete', categoryDocumentIdentity: true, effectiveCategoryId: 'MLB5726', anuncios: [wrongSeed] },
+        [batteryListing]: { readyState: 'complete', categoryDocumentIdentity: true, effectiveCategoryId: batteries.key,
+            categoryContext: { key: batteries.key, baseUrl: batteryListing }, anuncios: [rightSeed] },
+        [rightSeed.url]: seller('111'), [base + '/perfil/111']: seller('111'), [base + '/anuncios/111']: {}
+    };
+    const h = harness(pages, null, { categoryRouteStore: { get: keys => keys.at(-1) === batteries.key ? batteryListing : null } });
+    h.runner.browser.getNavigationStatus = () => ({ statusCode: 200, url: h.runner.browser.getURL() });
+    const evaluate = h.runner.browser.executeJavaScript;
+    h.runner.browser.executeJavaScript = code => code.includes('function submitObservedSearch') ? false : evaluate(code);
+    h.restoreCheckpoint({ ...h.saved(), status: 'failed', revision: 15, generation: 1, counters: { ...h.saved().counters, categories: 1 },
+        checkpoint: { scope: { category: scope }, categories: [scope, feeders, batteries], categoryIndex: 1,
+            discoveryInitialized: true, currentCategory: feeders, countedCategoryKeys: [scope.key], salesCollectionVersion: 2,
+            officialTaxonomy: { updatedAt: '2026-12-02T13:03:33Z', ancestry: [agro, scope],
+                children: { [scope.key]: [feeders, batteries], [feeders.key]: [], [batteries.key]: [] } },
+            recovery: { version: 1, generation: 1, categoryKeys: [feeders.key], index: 0, started: true, failedSeedsCategoryKey: feeders.key },
+            incompleteCategories: [{ ...feeders, code: 'category_scope_mismatch', dependency_key: agro.key,
+                stage: 'navigation', discovery_outcome: 'unconfirmed' }] } });
+    await h.runner.recoverIncomplete('run-1', 15); await h.runner.task;
+    const { checkpoint, counters, status } = h.saved();
+    assert.equal(status, 'completed_partial', 'a department mismatch on one leaf must not stop its siblings');
+    assert.equal(checkpoint.recovery.index, 1);
+    assert.equal(checkpoint.categoryIndex, 3);
+    assert.deepEqual(checkpoint.incompleteCategories.map(item => [item.key, item.code, item.dependency_key, item.discovery_outcome]),
+        [[feeders.key, 'category_scope_mismatch', agro.key, 'unconfirmed']]);
+    assert.equal(h.visited.filter(url => url === agro.url).length, 1, 'do not retry the incomplete leaf again in the main queue');
+    assert(!h.visited.includes(wrongSeed.url));
+    assert(h.visited.includes(rightSeed.url));
+    assert.equal(counters.pages, 1);
+    assert.equal(counters.ads, 1);
+}
+
 async function lateCategoryFiltersAndSharedFailure() {
     const index = base + '/categorias';
     const node = (key, nome, url = `https://lista.mercadolivre.com.br/_CatId_${key}`) => ({ key, nome, url });
@@ -4201,6 +4242,7 @@ async function manualChromeOpenPausesWithoutLosingScope() {
     await parallelDetailsLoginUsesBlockedBrowser();
     await parallelDetailTimeoutOnlyStopsItsBrowser();
     await refrigerationRecoveryContinuesAfterMissingDepartmentFilters();
+    await agriculturalRecoveryContinuesAfterDepartmentMismatch();
     await lateCategoryFiltersAndSharedFailure();
     await recoverOnlyIncompleteAndFailedSeeds();
     await pauseAndResumeIncompleteRecovery();

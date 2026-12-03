@@ -1250,7 +1250,7 @@ class PesquisaMercadoRunner {
                     // The login can reload the ranking. Use the new document before following its links.
                     if (avantState.attempted) { poll -= 1; continue; }
                 }
-                if (purpose === 'navigation' && expectedChild
+                if ((purpose === 'navigation' || purpose === 'category-route') && expectedChild
                     && (recoveringTrendsLanding || !browseTransition && page.categoryTrends && page.categoryBrowse)
                     && (page.categoryTrends || !page.categoryDocumentIdentity || page.effectiveCategoryId !== categoryId)) {
                     let signature = '', selected;
@@ -1274,7 +1274,8 @@ class PesquisaMercadoRunner {
                     if (hubReads >= 2) {
                         if (recoveringTrendsLanding) navigation.routes.set(categoryId, page.url);
                         this.trendsChildRoutes.set(child.key, selected.url);
-                        return { ...page, categories: [selected], categoryTrendsChild: { parentKey: categoryId, key: child.key, url: selected.url } };
+                        return { ...page, categories: [selected], anuncios: [], listingUrl: '', nextUrl: '', hasNext: false,
+                            categoryTrendsChild: { parentKey: categoryId, key: child.key, url: selected.url } };
                     }
                     // Never reopen a wildcard that has already returned an ancestor.
                     // On the first visit it remains available if the child link cannot be proven.
@@ -1493,10 +1494,15 @@ class PesquisaMercadoRunner {
 
     provenGroupRoute(key, requested, page, child) {
         const edge = page?.categoryTrendsChild;
-        if (!child || !edge || !page.categoryTrends || !page.categoryNavigationHub || page.categoryBrowse || page.categoryDocumentIdentity
+        if (!child || !edge || !page.categoryTrends
             || page.categoryIdentityConflict || page.categoryNotFound || page.authRequired || page.avantAuthRequired
             || page.categoryContext?.key !== key || edge.parentKey !== key || edge.key !== child.key
             || !validCategoryRouteUrl(requested) || !validCategoryRouteUrl(page.url) || !neutralCategoryPage(requested, page.url)) return false;
+        if (page.categoryBrowse) {
+            if (page.categoryBrowse.key !== key || !neutralCategoryPage(page.categoryBrowse.url, page.url)
+                || !neutralCategoryPage(page.categoryContext.baseUrl, page.url) || this.trendsChildRoutes.get(child.key) !== edge.url
+                || (page.categoryDocumentIdentity || page.effectiveCategoryId) && page.effectiveCategoryId !== key) return false;
+        } else if (!page.categoryNavigationHub || page.categoryDocumentIdentity) return false;
         const status = this.categoryRouteStatus(page.url);
         return status >= 200 && status < 300;
     }
@@ -2178,6 +2184,10 @@ class PesquisaMercadoRunner {
                             },
                             onPartial: capture
                         });
+                        if (observed?.reason === 'confirmed_seller_mismatch') {
+                            assertMarketplaceNavigation(browser, 'product');
+                            return observed;
+                        }
                         if (observed?.reason === 'international_offer' || observed?.reason === 'international_seller') return observed;
                         const noConfirmation = observed?.avantDataLoaded === false
                             || requiresAvantData && (observed?.avantDataLoaded !== true || !observed.anuncios?.some(matchesItem));
@@ -2211,6 +2221,11 @@ class PesquisaMercadoRunner {
                 // The saved batch still points to this index. Filter only at publication.
                 items[index] = { ...item, internationalOffer: true };
                 return;
+            }
+            if (detail.reason === 'confirmed_seller_mismatch') {
+                items[index] = { ...pendingIndividualDetail(item), status: 'vendedor_nao_confirmado', seller_confirmed: false,
+                    erro: 'O vendedor confirmado nesta oferta é diferente do vendedor pesquisado.' };
+                return 'seller_not_confirmed';
             }
             const found = (detail.anuncios || []).find(matchesItem);
             panelLoading = !!found && detail.avantPanelLoading === true;
@@ -2919,8 +2934,9 @@ class PesquisaMercadoRunner {
                         if (isResearchNavigationPause(err) || err.avantSessionRejected || err.waitingLogin || err.name === 'AbortError' || err.status === 401 || err.status === 403) throw err;
                         const failure = categoryFailure(err, err.navigationDependencyKey ? 'navigation' : 'category');
                         this.incomplete(failure.motivo, failure);
-                        // Missing department filters can affect many leaves, but each leaf has its own listing and search.
-                        const triedLeafSearch = err.code === 'category_filters_unavailable' && DISCOVERY_OUTCOMES.has(err.discoveryOutcome);
+                        // A missing or mismatched parent cannot rule out independently reachable siblings.
+                        const triedLeafSearch = ['category_filters_unavailable', 'category_scope_mismatch'].includes(failure.code)
+                            && DISCOVERY_OUTCOMES.has(err.discoveryOutcome);
                         if (err.sharedCategoryFailure && !triedLeafSearch) throw err;
                         await this.finishCategory();
                         continue;

@@ -569,27 +569,57 @@
         const avantDialog = nodes('[role="dialog"], [class*="avantpro"][class*="modal"], [class*="avantpro"][class*="login"]')
             .some(node => visibleAuthControl(node) && /avant\s*pro|avantpro/.test(norm(node.textContent))
                 && /login|entrar|credenciais|seu e.?mail|vincular conta/.test(norm(node.textContent)));
-        const sellerExcluded = '[class*="recommend"], [class*="carousel"], [class*="eshop"], [class*="same-seller"], .poly-card, .ui-search-layout__item, .ui-search-result, .ui-search-result__wrapper, [data-testid="search-result"]';
+        const cardSelector = '.ui-search-layout__item, .poly-card, .ui-search-result, [data-testid="search-result"], .ui-search-result__wrapper';
+        const avantSelector = '[class*="avantpro"], [id*="avantpro"]';
+        const excludedMetricArea = '[class*="recommend"], [class*="carousel"], [class*="same-seller"], [class*="eshop"]';
+        const otherOfferRows = '.ui-pdp-table__row, .ui-pdp-s-table__row';
+        const secondaryOffers = otherOfferRows + ', [class*="other-seller"], [class*="other-offer"], [data-testid*="other-seller"], [data-testid*="other-offer"]';
+        const sellerExcluded = [excludedMetricArea, cardSelector, secondaryOffers, avantSelector, '[role="dialog"]',
+            '[class*="description"], [data-testid*="description"]'].join(', ');
+        const productMain = isProduct(url) ? document.querySelector('main') : null;
+        const currentCatalogId = catalogId(url);
+        const catalogAddress = currentCatalogId ? catalogOfferFromAddress(url, currentCatalogId) : null;
+        const sellerNode = node => {
+            if (node.closest(sellerExcluded) || productMain && !visibleAuthControl(node)) return false;
+            if (!catalogAddress?.id || !node.href) return true;
+            const href = absolute(node.getAttribute('href'));
+            return !!href && new URL(href).searchParams.getAll('item_id').every(id => offerId(id) === catalogAddress.id);
+        };
+        // The native report identifies the selected catalog offer and its seller together.
+        // A brand's official_store_id or an unrelated product's report cannot identify this account.
+        const reportedSellers = new Set();
+        if (productMain && catalogAddress?.id && nodes('.ui-pdp-title', productMain).some(sellerNode)) {
+            for (const anchor of nodes('a[href*="/ajuda/contact-router"]', productMain).filter(sellerNode)) {
+                if (!/^denunciar(?: (?:este |o )?anuncio)?$/.test(norm(anchor.innerText || anchor.getAttribute('aria-label')))) continue;
+                const target = new URL(anchor.href);
+                if (target.origin !== 'https://www.mercadolivre.com.br' || target.username || target.password
+                    || target.pathname !== '/ajuda/contact-router' || target.searchParams.getAll('originTrack').join() !== 'denounce') continue;
+                const items = target.searchParams.getAll('item_id'), sellers = target.searchParams.getAll('seller_id');
+                if (items.length === 1 && offerId(items[0]) === catalogAddress.id && sellers.length === 1 && /^[1-9]\d*$/.test(sellers[0])) {
+                    reportedSellers.add(sellers[0]);
+                }
+            }
+        }
         const officialStore = nodes('a[href*="/loja/"]', content).find(anchor => {
-            if (!identity(anchor.getAttribute('href')).store || anchor.closest(sellerExcluded)) return false;
+            if (!identity(anchor.getAttribute('href')).store || !sellerNode(anchor)) return false;
             const label = norm([anchor.textContent, anchor.getAttribute('aria-label'), anchor.getAttribute('title')].join(' '));
             const nearbyLabel = norm(anchor.parentElement && anchor.parentElement.textContent);
             return /\bloja\b/.test(label) || (nearbyLabel.length < 160 && /\bloja oficial/.test(nearbyLabel)) || !!anchor.closest('[class*="official-store"], [data-testid*="official-store"]');
         });
-        const productMain = document.querySelector('main');
-        const vehicleSellerLinks = isProduct(url) && productMain
-            && nodes('.ui-pdp-title', productMain).some(node => !node.closest(sellerExcluded))
+        const vehicleSellerLinks = productMain
+            && nodes('.ui-pdp-title', productMain).some(sellerNode)
             ? nodes('.ui-vip-seller-profile .ui-vip-profile-info__info-link[href]', productMain)
-                .filter(anchor => !anchor.closest(sellerExcluded) && vehicleStockUrl(anchor.getAttribute('href')))
+                .filter(anchor => sellerNode(anchor) && vehicleStockUrl(anchor.getAttribute('href')))
             : [];
-        const merchantLinks = isProduct(url) && productMain
+        const merchantLinks = productMain
             ? nodes('a.ui-pdp-seller-summary__link[href], .ui-seller-data-header__main-info a[href], .ui-seller-data-footer__container a[href]', productMain)
-                .filter(anchor => !anchor.closest(sellerExcluded + ', [role="dialog"]') && visibleAuthControl(anchor) && sellerPageUrl(anchor.href))
+                .filter(anchor => sellerNode(anchor) && sellerPageUrl(anchor.href))
             : [];
         const merchantIdentities = merchantLinks.map(anchor => identity(anchor.href));
         const merchantLink = merchantLinks.find((_anchor, index) => merchantIdentities[index].id) || merchantLinks[0];
-        const headerSeller = nodes('.ui-pdp-seller__link, .ui-pdp-seller__link-trigger, .ui-pdp-seller__header__info-container a[href], .ui-seller-info a[href], .seller-info a[href], [data-testid="seller-info"] a[href]', content)
-            .find(anchor => !anchor.closest(sellerExcluded) && absolute(anchor.getAttribute('href'))) || merchantLink || vehicleSellerLinks[0] || officialStore;
+        const headerLinks = nodes('.ui-pdp-seller__link, .ui-pdp-seller__link-trigger, .ui-pdp-seller__header__info-container a[href], .ui-seller-info a[href], .seller-info a[href], [data-testid="seller-info"] a[href]', content)
+            .filter(anchor => sellerNode(anchor) && absolute(anchor.getAttribute('href')));
+        const headerSeller = headerLinks[0] || merchantLink || vehicleSellerLinks[0] || officialStore;
         const currentIdentity = identity(url);
         const headerIdentity = identity(headerSeller && headerSeller.href);
         const primaryStore = currentIdentity.store ? currentIdentity : (headerIdentity.store ? headerIdentity : null);
@@ -605,9 +635,8 @@
             ? nodes('.section-eshop__title--layout a[href]').find(anchor => norm(anchor.textContent) === 'ver mais'
                 && visibleAuthControl(anchor) && isSellerInventory(absolute(anchor.getAttribute('href')))) : null;
         const allAds = nodes('a[href]', content).find(anchor => {
-            if (anchor.closest(sellerExcluded)) return false;
             const label = norm(anchor.textContent);
-            if (!/^(?:todos os (?:produtos|anuncios)|(?:ver|veja|ir para)\s+(?:todos?|mais|os|as)?\s*(?:os\s+|as\s+)?(?:anuncios|produtos))/.test(label)) return false;
+            if (!/^(?:todos os (?:produtos|anuncios)|(?:ver|veja|ir para)\s+(?:todos?|mais|os|as)?\s*(?:os\s+|as\s+)?(?:anuncios|produtos))/.test(label) || !sellerNode(anchor)) return false;
             const candidate = absolute(anchor.getAttribute('href'));
             if (!candidate) return false;
             if (currentSellerPage) return isSellerInventory(candidate);
@@ -615,9 +644,22 @@
         }) || inventoryLink;
         const allIdentity = identity(allAds && allAds.href);
         const primaryIdentity = currentIdentity.id || currentIdentity.perfilUrl ? currentIdentity : (headerIdentity.id || headerIdentity.perfilUrl ? headerIdentity : allIdentity);
-        const headerConflict = !!currentIdentity.conflict || !!headerIdentity.conflict
-            || merchantIdentities.some(ref => ref.conflict)
-            || new Set([...merchantIdentities, primaryIdentity].map(ref => ref.id).filter(Boolean)).size > 1
+        const nativeHeaders = [primaryIdentity, headerIdentity, ...merchantIdentities, ...headerLinks.map(anchor => identity(anchor.href))];
+        const nativeSellerIds = new Set(reportedSellers);
+        let buyBoxConflict = false;
+        if (reportedSellers.size) {
+            for (const box of nodes('.ui-pdp-buybox[data-item-id]', productMain).filter(sellerNode)) {
+                if (offerId(box.dataset.itemId) !== catalogAddress.id) buyBoxConflict = true;
+                if (box.dataset.sellerId) nativeSellerIds.add(box.dataset.sellerId);
+            }
+        }
+        for (const ref of nativeHeaders) {
+            if (ref.id) nativeSellerIds.add(ref.id);
+            if (reportedSellers.size && ref.claimedId) nativeSellerIds.add(ref.claimedId);
+        }
+        const headerConflict = !!catalogAddress?.conflict || !!currentIdentity.conflict || buyBoxConflict
+            || nativeHeaders.some(ref => ref.conflict)
+            || nativeSellerIds.size > 1
             || new Set([...merchantIdentities, primaryIdentity].map(ref => ref.perfilUrl).filter(p => p && p.includes('/pagina/'))).size > 1
             || vehicleSellerLinks.some(anchor => {
                 const candidate = identity(anchor.getAttribute('href'));
@@ -627,8 +669,10 @@
             currentIdentity.id && headerIdentity.id && currentIdentity.id !== headerIdentity.id
             || currentIdentity.perfilUrl && headerIdentity.perfilUrl && !currentIdentity.id && !headerIdentity.id
                 && currentIdentity.perfilUrl.toLowerCase() !== headerIdentity.perfilUrl.toLowerCase());
-        const sellerId = primaryIdentity.id || '';
-        const perfilUrl = primaryIdentity.perfilUrl || '';
+        const reportedSeller = !headerConflict && reportedSellers.size === 1 ? [...reportedSellers][0] : '';
+        const sellerId = primaryIdentity.id || reportedSeller;
+        const perfilUrl = reportedSeller && (!primaryIdentity.perfilUrl || primaryIdentity.id !== reportedSeller)
+            ? 'https://lista.mercadolivre.com.br/_CustId_' + reportedSeller : primaryIdentity.perfilUrl || '';
         const nameText = value => {
             const name = clean(value), normalized = norm(name);
             return !name || name === sellerId || /^(?:id:)?[\d\s.,_-]+$/.test(normalized)
@@ -638,7 +682,7 @@
                 || /^(?:vendedor|seller|comprar|saiba mais)$/.test(normalized) ? '' : name;
         };
         const nameSelectors = '.ui-pdp-seller__header__title, .ui-pdp-seller__nickname, .ui-seller-data-header__title, .ui-pdp-seller-summary__link, .ui-seller-profile__name, .seller-profile__name, [data-testid="seller-name"], .ui-ms-profile__name, .ui-ms-profile__title';
-        const named = nodes(nameSelectors, content).filter(node => !node.closest(sellerExcluded))
+        const named = nodes(nameSelectors, content).filter(sellerNode)
             .map(node => nameText(node.textContent)).find(Boolean);
         const storeTitle = currentIdentity.store && !isProduct(url) ? nameText((content.querySelector('h1') || {}).textContent) : '';
         const vendedor = headerConflict ? '' : named || nameText(headerSeller && headerSeller.textContent) || storeTitle;
@@ -671,17 +715,11 @@
         const nextUrl = hasNext ? absolute(next.getAttribute('href')) : '';
         const cards = [];
         const seenElements = new Set();
-        const cardSelector = '.ui-search-layout__item, .poly-card, .ui-search-result, [data-testid="search-result"], .ui-search-result__wrapper';
         // Avant uses structured rows in search results and stat cards in the PDP.
         const avantDetailRoot = '#productInfo.avantpro-in-product-content';
-        const avantSelector = '[class*="avantpro"], [id*="avantpro"]';
-        const excludedMetricArea = '[class*="recommend"], [class*="carousel"], [class*="same-seller"], [class*="eshop"]';
         const excludedOfferArea = excludedMetricArea + ', ' + avantSelector
             + ', [role="dialog"], [class*="other-seller"], [class*="other-offer"], [data-testid*="other-seller"], [data-testid*="other-offer"]'
             + ', [class*="description"], [data-testid*="description"], h1, h2, h3, .poly-component__title, .ui-search-item__title, [data-testid="product-title"]';
-        const otherOfferRows = '.ui-pdp-table__row, .ui-pdp-s-table__row';
-        const currentCatalogId = catalogId(url);
-        const catalogAddress = currentCatalogId ? catalogOfferFromAddress(url, currentCatalogId) : null;
         const expectedItem = options?.detail && options.expectedItem;
         const expectedId = offerId(expectedItem?.id);
         const expectedCatalog = expectedId && catalogId(expectedItem.url || '');
@@ -703,6 +741,8 @@
             || buyBoxItems.size === 1 && !buyBoxItems.has(expectedId));
         const expectedSellerId = clean(options && options.seller && (options.seller.id || options.seller.sellerId || options.seller.seller_id));
         const scopedSellerId = sellerId || expectedSellerId;
+        const nativeSellerMismatch = reportedSeller && expectedId && currentItemId === expectedId && !avantDetailIdentityConflict
+            && document.readyState === 'complete' && /^[1-9]\d*$/.test(expectedSellerId) && reportedSeller !== expectedSellerId;
         const nativeBadgeBelongs = (node, owner, itemId, seller) => {
             if (node.closest(excludedOfferArea) || !visibleAuthControl(node)) return false;
             const taggedItem = node.closest('[data-item-id]');
@@ -813,9 +853,8 @@
         };
         const modernRootState = (() => {
             if (!isProduct(url)) return { root: null, conflict: false };
-            if (catalogOfferConflict || sellerId && expectedSellerId && sellerId !== expectedSellerId) return { root: null, conflict: true };
             const candidates = nodes(avantDetailRoot, content).filter(root => {
-                if (root.closest(cardSelector + ', ' + excludedMetricArea)) return false;
+                if (root.closest(cardSelector + ', ' + excludedMetricArea + ', ' + secondaryOffers)) return false;
                 const rect = root.getBoundingClientRect(), style = window.getComputedStyle(root);
                 if (rect.width <= 0 || rect.height <= 0 || style.display === 'none' || style.visibility === 'hidden') return false;
                 const panel = root.closest('[role="dialog"], aside, [class*="avantpro"][class*="panel"]');
@@ -824,11 +863,19 @@
                     return currentItemId ? productId(target) === currentItemId : target === url;
                 });
             });
+            if (catalogOfferConflict || sellerId && expectedSellerId && sellerId !== expectedSellerId) {
+                // Only login/loading state can be read from the selected offer's panel on a seller mismatch.
+                const statusRoot = nativeSellerMismatch && candidates.length === 1 && !candidates[0].closest('aside, [role="dialog"]')
+                    && ['data-item-id', 'data-mlb'].every(field => !candidates[0].hasAttribute(field)
+                        || offerId(candidates[0].getAttribute(field)) === currentItemId) ? candidates[0] : null;
+                return { root: null, statusRoot, conflict: true };
+            }
             const matching = candidates.filter(rootMatchesDocument);
             return { root: matching.length === 1 ? matching[0] : null,
                 conflict: matching.length > 1 || candidates.length > 0 && matching.length === 0 };
         })();
-        const avantDetailLogin = modernRootState.root && nodes('h4', modernRootState.root).some(title => {
+        const statusRoot = modernRootState.root || modernRootState.statusRoot;
+        const avantDetailLogin = statusRoot && nodes('h4', statusRoot).some(title => {
             const panel = title.parentElement;
             return norm(title.textContent) === 'comece a usar o avantpro!' && visibleAuthControl(title)
                 && nodes('button', panel).some(button => norm(button.textContent) === 'entrar' && visibleAuthControl(button))
@@ -842,8 +889,8 @@
         if (options?.checkSellerCountry && sellerCountryEvidence) {
             return { url, readyState: document.readyState, sellerId, perfilUrl, sellerCountryEvidence, anuncios: [] };
         }
-        const avantDetailLoading = !!(options?.detail && modernRootState.root
-            && nodes('.loader > span', modernRootState.root).some(label =>
+        const avantDetailLoading = !!(options?.detail && statusRoot
+            && nodes('.loader > span', statusRoot).some(label =>
                 /^carregando dados avantpro(?:\.{3}|…)?$/.test(norm(label.textContent)) && visibleAuthControl(label)));
         const metricRows = scope => nodes('.avantpro-product-info-row', scope).concat(
             nodes('.avt-rounded-lg.avt-p-3.avt-text-center, .avt-rounded-full.avt-font-semibold', scope)
@@ -1168,17 +1215,24 @@
         // price, location, shipping and sort links are not child categories.
         const groupSelector = '.ui-search-filter-container, .ui-search-filter-dl, [data-filter-id], [data-testid="category-filter"]';
         const groupKind = group => {
-            const title = nodes('.ui-search-filter-dt, .ui-search-filter-dt-title, .ui-search-filter-title, h2, h3, legend', group)
-                .find(node => node.closest(groupSelector) === group);
             const filterId = group.getAttribute('data-filter-id');
             if (filterId) return filterId === 'category' ? 'category' : 'other';
             if (group.getAttribute('data-testid') === 'category-filter') return 'category';
+            let title = nodes('.ui-search-filter-dt, .ui-search-filter-dt-title, .ui-search-filter-title, h2, h3, legend', group)
+                .find(node => node.closest(groupSelector) === group);
+            if (!title && group.matches('dl.ui-search-filter-dl')) {
+                const terms = nodes(':scope > dt', group);
+                if (terms.length > 1) return 'other';
+                title = terms[0];
+            }
             return title ? (/^categorias?$/.test(norm(title.textContent)) ? 'category' : 'other') : '';
         };
         const groups = nodes(groupSelector, content);
         const belongsToCategoryGroup = (anchor, group) => {
             for (let parent = anchor.parentElement; parent && parent !== group; parent = parent.parentElement) {
-                if (parent.matches(groupSelector) && groupKind(parent) === 'other') return false;
+                if (parent.matches(groupSelector)) {
+                    if (groupKind(parent) === 'other') return false;
+                } else if (parent.tagName === 'DL' && parent.querySelector(':scope > dt')) return false;
             }
             return true;
         };
@@ -1378,6 +1432,7 @@
             categoryTrends, categoryNavigationHub, categoryConflictingRouteIds: [...categoryConflictingRouteIds],
             readyState: document.readyState, categories, categoryTree, categoriesIndexUrl, listingUrl, anuncios, nextUrl, hasNext, perfilUrl, sellerId, vendedor, seller_identity_conflict: !!primaryIdentity.conflict || headerConflict, seller_name_kind: primaryStore && !headerConflict ? 'store_brand' : 'seller', allAdsUrl,
             authRequired, avantAuthRequired, authReason, avantDetailLoading,
+            ...(nativeSellerMismatch && !authReason && !avantDetailLoading ? { avantDetailSellerMismatch: { itemId: currentItemId, sellerId: reportedSeller } } : {}),
             ...(sellerCountryEvidence ? { sellerCountryEvidence } : {}),
             ...(internationalOffer ? { internationalOffer: true } : {}),
             ...(options?.detail ? { avantDetailDataRead, avantDetailIdentityConflict, avantDetailMissingFields } : {}),

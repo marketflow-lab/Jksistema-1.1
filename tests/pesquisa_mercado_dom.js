@@ -279,6 +279,59 @@ async function testRedirectedCatalogOffer(page) {
     }
 }
 
+async function testSelectedCatalogSeller(page) {
+    const itemId = 'MLB5689094218', selected = '23047713', other = '273308265';
+    const url = 'https://www.mercadolivre.com.br/premier/p/MLB28576496?wid=' + itemId;
+    const profile = id => 'https://lista.mercadolivre.com.br/_CustId_' + id;
+    const account = { id: selected, perfilUrl: profile(selected), nome: 'WICCAL' };
+    const different = { id: other, perfilUrl: profile(other) };
+    const header = href => '<a class="ui-pdp-seller__link" href="' + href + '">WICCAL</a>';
+    const brand = header('/loja/wiccal?official_store_id=246422&amp;item_id=' + itemId);
+    const report = (id = selected, item = itemId, suffix = '') => '<a href="/ajuda/contact-router?originTrack=denounce&amp;item_id='
+        + item + '&amp;seller_id=' + id + suffix + '">Denunciar</a>';
+    const otherRow = '<section class="ui-pdp-table__row">' + header(profile(other)) + report(other) + '</section>';
+    const panel = pdpRoot({ total: null, estimated: '10.500', extra: avantSellerLinks(
+        'https://www.mercadolivre.com.br/perfil/ALSULMULTILOJA', profile(selected)) });
+    const display = html => page.setContent('<main><h1 class="ui-pdp-title">Premier</h1>' + html + '</main>');
+    const detail = seller => page.evaluate(scripts.snapshotScript({ seller, detail: true, expectedItem: { id: itemId, url } }));
+    await page.goto(url);
+    await display(otherRow + brand + report() + panel);
+    const owner = await page.evaluate(scripts.discoveryScript());
+    assert.deepEqual([owner.sellerId, owner.perfilUrl, owner.vendedor, owner.seller_identity_conflict],
+        [selected, profile(selected), 'WICCAL', false], 'a tabela de alternativas não pode substituir a conta da oferta');
+    const verified = (await detail(account)).anuncios.find(ad => ad.id === itemId);
+    assert.deepEqual([verified.avant_seller_id, verified.vendas, verified.rankable, verified.status],
+        [selected, 10500, false, 'catalogo_sem_evidencia_vendedor'], 'identificar a conta não torna a estimativa individual');
+    assert.deepEqual((await detail(different)).avantDetailSellerMismatch, { itemId, sellerId: selected });
+
+    await display(otherRow + header(profile(selected)));
+    const native = await page.evaluate(scripts.discoveryScript());
+    assert.deepEqual([native.sellerId, native.seller_identity_conflict], [selected, false], 'cabeçalho primário sem Denunciar');
+    for (const unrelated of [otherRow, '<div class="recommendations">' + report() + '</div>',
+        '<div class="avantpro-panel">' + report() + '</div>', '<div hidden>' + report() + '</div>',
+        report(selected, 'MLB1234567890'), report(selected, itemId, '&amp;seller_id=' + other),
+        report().replace('originTrack=denounce', 'originTrack=other')]) {
+        await display(unrelated);
+        const observed = await page.evaluate(scripts.discoveryScript());
+        assert.deepEqual([observed.sellerId, observed.perfilUrl], ['', '']);
+        assert.equal((await detail(different)).avantDetailSellerMismatch, undefined);
+    }
+    for (const contradictory of [header(profile(other)), report(other), header(profile(selected)) + header(profile(other)),
+        '<section class="ui-pdp-buybox" data-item-id="' + itemId + '" data-seller-id="' + other + '">Comprar</section>']) {
+        await display(contradictory + report());
+        assert.equal((await page.evaluate(scripts.discoveryScript())).seller_identity_conflict, true);
+        assert.equal((await detail(different)).avantDetailSellerMismatch, undefined);
+    }
+    const loader = '<div class="loader"><span>Carregando dados Avantpro...</span></div>';
+    const login = '<section><h4>Comece a usar o Avantpro!</h4><button>Entrar</button><a href="https://cadastro.avantpro.com.br/ml">Cadastrar</a></section>';
+    for (const [html, field] of [[loader, 'avantDetailLoading'], [login, 'avantAuthRequired']]) {
+        await display(report() + '<div id="productInfo" class="avantpro-in-product-content">' + html + '</div>');
+        const result = await detail(different);
+        assert.equal(result[field], true);
+        assert.equal(result.avantDetailSellerMismatch, undefined, 'aguardar o estado do painel da própria oferta');
+    }
+}
+
 async function run() {
     const browser = await chromium.launch({ headless: true });
     try {
@@ -288,6 +341,7 @@ async function run() {
         await testInternationalOffer(page);
         await testInternationalShippingOrigin(page);
         await testRedirectedCatalogOffer(page);
+        await testSelectedCatalogSeller(page);
         await page.goto('https://lista.mercadolivre.com.br/_CustId_123456');
         await page.goto('https://www.mercadolivre.com.br/item/up/MLBU123456?wid=MLB10000001');
         await page.setContent('<main><h1 class="ui-pdp-title">Titulo do produto</h1><section class="ui-pdp-seller"><a class="ui-pdp-seller__link-trigger" href="https://www.mercadolivre.com.br/loja/tivui">Ir para a loja oficial</a><span class="ui-pdp-seller__header__title">Tivui</span></section></main>');

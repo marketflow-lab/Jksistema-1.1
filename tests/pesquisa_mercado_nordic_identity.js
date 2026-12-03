@@ -406,6 +406,20 @@ async function main() {
         const more = await readMarkup(moreGroup());
         assert.equal(more.categoryFilterMoreUrl, moreUrl, 'the category filter exposes its observed exact-document expansion URL');
         assert.deepEqual(more.categories.map(item => item.nome), ['Peças'], 'Mostrar mais is a control and never a child category');
+        const termGroup = (title, contents) => '<dl class="ui-search-filter-dl"><dt>' + title + '</dt><dd>' + contents + '</dd></dl>';
+        const observedLink = '<a href="' + piecesUrl + '">Peças</a>';
+        const otherLink = '<a href="' + parentListing + 'outro/">Marca homônima</a>';
+        const semantic = await readMarkup(termGroup('Categorias', observedLink + termGroup('Marca', otherLink)
+            + '<dl><dt>Origem</dt><dd>' + otherLink + '</dd></dl>')
+            + termGroup('Preço', otherLink));
+        assert.deepEqual(semantic.categories.map(item => [item.nome, item.url]), [['Peças', piecesUrl]],
+            'a plain definition term identifies only its own category filter');
+        assert.equal(semantic.categoryDocumentIdentity, false);
+        for (const html of [
+            termGroup('Marca', observedLink), termGroup('Categoria do vendedor', observedLink),
+            '<dl class="ui-search-filter-dl"><dt>Categorias</dt><dd>' + observedLink + '</dd><dt>Marca</dt><dd>' + otherLink + '</dd></dl>',
+            '<dl class="ui-search-filter-dl"><dd><dl><dt>Categorias</dt><dd>' + observedLink + '</dd></dl></dd></dl>'
+        ]) assert.deepEqual((await readMarkup(html)).categories, [], 'a mixed or unrelated list cannot provide category links');
         for (const label of ['Show more', 'Ver más', '']) {
             const translated = await readMarkup(moreGroup().replace('Mostrar mais', label));
             assert.equal(translated.categoryFilterMoreUrl, moreUrl, 'the exact endpoint identifies expansion independently of its visible language');

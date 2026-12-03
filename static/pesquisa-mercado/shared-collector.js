@@ -106,6 +106,7 @@
         const start = now(), timeout = Math.max(1000, Number(opts.timeoutMs) || 180000);
         const waitForLoadingPanel = opts.waitForLoadingPanel === true && opts.detail === true && !!(opts.expectedItem?.id || opts.expectedItem?.url);
         const waitForAvantData = waitForLoadingPanel && opts.waitForAvantData === true;
+        const expectedSeller = String(opts.seller?.id || opts.seller?.sellerId || opts.seller?.seller_id || '');
         let deadline = start + timeout;
         const settleMs = Math.max(0, Number.isFinite(opts.settleMs) ? opts.settleMs : 1500);
         const missingWaitMs = Math.max(settleMs, Number.isFinite(opts.missingWaitMs) ? opts.missingWaitMs : 15000);
@@ -117,6 +118,7 @@
         let missingSince = null, clicksPending = false, avantPanelLoading = false, avantDataPending = waitForAvantData;
         let avantDetailProgress = { phase: 'checking_offer', missingFields: [] };
         let loadingOffer = null;
+        let differentSeller = '', differentSellerSince = 0;
         let materialized = !!opts.detail, lastLayoutSignature = '', layoutStableSince = now(), layoutQuiet = 0;
 
         const checkpoint = async () => {
@@ -175,6 +177,24 @@
                 items.clear();
                 return observe(finish('international_seller'));
             }
+            const mismatch = snapshot.avantDetailSellerMismatch;
+            if (waitForAvantData && snapshot.readyState === 'complete' && snapshot.url && !snapshot.avantDetailLoading
+                && !snapshot.seller_identity_conflict && /^[1-9]\d*$/.test(expectedSeller)
+                && mismatch?.itemId === opts.expectedItem.id && /^MLB\d+$/.test(mismatch?.itemId || '')
+                && typeof mismatch.sellerId === 'string' && /^[1-9]\d*$/.test(mismatch.sellerId) && mismatch.sellerId !== expectedSeller) {
+                // Hydration can briefly show another seller. Require uninterrupted proof on this offer.
+                items.clear();
+                lastSignature = '';
+                if (differentSeller !== mismatch.sellerId) {
+                    differentSeller = mismatch.sellerId;
+                    differentSellerSince = now();
+                } else if (now() - differentSellerSince >= settleMs) {
+                    return observe(finish('confirmed_seller_mismatch'));
+                }
+                await wait(pollMs);
+                continue;
+            }
+            differentSeller = '';
             if (checkSellerCountry && snapshot.readyState === 'complete' && snapshot.sellerId) {
                 checkSellerCountry = false;
                 if (snapshot.sellerCountryEvidence) continue;

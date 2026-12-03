@@ -1193,7 +1193,46 @@ async function refrigerationGroupProvidesAnObservedChildRoute() {
     assert.equal(wrongChild.visited.includes(childUrl), true);
 }
 
+async function agriculturalPartsGroupOpensTheRequestedChild() {
+    const root = node('MLB271599', 'Agro', 'https://www.mercadolivre.com.br/c/agro');
+    const group = node('MLB442351', 'Peças Maquinaria Agrícola');
+    const feeders = node('MLB457205', 'Alimentadores'), batteries = node('MLB442384', 'Baterias');
+    const groupUrl = 'https://lista.mercadolivre.com.br/agro/pecas-maquinaria-agricola/';
+    const wildcard = groupUrl + '*_NoIndex_True';
+    // Deliberately different from the label: only the href on the group can select this offer list.
+    const feederUrl = groupUrl + 'link-observado-fixture/';
+    const groupDocument = { categoryTrends: true, categoryContext: { key: group.key, baseUrl: groupUrl },
+        categoryBrowse: { key: group.key, url: wildcard }, categories: [{ ...feeders, url: feederUrl }],
+        anuncios: [{ id: 'unrelated-group-promotion' }] };
+    const ancestor = { categoryDocumentIdentity: true, effectiveCategoryId: root.key, anuncios: [{ id: 'unrelated-agro-offer' }] };
+    const leaf = { categoryDocumentIdentity: true, effectiveCategoryId: feeders.key, anuncios: [{ id: 'feeder-offer' }] };
+    function fixture(parent, target = leaf) {
+        const h = runnerFixture({ [groupUrl]: parent, [feederUrl]: target, [wildcard]: ancestor, [root.url]: ancestor,
+            'https://www.mercadolivre.com.br/categorias': { categoryTree: [{ ...root, children: [] }] } }, feeders);
+        h.runner.checkpoint.scope.category = group;
+        h.runner.checkpoint.officialTaxonomy = { ancestry: [root, group],
+            children: { [group.key]: [feeders, batteries], [feeders.key]: [], [batteries.key]: [] } };
+        h.runner.discoverOfficialCategoryRoute = async () => null;
+        return h;
+    }
+    const good = fixture(groupDocument);
+    assert.deepEqual((await good.runner.readCategory(feeders)).anuncios, leaf.anuncios);
+    assert.deepEqual(good.visited, [groupUrl, feederUrl], 'use the observed child before the group wildcard can redirect to Agro');
+    const badTarget = fixture(groupDocument, ancestor);
+    await assert.rejects(badTarget.runner.readCategory(feeders));
+    assert(badTarget.visited.includes(feederUrl), 'even an exact parent link needs the correct destination');
+    const wrongParent = fixture({ ...groupDocument, categoryContext: { ...groupDocument.categoryContext, key: root.key } });
+    await assert.rejects(wrongParent.runner.readCategory(feeders));
+    assert(!wrongParent.visited.includes(feederUrl), 'an Agro landing must not supply child offers');
+    const denied = fixture(groupDocument);
+    denied.runner.browser.getNavigationStatus = () => ({ url: denied.runner.browser.getURL(), statusCode: 403 });
+    denied.runner.prepareOfficialNavigation();
+    await assert.rejects(denied.runner.readKnownCategory(group.key, feeders), error => error.status === 403);
+    assert.deepEqual(denied.visited, [groupUrl], 'a denied group response cannot authorize its child');
+}
+
 (async () => {
+    await agriculturalPartsGroupOpensTheRequestedChild();
     await heavyVehicleHeatersUseThePublishedEntryForTheSavedJob();
     await refrigerationGroupProvidesAnObservedChildRoute();
     await observedListingCtaRequiresTheOfficialLeaf();
