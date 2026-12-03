@@ -406,16 +406,13 @@
         if (access?.status !== 403 && !/^Mercado Livre retornou HTTP 403\b/i.test(reason)) return '';
         // Only the desktop projection carries a URL checked against the public marketplace routes.
         const url = safeUrl(job.marketplaceAccess?.url);
-        const stages = { category: 'na categoria', seller: 'na página do vendedor', product: 'no anúncio', pagination: 'na paginação' };
-        let stage = Object.hasOwn(stages, access?.stage) ? stages[access.stage] : 'durante a pesquisa';
-        if (/^https:\/\/(?:www\.)?mercadolivre\.com\.br\/categorias\/?$/.test(url)) stage = 'no índice de categorias';
-        if (access?.stage === 'category' && /^https:\/\/(?:www\.)?mercadolivre\.com\.br\/$/.test(url)) {
-            stage = 'na página inicial enquanto procurava a categoria';
-        }
+        let pageKind = '';
+        if (/^https:\/\/(?:www\.)?mercadolivre\.com\.br\/categorias\/?$/.test(url)) pageKind = 'categoryIndex';
+        if (/^https:\/\/(?:www\.)?mercadolivre\.com\.br\/$/.test(url)) pageKind = 'home';
         const resumeLabel = resumesCategoryInVisibleChrome(job) ? 'Retomar no Chrome visível' : 'Retomar';
         const next = chromeResearch ? `Confira o acesso em Mostrar navegador. Se a janela manual do Chrome estiver aberta, feche-a antes de clicar em ${resumeLabel}.`
             : 'Confira o acesso em Mostrar navegador e clique em Retomar.';
-        return `O Mercado Livre retornou HTTP 403 ${stage}. ${next}${url ? ' O endereço consultado foi ' + url : ''}`;
+        return `${window.PesquisaMercadoCore.descreverPausaHttp(403, access?.stage, pageKind)} ${next}${url ? ' O endereço consultado foi ' + url : ''}`;
     }
 
     const consultationPhases = { opening: 'Abrindo anúncio', checking_offer: 'Verificando a oferta',
@@ -528,8 +525,13 @@
         elements.status.textContent = authPause?.title || labels[job.status] || 'Acompanhando a pesquisa';
         elements.status.classList.toggle('error', job.status === 'failed');
         elements.status.classList.toggle('success', job.status === 'completed');
-        elements['status-detail'].textContent = authPause?.detail || marketplacePauseDetail(job, detail, message)
+        const finalDetail = authPause?.detail || marketplacePauseDetail(job, detail, message)
             || detail || details[job.status] || 'Acompanhando o progresso salvo.';
+        const access = job.marketplaceAccess || checkpoint.marketplaceAccess;
+        const firstFailure = access?.stage === 'category' && (job.status === 'paused' && [403, 429].includes(access.status)
+            || job.status === 'waiting_login' && access.status === 403 && ['ml_login_required', 'ml_verification_required'].includes(authReason))
+            && window.PesquisaMercadoCore.descreverFalhaInicialCategoria(access?.initialFailure, job.currentCategory || checkpoint.currentCategory);
+        elements['status-detail'].textContent = firstFailure ? `${firstFailure} ${finalDetail}` : finalDetail;
         elements['status-warning'].textContent = warning;
         elements['status-warning'].hidden = !warning;
         elements['status-warning'].classList.remove('error');
@@ -1203,7 +1205,9 @@
             const selected = state.taxonomy.selected;
             const result = await invoke(action, action === 'start' ? { category: selected } : {});
             if (state.disposed) return;
-            if (action !== 'browser' || result?.job) {
+            if (action === 'browser') {
+                if (result?.job) await synchronize();
+            } else {
                 const changed = updateJob(result);
                 if (changed) await refresh();
                 else await synchronize();

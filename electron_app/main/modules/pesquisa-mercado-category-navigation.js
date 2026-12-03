@@ -220,7 +220,7 @@ class OfficialCategoryNavigation {
             && (!page.categoryContext?.baseUrl || exactDirectoryUrl(page.categoryContext.baseUrl, this.departmentUrl));
     }
 
-    async resolve(key) {
+    async resolve(key, recordFailure) {
         if (this.routes.has(key)) return this.routes.get(key);
         const parentKey = this.parents.get(key);
         if (this.unresolvedDepartmentChildren.has(key) && this.routes.get(parentKey) === this.departmentUrl && !this.links.has(parentKey)) {
@@ -228,10 +228,11 @@ class OfficialCategoryNavigation {
             error.sharedCategoryFailure = true;
             throw error;
         }
-        try { return await this.resolveFromFilters(key); }
+        try { return await this.resolveFromFilters(key, recordFailure); }
         catch (error) {
             const expected = this.records.get(key);
             if (!this.canUseDepartmentIndex(error, expected)) throw error;
+            recordFailure?.(error);
             const root = this.ancestry[0];
             let selected;
             try {
@@ -259,7 +260,7 @@ class OfficialCategoryNavigation {
         }
     }
 
-    async resolveFromFilters(key) {
+    async resolveFromFilters(key, recordFailure) {
         const expected = this.records.get(key);
         if (!expected) throw new Error('Categoria fora da arvore selecionada.');
         const parentKey = this.parents.get(key);
@@ -280,9 +281,10 @@ class OfficialCategoryNavigation {
         } else {
             const publishedChild = this.departmentUrl && this.ancestry[0]?.key === parentKey && OBSERVED_ROUTES[key];
             const rejectedGroupRoutes = new Map();
-            const knownGroup = !publishedChild && !this.routes.has(parentKey) && await this.readKnownGroup?.(parentKey, expected, rejectedGroupRoutes);
+            const knownGroup = !publishedChild && !this.routes.has(parentKey)
+                && await this.readKnownGroup?.(parentKey, expected, rejectedGroupRoutes, recordFailure);
             if (knownGroup) this.routes.set(parentKey, knownGroup.url);
-            const parentUrl = await this.resolve(parentKey);
+            const parentUrl = await this.resolve(parentKey, recordFailure);
             let links = knownGroup ? null : this.links.get(parentKey);
             let requireId = false, cachedIdConflict = false;
             // A previously read filter can be incomplete. Refresh it once for
@@ -304,6 +306,7 @@ class OfficialCategoryNavigation {
                         try { page = await this.read(parentUrl, 'navigation', parentKey, expected); break; }
                         catch (error) {
                             if (attempt || this.canUseDepartmentIndex(error, expected) || !['category_filters_unavailable', 'category_load_timeout'].includes(error.code)) throw error;
+                            recordFailure?.({ ...error, navigationDependencyKey: error.navigationDependencyKey || parentKey });
                         }
                     }
                 }
@@ -323,6 +326,7 @@ class OfficialCategoryNavigation {
                         if (!landing.search && !landing.hash && /\/\*_NoIndex_True\/?$/.test(landing.pathname)) {
                             landing.pathname = landing.pathname.replace(/\/\*_NoIndex_True\/?$/, '/');
                             if (landing.pathname !== '/' && neutralCategoryPage(parentUrl, landing.href)) {
+                                recordFailure?.({ ...error, navigationDependencyKey: error.navigationDependencyKey || parentKey });
                                 try {
                                     const landingPage = await this.read(landing.href, 'navigation', parentKey, { ...expected, preferTrendsChildren: true });
                                     this.choosePage(landingPage, expected, landingPage.url || landing.href, requireId);
@@ -353,6 +357,7 @@ class OfficialCategoryNavigation {
                         error.categoryPage = page;
                         throw error;
                     }
+                    recordFailure?.(error);
                     let expanded;
                     try { expanded = await this.read(moreUrl, 'category-options', parentKey, expected); }
                     catch (expandedError) {

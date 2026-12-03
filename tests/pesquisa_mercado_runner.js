@@ -1003,11 +1003,58 @@ async function deniedCategoryListingDistinguishesLoginFromAnAccessDenial() {
         assert.equal(job.checkpoint.marketplaceAccess.status, status, description);
         assert.equal(job.checkpoint.marketplaceAccess.stage, 'category', description);
         assert.equal(job.checkpoint.marketplaceAccess.url, status === 403 ? listing : undefined, description);
+        assert.equal(job.checkpoint.marketplaceAccess.initialFailure, undefined, description);
         assert.equal(inspections, status === 403 && !didNotCommit ? 1 : 0, description);
         assert.deepEqual(h.visited, changesDocument ? [listing, otherDocument] : [listing], description);
         assert.equal(job.counters.pages, 0, description);
         assert.equal(h.vendors.size, 0, description);
         assert.equal(await store.get(path.map(node => node.key)), null, description);
+    }
+}
+
+async function resumeHeavyVehicleHeatersFromHomeDenial() {
+    const alias = (key, nome) => ({ key, nome, url: 'https://lista.mercadolivre.com.br/_CatId_' + key });
+    const root = { ...alias('MLB5672', 'Acessórios para Veículos'), url: base + '/c/acessorios-para-veiculos' };
+    const scope = alias('MLB412365', 'Acessórios de Interior'), leaf = alias('MLB456396', 'Aquecedores');
+    const path = [root, alias('MLB438364', 'Acessórios de Linha Pesada'), scope, leaf];
+    const listing = 'https://lista.mercadolivre.com.br/acessorios-caminhoes-interior-aquecedores/';
+    const previous = 'https://lista.mercadolivre.com.br/rota-antiga/';
+    for (const denied of [false, true]) {
+        const store = memoryCategoryRoutes();
+        if (denied) await store.put(path.map(node => node.key), previous);
+        const { h } = categoryRouteFixture(path, seed => ({
+            [previous]: { readyState: 'complete' },
+            [listing]: { readyState: 'complete', categoryDocumentIdentity: true, effectiveCategoryId: leaf.key, anuncios: [seed] }
+        }), store, url => url === previous ? 404 : url === listing && denied ? 403 : 200);
+        h.runner.browser.inspectMercadoLivreAuth = async () => 'ml_verification_required';
+        h.restoreCheckpoint({ ...h.saved(), status: 'paused', counters: { ...h.saved().counters, categories: 1 }, checkpoint: {
+            scope: { category: scope }, categories: [scope, leaf], categoryIndex: 1, collectVisible: true,
+            currentCategory: leaf, countedCategoryKeys: [scope.key], discoveryInitialized: true,
+            officialTaxonomy: { updatedAt: '2026-12-02T12:00:00Z', ancestry: path.slice(0, -1),
+                children: { [scope.key]: [leaf], [leaf.key]: [] } },
+            marketplaceAccess: { status: 403, stage: 'category', url: base + '/' }
+        } });
+        await h.runner.resume(h.saved().id, { collectVisible: true }); await h.runner.task;
+        const saved = h.saved();
+        assert(!h.visited.includes(base + '/'), 'resume from the actual category when its listing is known');
+        if (denied) {
+            assert.deepEqual(h.visited, [previous, listing]);
+            assert.equal(saved.status, 'waiting_login');
+            assert.equal(saved.message, 'ml_verification_required');
+            assert.equal(saved.counters.pages, 0);
+            const expected = { status: 403, stage: 'category', url: listing,
+                initialFailure: { categoryKey: leaf.key, code: 'category_not_found', dependencyKey: leaf.key, status: 404 } };
+            assert.deepEqual(saved.checkpoint.marketplaceAccess, expected);
+            assert.deepEqual((await h.runner.status(saved.id)).job.marketplaceAccess, expected);
+            await assert.rejects(h.runner.resume(saved.id, { collectVisible: true }), /estado da pesquisa mudou/);
+        } else {
+            assert.equal(h.visited[0], listing);
+            assert.equal(saved.status, 'completed');
+            assert.equal(saved.counters.pages, 1);
+            assert.equal(saved.counters.sellers, 1);
+            assert.equal(saved.counters.ads, 1);
+            assert.equal(h.vendors.get('id:111').anuncios[0].categoria_key, leaf.key);
+        }
     }
 }
 
@@ -1206,6 +1253,14 @@ async function categoryEntryFailureTriesAnIndependentOfficialRoute() {
             const access = h.saved().checkpoint.marketplaceAccess;
             assert.equal(access.status, pausedAt ? 403 : 429);
             assert.equal(access.url, pausedAt);
+            if (listingStatus === 403 || homeStatus === 429) {
+                assert.equal(access.initialFailure.categoryKey, leaf.key);
+                assert.equal(access.initialFailure.code, 'marketplace_http_403');
+                assert.equal(access.initialFailure.status, 403);
+                assert.deepEqual(h.runner.snapshot().job.marketplaceAccess.initialFailure, access.initialFailure);
+            } else {
+                assert.equal(access.initialFailure, undefined, 'a single denial has no earlier access failure');
+            }
             assert.equal(await store.get(path.map(node => node.key)), null);
         }
     }
@@ -2699,6 +2754,29 @@ async function lateCategoryFiltersAndSharedFailure() {
     assert.equal(blocked.visited.filter(url => url === scopeUrl).length, 4, 'each distinct child filter gets at most one navigation retry');
     assert(!blocked.visited.includes(aUrl) && !blocked.visited.includes(bUrl));
 
+    const home = base + '/';
+    const fallbackDenied = harness({ ...pages, [scopeUrl]: { empty: true }, [home]: { readyState: 'complete' } });
+    fallbackDenied.runner.taxonomy = taxonomy;
+    fallbackDenied.runner.browser.getNavigationStatus = () => {
+        const url = fallbackDenied.runner.browser.getURL();
+        return { url, statusCode: url === home ? 403 : 200 };
+    };
+    await fallbackDenied.runner.start(scope); await fallbackDenied.runner.task;
+    const saved = fallbackDenied.saved();
+    const initialFailure = { categoryKey: a.key, code: 'category_filters_unavailable', dependencyKey: scope.key };
+    assert.deepEqual(saved.checkpoint.marketplaceAccess, { status: 403, stage: 'category', url: home, initialFailure });
+    assert.equal(saved.counters.pages, 0);
+    assert.equal(saved.checkpoint.currentCategory.key, a.key);
+    const reopened = harness({});
+    reopened.restoreCheckpoint(saved);
+    assert.deepEqual((await reopened.runner.status(saved.id)).job.marketplaceAccess.initialFailure, initialFailure);
+    for (const invalid of [{ ...initialFailure, categoryKey: b.key }, { ...initialFailure, code: 'unexpected' },
+        { ...initialFailure, status: '403' }, { ...initialFailure, code: 'marketplace_http_403', status: 429 }]) {
+        reopened.restoreCheckpoint({ ...saved, checkpoint: { ...saved.checkpoint,
+            marketplaceAccess: { ...saved.checkpoint.marketplaceAccess, initialFailure: invalid } } });
+        assert.equal((await reopened.runner.status(saved.id)).job.marketplaceAccess.initialFailure, undefined);
+    }
+
     const denied = harness({ [index]: { readyState: 'complete', categories: [] } });
     denied.runner.taxonomy = taxonomy;
     denied.runner.browser.getNavigationStatus = () => {
@@ -3927,6 +4005,7 @@ async function manualChromeOpenPausesWithoutLosingScope() {
     await publishedHuntingPartsListingUsesTheExactCategory();
     await deniedCategoryListingDistinguishesLoginFromAnAccessDenial();
     await visibleResumePreservesTheAutomotiveCategoryCursor();
+    await resumeHeavyVehicleHeatersFromHomeDenial();
     await recoveredCategoryListingIsRevalidatedBeforeReuse();
     await categoryEntryFailureTriesAnIndependentOfficialRoute();
     await gateAutomationParts();

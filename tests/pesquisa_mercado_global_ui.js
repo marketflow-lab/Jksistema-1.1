@@ -311,11 +311,12 @@ async function main() {
         await page.locator('#pm-global-browser').click();
         await page.waitForFunction(() => !document.querySelector('#pm-global-browser').disabled);
         assert.equal(await detailPanel.textContent(), pausedText, 'a resposta compacta de Mostrar navegador mantém o endereço e o motivo');
-        job = { ...job, revision: job.revision + 1, checkpoint: undefined,
-            marketplaceAccess: { status: 403, stage: 'category', url: home403 } };
+        const initialFailure = { categoryKey: 'MLB456396', code: 'category_not_found', status: 404 };
+        job = { ...job, revision: job.revision + 1, checkpoint: undefined, currentCategory: { key: 'MLB456396', nome: 'Aquecedores' },
+            marketplaceAccess: { status: 403, stage: 'category', url: home403, initialFailure } };
         await page.evaluate(value => window.__pmProgress({ job: value }), job);
         const homeDetail = await detailPanel.textContent();
-        assert.match(homeDetail, /HTTP 403 na página inicial enquanto procurava a categoria/);
+        assert.match(homeDetail, /Primeira tentativa em Aquecedores \(MLB456396\).*Categoria não encontrada.*HTTP 404.*HTTP 403 na página inicial enquanto procurava a categoria/);
         assert.match(homeDetail, /Mostrar navegador/);
         assert.strictEqual(await resumeButton.textContent(), 'Retomar no Chrome visível');
         await page.locator('#pm-global-browser').click();
@@ -349,11 +350,14 @@ async function main() {
             ['avant_login_required', 'Login do Avant Pro pendente', /Entre no Avant Pro/]
         ]) {
             job = { ...job, status: 'waiting_login', revision: job.revision + 1, message: reason,
+                marketplaceAccess: reason.startsWith('ml_') ? { status: 403, stage: 'category', initialFailure } : undefined,
                 progress: reason === 'ml_login_required' ? undefined : { phase: 'waiting_login', detail: reason } };
             await page.evaluate(value => window.__pmProgress({ job: value }), job);
             assert.strictEqual(await page.locator('#pm-global-status').textContent(), title);
             const detail = await page.locator('#pm-global-status-detail').textContent();
             assert.match(detail, expectedDetail);
+            if (reason.startsWith('ml_')) assert.match(detail, /Primeira tentativa em Aquecedores.*HTTP 404/);
+            else assert.doesNotMatch(detail, /Primeira tentativa/);
             assert.doesNotMatch(detail, /HTTP 403/);
             assert.match(detail, /Retomar/);
             assert.strictEqual(await resumeButton.textContent(), 'Retomar');

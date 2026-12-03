@@ -551,6 +551,49 @@ def test_recovery_diagnostic_is_compact_closed_and_owner_scoped(client, store):
     assert client.get(endpoint, headers=headers).json()["recovery"] == {"generation": 1, "index": 0, "total": 1}
 
 
+def test_saved_pause_shows_initial_and_final_causes_after_reopening(store):
+    category = scope_category("MLB456396", "Aquecedores")
+    job = store.start("cliente-a", "alice", category=category)
+    initial = {"categoryKey": category["key"], "code": "category_not_found", "status": 404}
+    checkpoint = {**job["checkpoint"], "currentCategory": category, "marketplaceAccess": {
+        "status": 403, "stage": "category", "url": "https://www.mercadolivre.com.br/",
+        "initialFailure": {**initial, "raw": "private detail"}}}
+    store.checkpoint(job["id"], "cliente-a", "alice", status="paused", checkpoint=checkpoint)
+    reopened = PesquisaMercadoStore(store.info_root)
+    def diagnosis():
+        return reopened.diagnostic(job["id"], "cliente-a", "alice")["marketplaceAccess"]
+    assert diagnosis() == {"initialFailure": initial, "categoryName": "Aquecedores", "status": 403, "stage": "category", "pageKind": "home"}
+    assert "marketplaceAccess" not in reopened.history("cliente-a", "alice", limit=1)["items"][0]
+    with pytest.raises(HTTPException) as error:
+        reopened.diagnostic(job["id"], "cliente-a", "bob")
+    assert error.value.status_code == 404
+    checkpoint["marketplaceAccess"]["url"] += "?private=1"
+    checkpoint["progress"] = {"phase": "waiting_login", "detail": "ml_verification_required"}
+    reopened.checkpoint(job["id"], "cliente-a", "alice", status="waiting_login", checkpoint=checkpoint)
+    assert diagnosis() == {"initialFailure": initial, "categoryName": "Aquecedores", "status": 403, "stage": "category",
+                           "authReason": "ml_verification_required"}
+    del checkpoint["marketplaceAccess"]["initialFailure"]
+    reopened.checkpoint(job["id"], "cliente-a", "alice", status="waiting_login", checkpoint=checkpoint)
+    assert diagnosis() == {"status": 403, "stage": "category", "authReason": "ml_verification_required"}
+    reopened.checkpoint(job["id"], "cliente-a", "alice", status="paused", checkpoint=checkpoint)
+    assert diagnosis() == {"status": 403, "stage": "category"}
+
+
+@pytest.mark.parametrize(("current", "stage", "first"), [
+    (None, "category", {"categoryKey": "MLB2", "code": "category_link_missing"}),
+    ({"key": "MLB1"}, "category", {"categoryKey": "MLB2", "code": "category_link_missing"}),
+    ({"key": "MLB2"}, "pagination", {"categoryKey": "MLB2", "code": "category_link_missing"}),
+    ({"key": "MLB2"}, "category", {"categoryKey": "MLB2", "code": "marketplace_http_403", "status": 429}),
+    ({"key": "MLB2"}, "category", {"categoryKey": "MLB2", "code": "marketplace_http_403"}),
+    ({"key": "MLB2"}, "category", {"categoryKey": "MLB2", "code": "category_not_found", "status": "404"}),
+])
+def test_malformed_initial_diagnostic_only_shows_the_confirmed_pause(current, stage, first):
+    checkpoint = {"currentCategory": current, "marketplaceAccess": {"stage": stage, "status": 403, "initialFailure": first}}
+    assert pesquisa_mercado._category_pause_diagnostic(checkpoint, "paused", "") == {"stage": stage, "status": 403}
+    checkpoint["marketplaceAccess"]["status"] = 429
+    assert pesquisa_mercado._category_pause_diagnostic(checkpoint, "waiting_login", "ml_login_required") is None
+
+
 def test_recovery_diagnostic_caps_legacy_items_and_reports_the_full_total(store):
     job = recovery_job(store)
     with store._connection("cliente-a", write=True) as conn:

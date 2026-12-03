@@ -250,7 +250,11 @@ async function loadedDepartmentCanUseItsDirectoryGroup() {
     }
     for (const code of [403, 429]) {
         const h = fixture({ status: { [index]: { statusCode: code } } });
-        await assert.rejects(h.runner.officialNavigation.resolve(child.key), error => error.status === code);
+        await assert.rejects(h.runner.readCategory(child), error => {
+            assert.equal(error.status, code);
+            assert.deepEqual(error.initialFailure, { categoryKey: child.key, code: 'category_filters_unavailable', dependencyKey: root.key });
+            return true;
+        });
         assert.deepEqual(h.visited, [root.url, index]);
     }
     const unavailable = fixture({ directory: { categoryTree: [] } });
@@ -264,6 +268,26 @@ async function loadedDepartmentCanUseItsDirectoryGroup() {
     cancelled.runner.browser.navigate = async url => { cancelled.visited.push(url); throw Object.assign(new Error('Cancelled'), { name: 'AbortError' }); };
     await assert.rejects(cancelled.runner.officialNavigation.resolve(child.key), error => error.name === 'AbortError');
     assert.deepEqual(cancelled.visited, [root.url]);
+}
+
+async function rejectedGroupRouteSurvivesADeniedDepartment() {
+    const home = 'https://www.mercadolivre.com.br/';
+    const root = node('MLB777701', 'Departamento', home + 'c/departamento');
+    const leaf = node('MLB777702', 'Categoria');
+    const cached = 'https://lista.mercadolivre.com.br/fixture-departamento/';
+    const h = runnerFixture({ [root.url]: {} }, leaf);
+    h.runner.checkpoint.officialTaxonomy = { ancestry: [root], children: { [root.key]: [leaf], [leaf.key]: [] } };
+    h.runner.categoryRouteStore = { get: async ids => ids.at(-1) === root.key ? cached : null, forget: async () => {} };
+    h.runner.browser.getNavigationStatus = () => {
+        const url = h.runner.browser.getURL();
+        return { url, statusCode: url === cached ? 404 : 403 };
+    };
+    await assert.rejects(h.runner.readCategory(leaf), error => {
+        assert.equal(error.publicUrl, home);
+        assert.deepEqual(error.initialFailure, { categoryKey: leaf.key, code: 'category_not_found', dependencyKey: root.key, status: 404 });
+        return true;
+    });
+    assert.deepEqual(h.visited, [cached, root.url, home]);
 }
 
 async function persistentCategoryRoutesRequireFreshDocuments() {
@@ -1088,6 +1112,46 @@ async function refrigerationGasketsHaveAnEntryWhenTheDepartmentOmitsFilters() {
     assert.deepEqual(denied.visited, [entry], 'an access denial ends the attempt');
 }
 
+async function heavyVehicleHeatersUseThePublishedEntryForTheSavedJob() {
+    const root = node('MLB5672', 'Acessórios para Veículos', 'https://www.mercadolivre.com.br/c/acessorios-para-veiculos');
+    const heavyVehicles = node('MLB438364', 'Acessórios de Linha Pesada');
+    const interior = node('MLB412365', 'Acessórios de Interior');
+    const heaters = node('MLB456396', 'Aquecedores');
+    const entry = 'https://lista.mercadolivre.com.br/acessorios-caminhoes-interior-aquecedores/';
+    function fixture(document) {
+        const h = runnerFixture({ [entry]: document }, heaters);
+        Object.assign(h.runner.checkpoint, {
+            categories: [], scope: { category: interior }, officialTaxonomy: {
+                updatedAt: '2026-12-03T00:00:00Z', ancestry: [root, heavyVehicles, interior],
+                children: { [interior.key]: [heaters], [heaters.key]: [] }
+            }
+        });
+        return h;
+    }
+    const listing = { categoryDocumentIdentity: true, effectiveCategoryId: heaters.key,
+        categoryContext: { key: heaters.key, baseUrl: entry }, anuncios: [{ id: 'truck-heater-offer' }] };
+    const good = fixture(listing);
+    assert.deepEqual(await good.runner.categoryReviewTarget(good.runner.checkpoint), { key: heaters.key, nome: heaters.nome, url: entry });
+    assert.deepEqual((await good.runner.readCategory(heaters)).anuncios, listing.anuncios);
+    assert.deepEqual(good.visited, [entry], 'resuming the interior group opens its current leaf directly');
+
+    const homonym = node('MLB990711', 'Aquecedores');
+    for (const document of [
+        { ...listing, effectiveCategoryId: homonym.key, categoryContext: { key: homonym.key, baseUrl: entry } },
+        { categoryTrends: true, categoryContext: listing.categoryContext, anuncios: [{ id: 'carousel-card' }] }
+    ]) {
+        const h = fixture(document);
+        h.runner.prepareOfficialNavigation();
+        assert.equal(await h.runner.readKnownCategory(heaters.key), null);
+        assert.deepEqual(h.visited, [entry]);
+    }
+    const otherBranch = fixture(listing);
+    otherBranch.runner.checkpoint.officialTaxonomy.ancestry = [root, node('MLB990712', 'Outra linha'), interior];
+    otherBranch.runner.prepareOfficialNavigation();
+    assert.equal(await otherBranch.runner.readKnownCategory(heaters.key), null);
+    assert.deepEqual(otherBranch.visited, [], 'a different taxonomy path cannot select the truck heaters entry');
+}
+
 async function refrigerationGroupProvidesAnObservedChildRoute() {
     const root = node('MLB5726', 'Eletrodomésticos', 'https://www.mercadolivre.com.br/c/eletrodomesticos');
     const group = node('MLB438215', 'Peças e Acessórios');
@@ -1121,10 +1185,12 @@ async function refrigerationGroupProvidesAnObservedChildRoute() {
 }
 
 (async () => {
+    await heavyVehicleHeatersUseThePublishedEntryForTheSavedJob();
     await refrigerationGroupProvidesAnObservedChildRoute();
     await observedListingCtaRequiresTheOfficialLeaf();
     await refrigerationGasketsHaveAnEntryWhenTheDepartmentOmitsFilters();
     await persistentCategoryRoutesRequireFreshDocuments();
+    await rejectedGroupRouteSurvivesADeniedDepartment();
     await loadedDepartmentCanUseItsDirectoryGroup();
     await recoverSharedAlignmentParent();
     await expandedCategoryPages();

@@ -13,6 +13,7 @@ const listingPaths = new Map([
     ['MLB5726/MLB1576/MLB438215/MLB271848', '/eletrodomesticos/refrigeracao/pecas-acessorios/borrachas/'],
     ['MLB5726/MLB1576/MLB438215/MLB455782', '/eletrodomesticos/refrigeracao/pecas-acessorios/capas-freezers/'],
     ['MLB5672', '/acessorios-veiculos/'],
+    ['MLB5672/MLB438364/MLB412365/MLB456396', '/acessorios-caminhoes-interior-aquecedores/'],
     ['MLB1368', '/arte-papelaria-armarinho/'],
     ['MLB1276/MLB1293/MLB455558/MLB417840', '/esportes-fitness/patin-skateboard/pecas/freios-patins/'],
     ['MLB1276/MLB1362/MLB438947/MLB412088', '/esportes-fitness/camping-caca-pesca/artigos-caca/pecas/*_NoIndex_True']

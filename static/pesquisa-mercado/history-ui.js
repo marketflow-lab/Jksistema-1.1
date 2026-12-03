@@ -282,7 +282,18 @@
         el('history-recovery-progress').hidden = !Number.isSafeInteger(recoveryTotal);
         el('history-recovery-progress').textContent = Number.isSafeInteger(recoveryTotal) ? `Recuperação das categorias: ${number(Math.min(recoveryTotal, Math.max(0, Number(recovery.index) || 0)))} de ${number(recoveryTotal)} verificadas nesta tentativa.` : '';
         const heading = el('history-detail-heading');
+        const access = h.detail?.marketplaceAccess;
+        const initial = window.PesquisaMercadoCore.descreverFalhaInicialCategoria(access?.initialFailure, { key: access?.initialFailure?.categoryKey, nome: access?.categoryName });
+        const auth = { ml_login_required: 'O Mercado Livre solicitou login.', ml_verification_required: 'O Mercado Livre solicitou uma verificação de segurança.' };
+        const final = h.detail?.status === 'waiting_login' && Object.hasOwn(auth, access?.authReason) ? auth[access.authReason]
+            : h.detail?.status === 'paused' ? window.PesquisaMercadoCore.descreverPausaHttp(access?.status, access?.stage, access?.pageKind) : '';
         heading.innerHTML = `<span class="pm-saved-eyebrow">Consulta de pesquisa salva</span><h3>${h.detail ? escaped(scopeName(h.detail)) : h.detailBusy ? 'Carregando pesquisa…' : 'Selecione uma pesquisa'}</h3>${h.detail ? `<p class="pm-saved-note">${escaped(date(h.detail.created_at))} · ${escaped(statuses[h.detail.status] || h.detail.status)} · ${number(h.detail.counters && h.detail.counters.ads || 0)} anúncios</p>` : ''}`;
+        if (final) {
+            const reason = document.createElement('p');
+            reason.className = 'pm-saved-note';
+            reason.textContent = [initial, final].filter(Boolean).join(' ');
+            heading.append(reason);
+        }
         for (const tab of ['geral', 'vendedor']) { el(`history-tab-${tab}`).setAttribute('aria-selected', text(tab === h.detailTab)); el(`history-tab-${tab}`).tabIndex = tab === h.detailTab ? 0 : -1; }
         el('history-ranking-panel').setAttribute('aria-labelledby', `pm-history-tab-${h.detailTab}`);
         el('history-detail-seller').hidden = h.detailTab !== 'vendedor';
@@ -367,7 +378,7 @@
                 request(`${base}/resumo`, {}, 'history-detail'), requestDiagnostic(base),
                 request(`${base}/vendedores`, {}, 'history-detail'), request(`${base}/categorias`, {}, 'history-detail')]);
             if (state.history !== h || h.detailGeneration !== generation || state.disposed) return;
-            h.detail = { ...result.job, diagnosticUnavailable: diagnostic.unavailable === true, scopePath: diagnostic.scopePath, incompleteCount: diagnostic.incompleteCategoriesTotal, salesRecoveryPending: diagnostic.salesRecoveryPending === true, legacyAvantMetricsPending: diagnostic.legacyAvantMetricsPending ?? result.job.legacyAvantMetricsPending, checkpoint: { incompleteCategories: diagnostic.incompleteCategories, recovery: diagnostic.recovery } };
+            h.detail = { ...result.job, marketplaceAccess: diagnostic.marketplaceAccess, diagnosticUnavailable: diagnostic.unavailable === true, scopePath: diagnostic.scopePath, incompleteCount: diagnostic.incompleteCategoriesTotal, salesRecoveryPending: diagnostic.salesRecoveryPending === true, legacyAvantMetricsPending: diagnostic.legacyAvantMetricsPending ?? result.job.legacyAvantMetricsPending, checkpoint: { incompleteCategories: diagnostic.incompleteCategories, recovery: diagnostic.recovery } };
             h.detailSellers = sellers.items || []; h.detailCategories = categories.items || []; h.detailSeller = h.detailSellers.length ? h.detailSellers[0].seller_key : '';
             await loadDetailRanking();
         } catch (error) {
@@ -386,7 +397,7 @@
                 request(`${base}/vendedores`, {}, 'history-detail'), request(`${base}/categorias`, {}, 'history-detail')
             ]);
             if (state.history !== h || h.detailGeneration !== generation || state.disposed) return;
-            h.detail = { ...result.job, diagnosticUnavailable: diagnostic.unavailable === true, scopePath: diagnostic.scopePath, incompleteCount: diagnostic.incompleteCategoriesTotal, salesRecoveryPending: diagnostic.salesRecoveryPending === true, legacyAvantMetricsPending: diagnostic.legacyAvantMetricsPending ?? result.job.legacyAvantMetricsPending, checkpoint: { incompleteCategories: diagnostic.incompleteCategories, recovery: diagnostic.recovery } };
+            h.detail = { ...result.job, marketplaceAccess: diagnostic.marketplaceAccess, diagnosticUnavailable: diagnostic.unavailable === true, scopePath: diagnostic.scopePath, incompleteCount: diagnostic.incompleteCategoriesTotal, salesRecoveryPending: diagnostic.salesRecoveryPending === true, legacyAvantMetricsPending: diagnostic.legacyAvantMetricsPending ?? result.job.legacyAvantMetricsPending, checkpoint: { incompleteCategories: diagnostic.incompleteCategories, recovery: diagnostic.recovery } };
             const selectedSeller = h.detailSellers.find(item => item.seller_key === h.detailSeller);
             h.detailSellers = sellers.items || [];
             if (h.detailSeller && !h.detailSellers.some(item => item.seller_key === h.detailSeller)) h.detailSellers.push(selectedSeller || { seller_key: h.detailSeller, vendedor: h.detailSeller });

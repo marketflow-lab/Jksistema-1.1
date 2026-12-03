@@ -3,7 +3,8 @@
 const assert = require('node:assert/strict');
 const { chromium } = require('playwright');
 const { discoverCategoryRoute, discoverCategoryRouteResult } = require('../electron_app/main/modules/pesquisa-mercado-category-discovery');
-const { assertMarketplaceNavigation } = require('../electron_app/main/modules/pesquisa-mercado-runner');
+const { PesquisaMercadoRunner, assertMarketplaceNavigation } = require('../electron_app/main/modules/pesquisa-mercado-runner');
+const { mercadoLivreAuthScript } = require('../static/pesquisa-mercado/page-scripts');
 
 const DEPARTMENT = 'https://www.mercadolivre.com.br/c/esportes-e-fitness';
 const HOME = 'https://www.mercadolivre.com.br/';
@@ -93,13 +94,52 @@ async function fixture(browser, options = {}) {
             if (options.swapSearchAfterRead && observedAdCounts.length > 0 && !swapped) { swapped = true; await page.goto(RESULTS.replace('/fixture-public-search/', '/fixture-other-search/')); }
             await page.waitForTimeout(5);
         }, signal });
-    try { return await options.check({ run, terms, navigations, observedAdCounts, diagnostics: () => ({ terms, navigations, errors, url: page.url() }) }); }
+    try { return await options.check({ run, terms, navigations, observedAdCounts, adapter, page, diagnostics: () => ({ terms, navigations, errors, url: page.url() }) }); }
     finally { await page.close(); }
+}
+
+async function checkDiscoveryAccessDenials(browser) {
+    const verification = '<span data-testid="captcha">Confirme seu acesso</span>';
+    for (const { description, markup = verification, reason, status = 403, didNotCommit, replaceDocument, expectedInspections = 1 } of [
+        { description: 'visible verification', reason: 'ml_verification_required' },
+        { description: 'visible login', markup: '<input type="password">', reason: 'ml_login_required' },
+        { description: 'generic refusal', markup: 'Acesso negado' },
+        { description: 'document replaced during inspection', replaceDocument: true },
+        { description: 'navigation did not commit', didNotCommit: true, expectedInspections: 0 },
+        { description: 'rate limit', status: 429, expectedInspections: 0 }
+    ]) {
+        await fixture(browser, { extraInput: markup, status, check: async ({ adapter, page, terms, navigations }) => {
+            const runner = new PesquisaMercadoRunner({ browser: adapter, pageScripts: scripts, wait: async () => {} });
+            runner.controller = new AbortController();
+            runner.checkpoint = { officialTaxonomy: { ancestry } };
+            if (didNotCommit) {
+                const getStatus = adapter.getNavigationStatus;
+                adapter.getNavigationStatus = () => getStatus() && { ...getStatus(), didNotCommit: true };
+            }
+            let inspections = 0;
+            adapter.inspectMercadoLivreAuth = async () => {
+                inspections += 1;
+                const value = await page.evaluate(mercadoLivreAuthScript());
+                if (replaceDocument) await page.goto(DEPARTMENT);
+                return value;
+            };
+            await assert.rejects(runner.discoverOfficialCategoryRoute(expected, null, [], { useHomeSearch: true }), error => {
+                assert.equal(error.code, 'marketplace_http_' + status, description);
+                assert.equal(error.marketplaceAuthReason, reason, description);
+                assert.equal(!!error.waitingLogin, !!reason, description);
+                return true;
+            });
+            assert.equal(inspections, expectedInspections, description);
+            assert.deepEqual(navigations, [HOME], description);
+            assert.deepEqual(terms, [], description);
+        } });
+    }
 }
 
 async function main() {
     const browser = await chromium.launch({ headless: true });
     try {
+        await checkDiscoveryAccessDenials(browser);
         const brake = { key: 'MLB417840', nome: 'Freios para Patins' };
         const skatingPath = [ancestry[0], { key: 'MLB1293', nome: 'Patín e Skateboard' }, { key: 'MLB455558', nome: 'Peças' }, brake];
         const brakeUrl = 'https://lista.mercadolivre.com.br/fixture-patins/fixture-freios/';

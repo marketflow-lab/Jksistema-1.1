@@ -93,6 +93,17 @@ function isMarketplaceAccessPause(error) {
     return error?.code === 'marketplace_http_403' || error?.code === 'marketplace_http_429';
 }
 
+function initialCategoryFailure(failure, currentKey) {
+    if (!failure || typeof currentKey !== 'string' || !/^MLB\d+$/.test(currentKey)
+        || failure.categoryKey !== currentKey || typeof failure.code !== 'string') return null;
+    const { code, dependencyKey, status } = failure;
+    if (status !== undefined && (!Number.isInteger(status) || status < 400 || status > 599)) return null;
+    if (!Object.hasOwn(CATEGORY_FAILURES, code) && !(isMarketplaceAccessPause(failure) && code === `marketplace_http_${status}`)) return null;
+    return { categoryKey: currentKey, code,
+        ...(typeof dependencyKey === 'string' && /^MLB\d+$/.test(dependencyKey) ? { dependencyKey } : {}),
+        ...(status !== undefined ? { status } : {}) };
+}
+
 function isMercadoLivreAuthReason(reason) {
     return reason === 'ml_login_required' || reason === 'ml_verification_required';
 }
@@ -131,10 +142,13 @@ function publicMarketplacePage(value) {
 
 function marketplacePause(job, checkpoint = job?.checkpoint) {
     const access = checkpoint?.marketplaceAccess;
-    if (job?.status !== 'paused' || ![403, 429].includes(access?.status)) return null;
+    const awaitingAccess = job?.status === 'waiting_login' && access?.stage === 'category'
+        && access.status === 403 && isMercadoLivreAuthReason(job.message);
+    if (!(job?.status === 'paused' || awaitingAccess) || ![403, 429].includes(access?.status)) return null;
     const stage = Object.hasOwn(MARKETPLACE_STAGES, access.stage) ? access.stage : '';
     const url = access.status === 403 && publicMarketplacePage(access.url);
-    return { status: access.status, ...(stage ? { stage } : {}), ...(url ? { url } : {}) };
+    const initialFailure = stage === 'category' && initialCategoryFailure(access.initialFailure, checkpoint.currentCategory?.key);
+    return { status: access.status, ...(stage ? { stage } : {}), ...(url ? { url } : {}), ...(initialFailure ? { initialFailure } : {}) };
 }
 
 function assertMarketplaceNavigation(browser, stage, now = Date.now()) {
@@ -900,7 +914,7 @@ class PesquisaMercadoRunner {
             const checkCategoryPause = current => {
                 assertMarketplaceRetryAllowed(current?.checkpoint);
                 const access = marketplacePause(current);
-                if (access?.status !== 403 || access.stage !== 'category') {
+                if (current?.status !== 'paused' || access?.status !== 403 || access.stage !== 'category') {
                     throw new Error('O estado da pesquisa mudou. Confira o progresso antes de retomar.');
                 }
             };
@@ -1447,7 +1461,7 @@ class PesquisaMercadoRunner {
         return null;
     }
 
-    async readKnownCategory(key, expectedChild = null, rejectedRoutes = null) {
+    async readKnownCategory(key, expectedChild = null, rejectedRoutes = null, recordFailure = null) {
         const pathIds = this.officialNavigation?.pathIds?.(key);
         if (!pathIds?.length) return null;
         const cached = await this.categoryRouteStorage('get', pathIds);
@@ -1473,7 +1487,10 @@ class PesquisaMercadoRunner {
                     || observed.categoryTrends && observed.categoryContext?.key && observed.categoryContext.key !== key);
             if (cached === url && stale) await this.categoryRouteStorage('forget', pathIds, url);
             const code = error?.status === 404 || observed?.categoryNotFound ? 'category_not_found' : stale ? 'category_scope_mismatch' : 'category_load_timeout';
-            rejectedRoutes?.set(url, new CategoryNavigationError(code, key));
+            const rejection = new CategoryNavigationError(code, key);
+            if (error?.status === 404) rejection.status = 404;
+            rejectedRoutes?.set(url, rejection);
+            recordFailure?.(rejection);
         }
         return null;
     }
@@ -1490,7 +1507,7 @@ class PesquisaMercadoRunner {
         if (!this.officialNavigation && tree && tree.ancestry) {
             this.officialNavigation = new OfficialCategoryNavigation({
                 ancestry: tree.ancestry, children: tree.children,
-                normalize: normalizeCategory, readKnownGroup: (key, child, rejected) => this.readKnownCategory(key, child, rejected),
+                normalize: normalizeCategory, readKnownGroup: (key, child, rejected, recordFailure) => this.readKnownCategory(key, child, rejected, recordFailure),
                 read: async (url, purpose, key, expected) => {
                     const page = await this.read(url, purpose, key, expected);
                     if (purpose === 'navigation') await this.rememberCategoryRoute(key, url, page, expected);
@@ -1500,21 +1517,28 @@ class PesquisaMercadoRunner {
         }
     }
 
-    async officialCategoryUrl(category) {
+    async officialCategoryUrl(category, recordFailure) {
         this.prepareOfficialNavigation();
         if (!unsupportedCategoryAlias(category.url)) return category.url;
         if (!this.officialNavigation) throw new Error('O caminho oficial da categoria nao esta disponivel.');
-        return this.officialNavigation.resolve(category.key);
+        return this.officialNavigation.resolve(category.key, recordFailure);
     }
 
     async discoverOfficialCategoryRoute(category, primaryError, seedCategoryIds = [], { useHomeSearch = false } = {}) {
         const ancestry = officialTaxonomyPath(this.checkpoint, category.key).map(node => ({ ...node,
             url: this.officialNavigation && this.officialNavigation.routes.get(node.key) || node.url }));
         if (!ancestry.length) return null;
-        const result = await this.nameStep(() => discoverCategoryRouteResult({ browser: this.browser, scripts: this.scripts,
-            expected: category, ancestry, seedCategoryIds, useHomeSearch, wait: this.wait, signal: this.controller.signal,
-            deniedEntryUrl: primaryError?.categoryEntryDenied ? primaryError.publicUrl : '',
-            assertNavigation: () => assertMarketplaceNavigation(this.browser, 'category') }), this.controller.signal);
+        const result = await this.nameStep(async () => {
+            try {
+                return await discoverCategoryRouteResult({ browser: this.browser, scripts: this.scripts, expected: category,
+                    ancestry, seedCategoryIds, useHomeSearch, wait: this.wait, signal: this.controller.signal,
+                    deniedEntryUrl: primaryError?.categoryEntryDenied ? primaryError.publicUrl : '',
+                    assertNavigation: () => assertMarketplaceNavigation(this.browser, 'category') });
+            } catch (error) {
+                if (error.code === 'marketplace_http_403') await this.inspectCategoryDenial(error);
+                throw error;
+            }
+        }, this.controller.signal);
         const route = result.route && this.officialNavigation?.route(result.route, category);
         if (primaryError) primaryError.discoveryOutcome = result.route && !route ? 'unconfirmed' : result.outcome;
         if (!route) return null;
@@ -1629,6 +1653,20 @@ class PesquisaMercadoRunner {
     }
 
     async readCategory(category) {
+        let firstError;
+        try {
+            return await this.readCategoryPage(category, error => { firstError ??= error; });
+        } catch (error) {
+            if (firstError && error !== firstError && isMarketplaceAccessPause(error)) {
+                error.initialFailure = initialCategoryFailure({ categoryKey: category.key,
+                    code: firstError.categoryScopeMismatch && !firstError.code ? 'category_scope_mismatch' : firstError.code,
+                    dependencyKey: firstError.navigationDependencyKey, status: firstError.status }, category.key);
+            }
+            throw error;
+        }
+    }
+
+    async readCategoryPage(category, recordFailure) {
         const tree = this.checkpoint.officialTaxonomy;
         if (tree) {
             if (!Object.prototype.hasOwnProperty.call(tree.children, category.key)) throw new Error('Categoria fora da arvore selecionada.');
@@ -1641,7 +1679,7 @@ class PesquisaMercadoRunner {
             let landingAttempted = false;
             this.prepareOfficialNavigation();
             const rejectedRoutes = new Map();
-            const knownPage = await this.readKnownCategory(category.key, null, rejectedRoutes);
+            const knownPage = await this.readKnownCategory(category.key, null, rejectedRoutes, recordFailure);
             if (knownPage) return { ...knownPage, categories: [], hasChildren: false };
             const attemptedRoutes = new Set(rejectedRoutes.keys());
             const ancestorBudget = { remaining: 10 };
@@ -1676,6 +1714,7 @@ class PesquisaMercadoRunner {
                 }
                 catch (error) {
                     if (error.categoryScopeMismatch || error.code === 'category_load_timeout') {
+                        recordFailure(error);
                         let fallbackPage = error.categoryPage;
                         try {
                             const reused = await this.tryCategoryItemScope(category, fallbackPage, route, { maxPages: 0 });
@@ -1718,7 +1757,7 @@ class PesquisaMercadoRunner {
             try {
                 const permalink = publishedLeafPermalink(this.checkpoint, category.key);
                 const entry = permalink && !attemptedRoutes.has(permalink) && unsupportedCategoryAlias(category.url) ? { ...category, url: permalink } : category;
-                url = await this.officialCategoryUrl(entry);
+                url = await this.officialCategoryUrl(entry, recordFailure);
                 const fromDepartment = this.officialNavigation?.departmentUrl && unsupportedCategoryAlias(category.url);
                 const recoveredAncestor = this.ancestorRecovery.size > 0 && this.findNavigationAncestor(category.key, key => this.ancestorRecovery.get(key));
                 page = await readRoute(url, url === permalink || fromDepartment || recoveredAncestor);
@@ -1726,12 +1765,13 @@ class PesquisaMercadoRunner {
             }
             catch (error) {
                 if (!error.categoryEntryDenied && !canDiscover(error)) throw error;
+                recordFailure(error);
                 const ancestor = !error.categoryEntryDenied && error.navigationDependencyKey
                     && this.findNavigationAncestor(category.key, key => key === error.navigationDependencyKey);
                 if (ancestor && !url) {
                     try {
                         if (await this.recoverCategoryAncestor(category, ancestor)) {
-                            url = await this.officialCategoryUrl(category);
+                            url = await this.officialCategoryUrl(category, recordFailure);
                             page = await readRoute(url, true);
                         }
                     } catch (ancestorError) {
@@ -2932,6 +2972,7 @@ class PesquisaMercadoRunner {
             if (marketplaceDenied) {
                 this.checkpoint.marketplaceAccess = { status: err.status, stage: err.stage, retryAt: err.retryAt };
                 if (err.status === 403 && err.publicUrl) this.checkpoint.marketplaceAccess.url = err.publicUrl;
+                if (err.initialFailure) this.checkpoint.marketplaceAccess.initialFailure = err.initialFailure;
             }
             if (!this.stopStatus) {
                 const browserMessage = marketplacePaused || detailPaused || err.code === CHROME_CLEANUP_PENDING

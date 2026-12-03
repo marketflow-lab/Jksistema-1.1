@@ -29,7 +29,7 @@ async function main() {
     { ...ad(1, 'Pendente atual'), rank: null, media_vendas_mensal: null, observations: 1, research_count: 1, source_job_id: oldA.id,
         observed_at: '2026-10-05T10:00:00Z', date_approximate: true, url: 'https://evil.example/item' }];
     const requests = [];
-    let revision = 7, failNextPage = false, unauthorized = false;
+    let revision = 7, failNextPage = false, unauthorized = false, directAccessPause = false;
     const server = http.createServer((req, res) => {
         const url = new URL(req.url, 'http://127.0.0.1');
         const json = (value, status = 200, delay = 0) => setTimeout(() => { res.statusCode = status; res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(value)); }, delay);
@@ -62,7 +62,9 @@ async function main() {
                 stage: 'navigation', dependency_key: 'MLB7', dependency_name: 'Freios', discovery_outcome: 'ambiguous' }, { key: 'MLB2', nome: 'Legado', code: 'legacy_unknown' }],
             salesRecoveryPending: oldA.salesRecoveryPending === true, legacyAvantMetricsPending: oldA.legacyAvantMetricsPending === true,
             recovery: oldA.status === 'running' ? { generation: 1, index: 0, total: 2 } : null
-        } : { scopePath: [], incompleteCategories: [], recovery: null }); return; }
+        } : { scopePath: [], incompleteCategories: [], recovery: null, marketplaceAccess: {
+            ...(!directAccessPause ? { initialFailure: { categoryKey: 'MLB12', code: 'category_link_missing', dependencyKey: 'MLB7' }, categoryName: 'Pastilhas' } : {}),
+            status: 403, stage: 'category', ...(oldB.status === 'waiting_login' ? { authReason: 'ml_verification_required' } : { pageKind: 'home' }) } }); return; }
         if (/^\/jobs\/[^/]+\/vendedores$/.test(suffix)) { json({ items: [{ seller_key: 'id:1', vendedor: 'Loja A' }, { seller_key: 'id:2', vendedor: 'Loja B' }] }); return; }
         if (/^\/jobs\/[^/]+\/categorias$/.test(suffix)) { json({ items: [{ categoria: 'Freios', status: 'incomplete' }] }); return; }
         if (/^\/jobs\/[^/]+\/ranking$/.test(suffix)) {
@@ -177,6 +179,7 @@ async function main() {
         await page.waitForFunction(() => window.__jkPesquisaMercadoHistory.state.history.revision === 9 && !window.__jkPesquisaMercadoHistory.state.history.busy);
         await page.waitForFunction(() => document.getElementById('pm-history-detail-heading').textContent.includes('Pausada') && !window.__jkPesquisaMercadoHistory.state.history.detailBusy);
         assert.match(await page.locator('#pm-history-detail-heading').textContent(), /106 anúncios/, 'selected research summary refreshes on return');
+        assert.match(await page.locator('#pm-history-detail-heading').textContent(), /Primeira tentativa em Pastilhas \(MLB12\).*categoria anterior MLB7.*HTTP 403 na página inicial/);
         assert.strictEqual(await page.evaluate(() => window.__jkPesquisaMercadoHistory.state.history.detailOffset), 100, 'return preserves historical ranking page');
         assert.strictEqual(await page.locator('#pm-history-detail-category').inputValue(), 'Freios', 'return preserves historical scope filter');
         assert.strictEqual(await page.locator('#pm-history-tab-geral').getAttribute('aria-selected'), 'true');
@@ -204,8 +207,18 @@ async function main() {
         await page.waitForFunction(() => document.querySelectorAll('#pm-consolidated-origin-list .pm-saved-card').length === 2);
         assert.match(await page.locator('#pm-consolidated-origin-list').textContent(), /Concluída parcialmente|Cancelada/);
         assert.match(await page.locator('#pm-consolidated-origin-list article').first().innerText(), /188.*Vendas estimadas.*5\/Mês.*Data de criação: há 2 anos/s);
+        oldB.status = 'waiting_login';
         await page.locator('#pm-consolidated-origin-list [data-consult-job="old-B"]').click();
         await page.waitForFunction(() => !document.getElementById('pm-panel-history').hidden && document.getElementById('pm-history-detail-heading').textContent.includes('Suspensão'));
+        const savedAuth = await page.locator('#pm-history-detail-heading').textContent();
+        assert.match(savedAuth, /Primeira tentativa em Pastilhas.*solicitou uma verificação de segurança/);
+        assert.doesNotMatch(savedAuth, /HTTP 403/);
+        directAccessPause = true;
+        await page.evaluate(() => window.__jkPesquisaMercadoHistory.openDetail('old-B'));
+        const directAuth = await page.locator('#pm-history-detail-heading').textContent();
+        assert.match(directAuth, /solicitou uma verificação de segurança/);
+        assert.doesNotMatch(directAuth, /Primeira tentativa|HTTP 403/);
+        oldB.status = 'paused';
         assert.deepStrictEqual(await page.evaluate(() => window.__commands), [], 'saved queries issue no operational command');
         assert.ok(requests.every(request => request.method === 'GET'));
         assert.ok(requests.filter(request => request.path.endsWith('/ranking')).every(request => request.params.get('limit') === '100'));

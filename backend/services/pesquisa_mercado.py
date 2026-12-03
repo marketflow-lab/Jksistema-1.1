@@ -69,6 +69,61 @@ def _text(value: Any, limit: int = 1000) -> str:
     return " ".join(str(value or "").split())[:limit]
 
 
+def _initial_category_failure(initial, current) -> dict | None:
+    if not isinstance(initial, dict) or not isinstance(current, dict):
+        return None
+    key, code = initial.get("categoryKey"), initial.get("code")
+    if not isinstance(key, str) or key != current.get("key") or not re.fullmatch(r"MLB[0-9]+", key) or not isinstance(code, str):
+        return None
+    status = initial.get("status")
+    if "status" in initial and (type(status) is not int or not 400 <= status <= 599):
+        return None
+    if code in ("marketplace_http_403", "marketplace_http_429"):
+        if code != f"marketplace_http_{status}":
+            return None
+    elif not (code.startswith("category_") and code in DIAGNOSTIC_REASONS):
+        return None
+    failure = {"categoryKey": key, "code": code}
+    if status is not None:
+        failure["status"] = status
+    dependency = initial.get("dependencyKey")
+    if isinstance(dependency, str) and re.fullmatch(r"MLB[0-9]+", dependency):
+        failure["dependencyKey"] = dependency
+    return failure
+
+
+def _category_pause_diagnostic(checkpoint: dict, status: str, message: str) -> dict | None:
+    access = checkpoint.get("marketplaceAccess")
+    if status not in ("paused", "waiting_login") or not isinstance(access, dict):
+        return None
+    http_status, stage = access.get("status"), access.get("stage")
+    if type(http_status) is not int or http_status not in (403, 429):
+        return None
+    result = {"status": http_status}
+    if stage in ("category", "product", "seller", "pagination"):
+        result["stage"] = stage
+    current = checkpoint.get("currentCategory")
+    initial = _initial_category_failure(access.get("initialFailure"), current) if stage == "category" else None
+    if initial:
+        result["initialFailure"] = initial
+        if isinstance(current.get("nome"), str):
+            result["categoryName"] = _text(current["nome"], 400)
+    if status == "waiting_login":
+        progress = checkpoint.get("progress")
+        if isinstance(progress, dict) and progress.get("phase") == status:
+            message = progress.get("detail") or message
+        if http_status != 403 or stage != "category" or message not in ("ml_login_required", "ml_verification_required"):
+            return None
+        result["authReason"] = message
+    else:
+        url = access.get("url")
+        if isinstance(url, str) and re.fullmatch(r"https://(?:www\.)?mercadolivre\.com\.br/", url):
+            result["pageKind"] = "home"
+        elif isinstance(url, str) and re.fullmatch(r"https://(?:www\.)?mercadolivre\.com\.br/categorias/?", url):
+            result["pageKind"] = "categoryIndex"
+    return result
+
+
 def _number(value: Any) -> float | None:
     if isinstance(value, bool) or value is None or value == "":
         return None
@@ -760,7 +815,9 @@ class PesquisaMercadoStore:
             if isinstance(recovery, dict) and isinstance(recovery.get("categoryKeys"), list):
                 index = recovery.get("index")
                 progress = {"generation": row["generation"], "index": index if type(index) is int and 0 <= index <= len(recovery["categoryKeys"]) else 0, "total": len(recovery["categoryKeys"])}
+            pause = _category_pause_diagnostic(checkpoint, row["status"], row["message"])
             return {"scopePath": path, "incompleteCategories": incomplete, "incompleteCategoriesTotal": len(pending),
+                    **({"marketplaceAccess": pause} if pause else {}),
                     "salesRecoveryPending": bool(checkpoint.get("salesRecoveryPending")), "recovery": progress,
                     "legacyAvantMetricsPending": bool(row["legacy_avant"])}
 

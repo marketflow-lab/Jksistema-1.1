@@ -245,8 +245,7 @@
         return limite ? ordenados.slice(0, limite) : ordenados;
     }
 
-    function descreverFalhaCategoria(item) {
-        const reasons = { category_link_missing: 'Link da categoria não localizado.', category_link_ambiguous: 'Mais de um link corresponde à categoria.',
+    const motivosCategoria = { category_link_missing: 'Link da categoria não localizado.', category_link_ambiguous: 'Mais de um link corresponde à categoria.',
             category_filters_unavailable: 'Os filtros de categorias não ficaram disponíveis.', category_scope_mismatch: 'A página aberta não corresponde ao escopo escolhido.',
             category_not_found: 'Categoria não encontrada.', category_load_timeout: 'O carregamento da categoria excedeu o tempo limite.',
             category_read_failed: 'Não foi possível ler a categoria.', category_pagination_failed: 'Não foi possível consultar a próxima página da categoria.',
@@ -256,9 +255,11 @@
             login_required: 'Login necessário no Mercado Livre.', waiting_login: 'Login necessário no Mercado Livre.',
             blocked: 'O Mercado Livre bloqueou o acesso à página.', ancestor_unavailable: 'Uma categoria anterior do caminho ficou indisponível.',
             listing_unrecognized: 'A listagem não pôde ser confirmada.', legacy_unknown: 'Motivo anterior desconhecido.' };
+
+    function descreverFalhaCategoria(item) {
         const code = item && typeof item === 'object' && (item.code || item.reasonCode || item.motivo);
-        const known = Object.hasOwn(reasons, code);
-        let reason = known ? reasons[code] : reasons.legacy_unknown;
+        const known = Object.hasOwn(motivosCategoria, code);
+        let reason = known ? motivosCategoria[code] : motivosCategoria.legacy_unknown;
         const stage = { category: 'Leitura da categoria.', navigation: 'Navegação entre categorias.', pagination: 'Paginação dos resultados.' };
         const outcome = { timeout: 'A busca alternativa atingiu o tempo limite.', ambiguous: 'A busca alternativa encontrou mais de um caminho possível.',
             unconfirmed: 'A busca alternativa não confirmou outro caminho.', candidate: 'A busca alternativa encontrou um caminho, mas a listagem não pôde ser confirmada.' };
@@ -274,9 +275,39 @@
         return Object.hasOwn(outcome, item?.discovery_outcome) ? reason + ' ' + outcome[item.discovery_outcome] : reason;
     }
 
+    function descreverFalhaInicialCategoria(falha, categoria) {
+        if (!falha || typeof falha.code !== 'string' || typeof falha.categoryKey !== 'string' || !/^MLB[0-9]+$/.test(falha.categoryKey)
+            || falha.categoryKey !== categoria?.key) return '';
+        if (Object.hasOwn(falha, 'status') && (!Number.isInteger(falha.status) || falha.status < 400 || falha.status > 599)) return '';
+        const http = { marketplace_http_403: 'O Mercado Livre retornou HTTP 403 ao abrir a categoria.',
+            marketplace_http_429: 'O Mercado Livre retornou HTTP 429 ao abrir a categoria.' };
+        let motivo = http[falha.code];
+        if (Object.hasOwn(http, falha.code)) {
+            if (!Number.isInteger(falha.status) || falha.code !== `marketplace_http_${falha.status}`) return '';
+        } else {
+            if (!falha.code.startsWith('category_') || !Object.hasOwn(motivosCategoria, falha.code)) return '';
+            const dependencia = typeof falha.dependencyKey === 'string' && /^MLB[0-9]+$/.test(falha.dependencyKey) && falha.dependencyKey !== falha.categoryKey;
+            motivo = descreverFalhaCategoria({ code: falha.code, key: falha.categoryKey, dependency_key: falha.dependencyKey, stage: dependencia ? 'navigation' : undefined });
+            if (falha.status) motivo += ` Resposta HTTP ${falha.status}.`;
+        }
+        const nome = texto(categoria.nome);
+        return `Primeira tentativa em ${nome ? `${nome} (${falha.categoryKey})` : falha.categoryKey}. ${motivo}`;
+    }
+
+    function descreverPausaHttp(status, etapa, pagina) {
+        if (status !== 403 && status !== 429) return '';
+        const etapas = { category: 'na categoria', seller: 'na página do vendedor', product: 'no anúncio', pagination: 'na paginação' };
+        let local = Object.hasOwn(etapas, etapa) ? etapas[etapa] : 'durante a pesquisa';
+        if (pagina === 'categoryIndex') local = 'no índice de categorias';
+        if (pagina === 'home' && etapa === 'category') local = 'na página inicial enquanto procurava a categoria';
+        return `O Mercado Livre retornou HTTP ${status} ${local}.`;
+    }
+
     return {
         aplicarDetalhe,
         descreverFalhaCategoria,
+        descreverFalhaInicialCategoria,
+        descreverPausaHttp,
         consolidarAnuncios,
         extrairMlb,
         filtrarMaisVendidos,
