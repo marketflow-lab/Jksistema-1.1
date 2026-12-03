@@ -490,19 +490,21 @@ async function testResearchExcludesInternationalCardsBeforeAvant() {
         internationalOffer: true, rankable: false };
     const local = { id: 'MLB1000000314', titulo: 'Produto importado com envio nacional', rankable: false };
 
-    async function collect(rows, options = {}) {
+    async function collect(rows, options = {}, countryId = '') {
         const url = options.detail ? foreign.url : shopUrl;
-        const clicks = [];
+        const clicks = [], countryChecks = [];
         let elapsed = 0, snapshot = 0;
         const browser = {
             getURL: () => url,
             executeJavaScript: async code => code === 'snapshot' ? {
-                url, atBottom: true, height: 600, anuncios: rows(snapshot++, clicks.length),
+                url, readyState: 'complete', sellerId: '123456', atBottom: true, height: 600, anuncios: rows(snapshot++, clicks.length),
+                ...(countryChecks.at(-1) && countryId ? { sellerCountryEvidence: { sellerId: '123456', countryId } } : {}),
                 avantDetailLoading: options.detail === true
             } : { clicked: 0 }
         };
         const pageScripts = { prepareScript: () => 'prepare', scrollScript: () => 'scroll',
-            snapshotScript: () => 'snapshot', clickAvantScript: ({ pending }) => {
+            snapshotScript: options => { countryChecks.push(options.checkSellerCountry); return 'snapshot'; },
+            clickAvantScript: ({ pending }) => {
                 clicks.push(pending.map(item => item.id));
                 return 'click';
             } };
@@ -511,7 +513,7 @@ async function testResearchExcludesInternationalCardsBeforeAvant() {
             now: () => elapsed, pollMs: 10, ...options,
             wait: async ms => { elapsed += ms; assert(elapsed <= 1000, 'an intentional exclusion must finish'); }
         });
-        return { result, clicks };
+        return { result, clicks, countryChecks };
     }
 
     const mixed = await collect((snapshot, clickCount) => [
@@ -535,6 +537,17 @@ async function testResearchExcludesInternationalCardsBeforeAvant() {
     assert.equal(detail.result.reason, 'international_offer');
     assert.equal(detail.result.incomplete, false);
     assert.deepEqual(detail.clicks, []);
+
+    const excludeSeller = snapshot => snapshot.sellerCountryEvidence?.countryId === 'CN';
+    const foreignSeller = await collect(() => [local], { detail: true, expectedItem: local, waitForAvantData: true, excludeSeller }, 'CN');
+    assert.equal(foreignSeller.result.reason, 'international_seller');
+    assert.deepEqual(foreignSeller.result.anuncios, []);
+    assert.equal(foreignSeller.result.incomplete, false);
+    assert.deepEqual(foreignSeller.clicks, [], 'a confirmed seller stops the collector before Avant interaction');
+    const domestic = await collect((_snapshot, clicks) => [clicks ? { ...local, ...panelItem } : local], { excludeSeller }, 'BR');
+    assert.equal(domestic.result.anuncios.length, 1);
+    assert(domestic.clicks.length > 0);
+    assert.deepEqual(domestic.countryChecks.filter(Boolean), [true], 'the native account document is checked once across Avant polls');
 }
 
 async function testDetailWaitsForAllThreeAvantFields() {

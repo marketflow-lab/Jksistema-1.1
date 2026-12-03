@@ -227,6 +227,24 @@
             if (target) categoryExpansionUrls.add(target);
             categoryFilterMoreUrl = categoryExpansionUrls.size === 1 ? [...categoryExpansionUrls][0] : '';
         };
+        const assignedJson = (text, pattern) => {
+            if (text.length > 8 * 1024 * 1024) return null;
+            const match = text.match(pattern);
+            if (!match) return null;
+            const start = match.index + match[0].length;
+            if (text[start] !== '{') return null;
+            let depth = 0, quoted = false, escaped = false;
+            for (let index = start; index < text.length; index += 1) {
+                const char = text[index];
+                if (quoted) { if (escaped) escaped = false; else if (char === '\\') escaped = true; else if (char === '"') quoted = false; }
+                else if (char === '"') quoted = true;
+                else if (char === '{') depth += 1;
+                else if (char === '}' && --depth === 0) {
+                    try { return JSON.parse(text.slice(start, index + 1)); } catch (_error) { return null; }
+                }
+            }
+            return null;
+        };
         const effectiveCategoryId = (() => {
             if (mlVerificationRequired || isProduct(url) || currentListingIsSeller()) return '';
             const evidence = new Set(), documentEvidence = new Set();
@@ -258,24 +276,6 @@
                 for (const source of [state, state.pageState, state.search, initial, initial && initial.pageState,
                     initial && initial.search, initial && initial.pageState && initial.pageState.search,
                     props, props && props.initialState, props && props.initialState && props.initialState.pageState]) inspect(source);
-            };
-            const assignedJson = (text, pattern) => {
-                if (text.length > 8 * 1024 * 1024) return null;
-                const match = text.match(pattern);
-                if (!match) return null;
-                const start = match.index + match[0].length;
-                if (text[start] !== '{') return null;
-                let depth = 0, quoted = false, escaped = false;
-                for (let index = start; index < text.length; index += 1) {
-                    const char = text[index];
-                    if (quoted) { if (escaped) escaped = false; else if (char === '\\') escaped = true; else if (char === '"') quoted = false; }
-                    else if (char === '"') quoted = true;
-                    else if (char === '{') depth += 1;
-                    else if (char === '}' && --depth === 0) {
-                        try { return JSON.parse(text.slice(start, index + 1)); } catch (_error) { return null; }
-                    }
-                }
-                return null;
             };
             for (const script of nodes('script#__PRELOADED_STATE__, script#__NEXT_DATA__').slice(0, 12)) {
                 const text = script.textContent || '';
@@ -838,6 +838,10 @@
             && location.protocol === 'https:' && (/\/login(?:\/|$)/i.test(location.pathname)
                 || nodes('#avantauth-root form').some(visibleAuthControl))));
         const authReason = mlAuthReason || (avantAuthRequired ? 'avant_login_required' : '');
+        const sellerCountryEvidence = readSellerCountry();
+        if (options?.checkSellerCountry && sellerCountryEvidence) {
+            return { url, readyState: document.readyState, sellerId, perfilUrl, sellerCountryEvidence, anuncios: [] };
+        }
         const avantDetailLoading = !!(options?.detail && modernRootState.root
             && nodes('.loader > span', modernRootState.root).some(label =>
                 /^carregando dados avantpro(?:\.{3}|…)?$/.test(norm(label.textContent)) && visibleAuthControl(label)));
@@ -1328,10 +1332,53 @@
                 return { version: 1, url: current.href, canonical: canonical.href, heading };
             } catch (_error) { return null; }
         })();
+        function readSellerCountry() {
+            if (!url || options && !options.checkSellerCountry || authReason || document.readyState !== 'complete' || headerConflict || primaryIdentity.conflict
+                || !/^[1-9]\d*$/.test(sellerId)) return null;
+            const address = new URL(location.href);
+            if (address.protocol !== 'https:' || address.port || address.username || address.password
+                || !/^(?:[a-z0-9-]+\.)*mercadolivre\.com\.br$/i.test(address.hostname)
+                || expectedSellerId && expectedSellerId !== sellerId) return null;
+            const product = isProduct(url);
+            if (product) {
+                if (!currentItemId || catalogOfferConflict || avantDetailIdentityConflict) return null;
+            } else if (currentIdentity.id !== sellerId
+                || !/^\/(?:(?:veiculos\/)?_(?:CustId|SellerId)_\d+|(?:pagina|perfil|loja)\/[\w-]+)\/?$/i.test(address.pathname)) return null;
+            const scripts = nodes('script#__PRELOADED_STATE__, script#__NEXT_DATA__, script#__NORDIC_RENDERING_CTX__')
+                .filter(script => !script.src && !script.closest(sellerExcluded));
+            if (scripts.length > 12) return null;
+            const countries = new Set();
+            const matchesSeller = value => value === sellerId || Number.isSafeInteger(value) && String(value) === sellerId;
+            for (const script of scripts) {
+                const text = script.textContent || '';
+                if (text.length > 8 * 1024 * 1024) return null;
+                let state;
+                try {
+                    state = script.id === '__NORDIC_RENDERING_CTX__' ? assignedJson(text, /^\s*_n\.ctx\.r\s*=\s*/) : JSON.parse(text);
+                } catch (_error) { return null; }
+                const props = script.id === '__NORDIC_RENDERING_CTX__' ? state?.appProps?.pageProps : state?.props?.pageProps;
+                for (const source of [state, state?.initialState, props, props?.initialState]) {
+                    if (!source) continue;
+                    const item = source.item;
+                    if (product && item?.id !== currentItemId) continue;
+                    if (product && item.seller_id != null && !matchesSeller(item.seller_id)) return null;
+                    // Read the account of the current offer or inventory owner. Shipping and other offers are separate entities.
+                    for (const account of product ? [item.seller, source.seller] : [source.seller]) {
+                        if (!account) continue;
+                        if (account.id != null && !matchesSeller(account.id)) return null;
+                        if (account.country_id == null) continue;
+                        if (!matchesSeller(account.id) || typeof account.country_id !== 'string' || !/^[A-Z]{2}$/.test(account.country_id)) return null;
+                        countries.add(account.country_id);
+                    }
+                }
+            }
+            return countries.size === 1 ? { sellerId, countryId: [...countries][0] } : null;
+        }
         return { url, effectiveCategoryId, categoryDocumentIdentity, categoryIdentityConflict, categoryContext, categoryStructuredNavigation, categoryBrowse, categoryFilterMoreUrl, categoryItems,
             categoryTrends, categoryNavigationHub, categoryConflictingRouteIds: [...categoryConflictingRouteIds],
             readyState: document.readyState, categories, categoryTree, categoriesIndexUrl, listingUrl, anuncios, nextUrl, hasNext, perfilUrl, sellerId, vendedor, seller_identity_conflict: !!primaryIdentity.conflict || headerConflict, seller_name_kind: primaryStore && !headerConflict ? 'store_brand' : 'seller', allAdsUrl,
             authRequired, avantAuthRequired, authReason, avantDetailLoading,
+            ...(sellerCountryEvidence ? { sellerCountryEvidence } : {}),
             ...(internationalOffer ? { internationalOffer: true } : {}),
             ...(options?.detail ? { avantDetailDataRead, avantDetailIdentityConflict, avantDetailMissingFields } : {}),
             ...(avantDetailLoading && isProduct(url) ? { avantLoadingOffer: { id: currentItemId, url } } : {}),
@@ -1524,7 +1571,10 @@
             const expectedItem = options && options.detail && options.expectedItem
                 ? { id: options.expectedItem.id, url: options.expectedItem.url } : undefined;
             const extract = render('extrair-anuncios-avant-pro-dom-webview-1', { p0: String(Number.MAX_SAFE_INTEGER) }).trim().replace(/;\s*$/, '');
-            return '/*pm:snapshot*/(async function(){const page=(' + readPage.toString() + ')(' + readPageArgs + ',' + JSON.stringify({ detail: !!(options && options.detail), seller, expectedItem }) + ');const avant=await (' + withItemLinks.toString() + ')(()=>(' + extract + '));return (' + mergeAvant.toString() + ')(page,avant,' + JSON.stringify(seller) + ');})()';
+            const checkSellerCountry = options?.checkSellerCountry === true;
+            return '/*pm:snapshot*/(async function(){const page=(' + readPage.toString() + ')(' + readPageArgs + ',' + JSON.stringify({ detail: !!options?.detail, seller, expectedItem, checkSellerCountry }) + ');'
+                + (checkSellerCountry ? 'if(page.sellerCountryEvidence)return page;' : '')
+                + 'const avant=await (' + withItemLinks.toString() + ')(()=>(' + extract + '));return (' + mergeAvant.toString() + ')(page,avant,' + JSON.stringify(seller) + ');})()';
         };
         const clickAvantScript = options => {
             if (options && options.detail) return '/*pm:avant-click*/(' + clickDetailAvant.toString() + ')(' + JSON.stringify(options.pending || []) + ')';

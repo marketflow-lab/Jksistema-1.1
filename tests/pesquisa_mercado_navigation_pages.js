@@ -1074,15 +1074,16 @@ async function observedListingCtaRequiresTheOfficialLeaf() {
     assert.deepEqual(changed.visited, [source, template], 'leaving the committed template while it is being read stops the transition');
 }
 
-async function refrigerationGasketsHaveAnEntryWhenTheDepartmentOmitsFilters() {
+async function verifyPublishedRefrigerationLeaf(leaf, slug) {
     const department = node('MLB5726', 'Eletrodomésticos', 'https://www.mercadolivre.com.br/c/eletrodomesticos');
-    const leaf = node('MLB271848', 'Borrachas');
     const ancestry = [department, node('MLB1576', 'Refrigeração'), node('MLB438215', 'Peças e Acessórios'), leaf];
-    const entry = 'https://lista.mercadolivre.com.br/eletrodomesticos/refrigeracao/pecas-acessorios/borrachas/';
-    const fixture = document => {
+    const entry = 'https://lista.mercadolivre.com.br/eletrodomesticos/refrigeracao/pecas-acessorios/' + slug + '/';
+    const browse = entry + '_NoIndex_True?original_category_landing=true';
+    const fixture = (document, resultPage) => {
         const h = runnerFixture({ [department.url]: { categories: [], categoryFilterPresent: false },
             'https://lista.mercadolivre.com.br/eletrodomesticos/refrigeracao/pecas-acessorios/': {},
-            'https://www.mercadolivre.com.br/categorias': { categoryTree: [{ ...department, children: [] }] }, [entry]: document }, leaf);
+            'https://www.mercadolivre.com.br/categorias': { categoryTree: [{ ...department, children: [] }] },
+            [entry]: document, [browse]: resultPage }, leaf);
         h.runner.checkpoint.officialTaxonomy = { ancestry, children: { [leaf.key]: [] } };
         h.runner.discoverOfficialCategoryRoute = async () => null;
         return h;
@@ -1098,11 +1099,19 @@ async function refrigerationGasketsHaveAnEntryWhenTheDepartmentOmitsFilters() {
     const confirmed = fixture(listing);
     assert.deepEqual((await confirmed.runner.readCategory(leaf)).anuncios, listing.anuncios);
     assert.deepEqual(confirmed.visited, [entry]);
+    const fromLanding = fixture({ ...trends, listingUrl: browse }, listing);
+    assert.deepEqual((await fromLanding.runner.readCategory(leaf)).anuncios, listing.anuncios);
+    assert.deepEqual(fromLanding.visited, [entry, browse], 'Ver tudo opens the full list without consulting the department');
+    const blockedList = fixture({ ...trends, listingUrl: browse }, listing);
+    const browser = blockedList.runner.browser;
+    browser.getNavigationStatus = () => ({ url: browser.getURL(), statusCode: browser.getURL() === browse ? 403 : 200 });
+    await assert.rejects(blockedList.runner.readCategory(leaf), error => error.status === 403);
+    assert.deepEqual(blockedList.visited, [entry, browse], 'a denied full list never publishes carousel ads');
     const homonym = fixture({ ...listing, effectiveCategoryId: 'MLB191717', categoryContext: { key: 'MLB191717', baseUrl: entry } });
     homonym.runner.prepareOfficialNavigation();
     assert.equal(await homonym.runner.readKnownCategory(leaf.key), null, 'the same name in another branch is not this leaf');
     const otherBranch = fixture(listing);
-    otherBranch.runner.checkpoint.officialTaxonomy.ancestry = [department, node('MLB191717', 'Borrachas'), leaf];
+    otherBranch.runner.checkpoint.officialTaxonomy.ancestry = [department, node('MLB191717', leaf.nome), leaf];
     otherBranch.runner.prepareOfficialNavigation();
     assert.equal(await otherBranch.runner.readKnownCategory(leaf.key), null);
     assert.deepEqual(otherBranch.visited, [], 'only the complete published taxonomy path selects this entry');
@@ -1155,32 +1164,32 @@ async function heavyVehicleHeatersUseThePublishedEntryForTheSavedJob() {
 async function refrigerationGroupProvidesAnObservedChildRoute() {
     const root = node('MLB5726', 'Eletrodomésticos', 'https://www.mercadolivre.com.br/c/eletrodomesticos');
     const group = node('MLB438215', 'Peças e Acessórios');
-    const hinge = node('MLB271907', 'Dobradiças'), filter = node('MLB271905', 'Filtros');
+    const filter = node('MLB271905', 'Filtros'), other = node('MLB271907', 'Dobradiças');
     const groupUrl = 'https://lista.mercadolivre.com.br/eletrodomesticos/refrigeracao/pecas-acessorios/';
     // Only the group is in the published map. The child href comes from this fixture document.
     const childUrl = groupUrl + 'link-publicado-na-fixture/';
     const groupDocument = { categoryTrends: true, categoryContext: { key: group.key, baseUrl: groupUrl },
         categoryNavigationHub: { version: 1, url: groupUrl, canonical: groupUrl, heading: group.nome },
-        categories: [{ key: childUrl, nome: hinge.nome, url: childUrl }], anuncios: [{ id: 'group-carousel' }] };
-    const childDocument = { categoryDocumentIdentity: true, effectiveCategoryId: hinge.key,
-        categoryContext: { key: hinge.key, baseUrl: childUrl }, anuncios: [{ id: 'hinge-offer' }] };
+        categories: [{ key: childUrl, nome: filter.nome, url: childUrl }], anuncios: [{ id: 'group-carousel' }] };
+    const childDocument = { categoryDocumentIdentity: true, effectiveCategoryId: filter.key,
+        categoryContext: { key: filter.key, baseUrl: childUrl }, anuncios: [{ id: 'filter-offer' }] };
     function fixture(parent, child) {
         const h = runnerFixture({ [groupUrl]: parent, [childUrl]: child, [root.url]: {},
-            'https://www.mercadolivre.com.br/categorias': { categoryTree: [{ ...root, children: [] }] } }, hinge);
+            'https://www.mercadolivre.com.br/categorias': { categoryTree: [{ ...root, children: [] }] } }, filter);
         h.runner.checkpoint.scope.category = group;
         h.runner.checkpoint.officialTaxonomy = { ancestry: [root, node('MLB1576', 'Refrigeração'), group],
-            children: { [group.key]: [hinge, filter], [hinge.key]: [], [filter.key]: [] } };
+            children: { [group.key]: [filter, other], [filter.key]: [], [other.key]: [] } };
         h.runner.discoverOfficialCategoryRoute = async () => null;
         return h;
     }
     const good = fixture(groupDocument, childDocument);
-    assert.deepEqual((await good.runner.readCategory(hinge)).anuncios, childDocument.anuncios);
+    assert.deepEqual((await good.runner.readCategory(filter)).anuncios, childDocument.anuncios);
     assert.deepEqual(good.visited, [groupUrl, childUrl]);
     const wrongGroup = fixture({ ...groupDocument, categoryContext: { key: 'MLB1576', baseUrl: groupUrl } }, childDocument);
-    await assert.rejects(wrongGroup.runner.readCategory(hinge));
+    await assert.rejects(wrongGroup.runner.readCategory(filter));
     assert.equal(wrongGroup.visited.includes(childUrl), false);
-    const wrongChild = fixture(groupDocument, { ...childDocument, effectiveCategoryId: filter.key });
-    await assert.rejects(wrongChild.runner.readCategory(hinge));
+    const wrongChild = fixture(groupDocument, { ...childDocument, effectiveCategoryId: other.key });
+    await assert.rejects(wrongChild.runner.readCategory(filter));
     assert.equal(wrongChild.visited.includes(childUrl), true);
 }
 
@@ -1188,7 +1197,9 @@ async function refrigerationGroupProvidesAnObservedChildRoute() {
     await heavyVehicleHeatersUseThePublishedEntryForTheSavedJob();
     await refrigerationGroupProvidesAnObservedChildRoute();
     await observedListingCtaRequiresTheOfficialLeaf();
-    await refrigerationGasketsHaveAnEntryWhenTheDepartmentOmitsFilters();
+    await verifyPublishedRefrigerationLeaf(node('MLB271848', 'Borrachas'), 'borrachas');
+    await verifyPublishedRefrigerationLeaf(node('MLB455782', 'Capas para Freezers'), 'capas-freezers');
+    await verifyPublishedRefrigerationLeaf(node('MLB271907', 'Dobradiças'), 'dobradicas');
     await persistentCategoryRoutesRequireFreshDocuments();
     await rejectedGroupRouteSurvivesADeniedDepartment();
     await loadedDepartmentCanUseItsDirectoryGroup();

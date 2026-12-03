@@ -136,7 +136,7 @@
             const anuncios = finalizeListings(Array.from(items.values()), timestamp);
             const missing = anuncios.filter(item => item.rankable !== true).length;
             const resultReason = reason === 'complete' && missing > 0 ? 'avant_data_incomplete' : reason;
-            return { anuncios, incomplete: !['complete', 'international_offer'].includes(resultReason) || missing > 0,
+            return { anuncios, incomplete: !['complete', 'international_offer', 'international_seller'].includes(resultReason) || missing > 0,
                 authRequired: !!authRequired, reason: resultReason,
                 total: anuncios.length, com_dados_avant: anuncios.length - missing, incompletos: missing,
                 ...(international.size ? { internationalExcluded: international.size } : {}),
@@ -160,8 +160,9 @@
         // can keep moving the page bottom even after the Avant panel is ready.
         if (opts.detail) missingSince = now();
 
+        let checkSellerCountry = typeof opts.excludeSeller === 'function';
         while (waitForAvantData || now() < deadline || (waitForLoadingPanel && avantPanelLoading)) {
-            const snapshot = await execute(scripts.snapshotScript({ seller: opts.seller || {}, detail: !!opts.detail, expectedItem: opts.expectedItem }),
+            const snapshot = await execute(scripts.snapshotScript({ seller: opts.seller || {}, detail: !!opts.detail, expectedItem: opts.expectedItem, checkSellerCountry }),
                 waitForAvantData || waitForLoadingPanel && avantPanelLoading);
             if (!snapshot || typeof snapshot !== 'object') return observe(finish('invalid_page_result'));
             if (snapshot.authRequired || snapshot.avantAuthRequired) {
@@ -170,6 +171,14 @@
             }
             if (snapshot.url && initialUrl && pageKey(snapshot.url) !== initialUrl) return observe(finish('page_changed'));
             if (waitForAvantData && snapshot.avantDetailIdentityConflict) return observe(finish('offer_identity_mismatch'));
+            if (opts.excludeSeller?.(snapshot)) {
+                items.clear();
+                return observe(finish('international_seller'));
+            }
+            if (checkSellerCountry && snapshot.readyState === 'complete' && snapshot.sellerId) {
+                checkSellerCountry = false;
+                if (snapshot.sellerCountryEvidence) continue;
+            }
             // A PDP can contain an empty recommendations block. Only listing
             // pages may use that page-wide signal to finish before Avant loads.
             empty = !opts.detail && !!snapshot.empty;

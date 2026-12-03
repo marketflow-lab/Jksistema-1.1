@@ -36,6 +36,7 @@ const { OfficialCategoryNavigation, unsupportedCategoryAlias, CategoryNavigation
     departmentPermalink, exactDirectoryUrl } = require('./pesquisa-mercado-category-navigation');
 const { validCategoryRouteUrl, originalCategoryLandingBase } = require('./pesquisa-mercado-category-route-store');
 const { publishedCategoryListing } = require('./pesquisa-mercado-published-listings');
+const { confirmedSellerCountry } = require('./pesquisa-mercado-seller-country');
 const { discoverCategoryRouteResult } = require('./pesquisa-mercado-category-discovery');
 const { scopeCategoryItems, validateCategoryItemScope, categoryItemScopeUrlAllowed } = require('./pesquisa-mercado-category-item-scope');
 const CATEGORY_FAILURES = Object.freeze({
@@ -393,6 +394,22 @@ function sellerFromPage(page) {
         seller_name_source: 'perfil' } : null;
 }
 
+function internationalSellerId(checkpoint, seller, page) {
+    if (!seller || seller.seller_identity_conflict || page?.seller_identity_conflict) return '';
+    const identity = sellerIdentity(seller);
+    const keyId = /^id:(\d+)$/.exec(seller.key || seller.seller_key || '')?.[1];
+    const id = identity.id || keyId;
+    if (!id || identity.conflict || keyId && id !== keyId || page && conflictingSeller(seller, page)) return '';
+    const countries = checkpoint?.confirmedInternationalSellerCountries;
+    const observed = confirmedSellerCountry(id, page?.sellerCountryEvidence);
+    if (observed && countries) {
+        if (observed === 'BR') delete countries[id];
+        else countries[id] = observed;
+    }
+    const country = observed || confirmedSellerCountry(id, { sellerId: id, countryId: countries?.[id] });
+    return country && country !== 'BR' ? id : '';
+}
+
 const PROGRESS_PHASES = new Set(['preparing', 'categories', 'discovery', 'seller', 'collecting',
     'pagination', 'finalizing', 'completed', 'completed_partial', 'paused', 'cancelled', 'waiting_login', 'failed']);
 
@@ -451,12 +468,21 @@ function initialCheckpoint(saved) {
     const checkpoint = {
         version: 1, phase: 'categories', categories: [], categoryIndex: 0,
         currentCategory: null, page: null, categorySeenPages: [], seenSeedIds: [],
-        seenSellerKeys: [], internationalSellerKeys: [], incompleteCategories: [], discoveryInitialized: false,
+        seenSellerKeys: [], incompleteCategories: [], discoveryInitialized: false,
         ...clone(saved || {})
     };
     checkpoint.progress = progressState(checkpoint.progress);
     checkpoint.incompleteCategories = normalizedIncompleteCategories(checkpoint);
-    if (!Array.isArray(checkpoint.internationalSellerKeys)) checkpoint.internationalSellerKeys = [];
+    // This legacy list was inferred from shipping on individual offers.
+    delete checkpoint.internationalSellerKeys;
+    const countries = checkpoint.confirmedInternationalSellerCountries;
+    checkpoint.confirmedInternationalSellerCountries = {};
+    if (countries && typeof countries === 'object' && !Array.isArray(countries)) {
+        for (const [sellerId, countryId] of Object.entries(countries)) {
+            const country = confirmedSellerCountry(sellerId, { sellerId, countryId });
+            if (country && country !== 'BR') checkpoint.confirmedInternationalSellerCountries[sellerId] = country;
+        }
+    }
     if (!Array.isArray(checkpoint.countedCategoryKeys)) checkpoint.countedCategoryKeys = checkpoint.categories.slice(0, checkpoint.categoryIndex).map(item => item.key);
     if (!checkpoint.progress.warning) {
         const previous = Array.isArray(checkpoint.incompleteCategories) ? checkpoint.incompleteCategories.at(-1) : null;
@@ -681,7 +707,6 @@ class PesquisaMercadoRunner {
         validateCheckpointTaxonomy(this.checkpoint);
         this.seenSeeds = new Set(this.checkpoint.seenSeedIds);
         this.seenSellers = new Set(this.checkpoint.seenSellerKeys);
-        this.internationalSellers = new Set(this.checkpoint.internationalSellerKeys);
         this.stopStatus = '';
         this.salesRecoveryFinished = false;
         this.salesRecoveryDeferred = false;
@@ -771,8 +796,8 @@ class PesquisaMercadoRunner {
         return true;
     }
 
-    async readSellerName(seller, signal) {
-        if (!sameSeller(seller, seller)) return null;
+    async readSellerName(seller, signal, checkpoint) {
+        if (!sameSeller(seller, seller) || internationalSellerId(checkpoint, seller)) return null;
         const profile = canonicalUrl(seller.perfilUrl) || (/^\d+$/.test(String(seller.id || ''))
             ? `https://lista.mercadolivre.com.br/_CustId_${seller.id}` : '');
         if (!profile) return null;
@@ -799,6 +824,7 @@ class PesquisaMercadoRunner {
             if (page.readyState === 'loading' || typeof this.browser.isLoading === 'function' && this.browser.isLoading()) continue;
             // Discard a previous document still visible during navigation.
             if (page.url && canonicalUrl(page.url) !== canonicalUrl(this.browser.getURL())) continue;
+            if (internationalSellerId(checkpoint, seller, page)) return null;
             const found = candidate(page);
             if (found) return found;
             if (sameSeller(seller, page) && allowedUrl(page.allAdsUrl) && canonicalUrl(page.allAdsUrl) !== target) {
@@ -874,7 +900,7 @@ class PesquisaMercadoRunner {
                 signal.addEventListener('abort', abort, { once: true });
                 const sellerTimer = setTimeout(() => { controller.abort(); if (typeof this.browser.stop === 'function') this.browser.stop(); }, this.namesSellerTimeoutMs);
                 try {
-                    const update = await this.readSellerName(seller, controller.signal);
+                    const update = await this.readSellerName(seller, controller.signal, authorized.job.checkpoint);
                     if (update && !signal.aborted) updates.push(update);
                     if (updates.length === 100) await flush();
                 } catch (error) {
@@ -1991,7 +2017,7 @@ class PesquisaMercadoRunner {
         return this.detailBrowsers.slice(0, count);
     }
 
-    async collectSellerDetail(seller, items, index, browser, signal, retryAt, onLoadingChange) {
+    async collectSellerDetail(seller, items, index, browser, signal, retryAt, onLoadingChange, excludeSeller) {
         this.check(signal);
         const item = items[index];
         const detailUrl = canonicalUrl(item.url);
@@ -2077,7 +2103,7 @@ class PesquisaMercadoRunner {
                             browser, signal: controller.signal, url: detailUrl,
                             expectedItem: { id: item.id || '', url: item.url },
                             seller: { ...seller, sellerId: seller.id, vendedor: seller.nome },
-                            waitForLoadingPanel: true, waitForAvantData: true, excludeInternational: true,
+                            waitForLoadingPanel: true, waitForAvantData: true, excludeInternational: true, excludeSeller,
                             timeoutMs: this.detailTimeoutMs, missingWaitMs: Math.min(15000, this.detailTimeoutMs), wait: this.wait,
                             onNavigationStart: () => {
                                 if (!alive()) return;
@@ -2101,7 +2127,7 @@ class PesquisaMercadoRunner {
                             },
                             onPartial: capture
                         });
-                        if (observed?.reason === 'international_offer') return observed;
+                        if (observed?.reason === 'international_offer' || observed?.reason === 'international_seller') return observed;
                         const noConfirmation = observed?.avantDataLoaded === false
                             || requiresAvantData && (observed?.avantDataLoaded !== true || !observed.anuncios?.some(matchesItem));
                         if (noConfirmation && !observed?.authRequired && !observed?.avantAuthRequired
@@ -2288,6 +2314,12 @@ class PesquisaMercadoRunner {
         const abort = () => controller.abort();
         this.controller.signal.addEventListener('abort', abort, { once: true });
         let cursor = 0, finished = 0, firstError;
+        const excludeSeller = page => {
+            if (controller.signal.aborted || !internationalSellerId(this.checkpoint, seller, page)) return false;
+            controller.abort();
+            this.stopBrowsers();
+            return true;
+        };
         try {
             const browsers = await this.detailBrowserPool(pending.length, controller.signal);
             const progress = () => {
@@ -2325,7 +2357,7 @@ class PesquisaMercadoRunner {
                         }
                         try {
                             blockedReason = await this.collectSellerDetail(seller, items, index, browser, controller.signal,
-                                detail.retryAt, observe);
+                                detail.retryAt, observe, excludeSeller);
                             break;
                         } catch (error) {
                             if (error.code !== AVANT_DETAIL_UNCONFIRMED) throw error;
@@ -2395,6 +2427,8 @@ class PesquisaMercadoRunner {
                 this.detailConsultations = consultations;
                 progress();
                 await Promise.all(batch.map((index, slot) => work(browsers[slot], index, consultations[slot])));
+                this.check();
+                if (internationalSellerId(this.checkpoint, seller)) return false;
                 if (firstError) throw firstError;
                 this.check(controller.signal);
                 cursor += batch.length;
@@ -2409,6 +2443,7 @@ class PesquisaMercadoRunner {
     }
 
     async complementSellerListings(seller, result, allAdsUrl, discoverySeed = null, legacySellerOnly = false) {
+        if (internationalSellerId(this.checkpoint, seller)) return null;
         if (typeof this.collector.collectDetail !== 'function' || typeof this.collector.isComplete !== 'function') return result;
         const saved = this.checkpoint.sellerCollection;
         const collection = saved && saved.sellerKey === seller.key && saved.url === allAdsUrl
@@ -2458,6 +2493,7 @@ class PesquisaMercadoRunner {
                 await this.save();
             }
             navigated = await this.collectDetailRound(seller, collection, legacySellerOnly) || navigated;
+            if (internationalSellerId(this.checkpoint, seller)) return null;
             if (legacySellerOnly || collection.detailRound >= this.detailRetryDelaysMs.length
                 || !items.some(item => this.canConsultDetail(seller, item, false))) break;
             // An empty successful response also needs a fresh consultation. Save
@@ -2470,7 +2506,10 @@ class PesquisaMercadoRunner {
             await this.save();
         }
         this.check();
-        if (navigated) await this.read(allAdsUrl, 'first-page');
+        if (navigated) {
+            const listing = await this.read(allAdsUrl, 'first-page');
+            if (internationalSellerId(this.checkpoint, seller, listing)) return null;
+        }
         const eligible = items.filter(item => item.internationalOffer !== true);
         const internationalExcluded = (collection.result.internationalExcluded || 0) + items.length - eligible.length;
         const missing = eligible.filter(item => !this.areAvantMetricsComplete(item)).length;
@@ -2531,8 +2570,12 @@ class PesquisaMercadoRunner {
             const legacySellerOnly = done.has(key);
             // Publication can be interrupted after the final consultation is checkpointed.
             const republish = this.checkpoint.sellerCollection?.sellerKey === key;
-            if (!key || this.internationalSellers.has(key) || legacySellerOnly && !legacySellers.has(key) && !republish) continue;
+            if (!key || legacySellerOnly && !legacySellers.has(key) && !republish) continue;
             const seller = { ...previous, key, nome: cleanSellerName(previous.nome || previous.vendedor, previous.id) };
+            if (internationalSellerId(this.checkpoint, seller)) {
+                if (republish) delete this.checkpoint.sellerCollection;
+                continue;
+            }
             this.setProgress('collecting', `Recuperando vendas e medias pendentes de ${seller.nome || seller.id || 'vendedor'}...`);
             try {
                 // Read the complete saved seller list; a refreshed first page can
@@ -2574,16 +2617,24 @@ class PesquisaMercadoRunner {
                 const profile = await this.read(perfilUrl, 'seller');
                 const confirmed = sellerFromPage(profile);
                 if (!confirmed || !sameSeller(seller, confirmed)) throw new Error('O perfil salvo retornou outro vendedor.');
+                if (internationalSellerId(this.checkpoint, confirmed, profile)) {
+                    if (republish) delete this.checkpoint.sellerCollection;
+                    continue;
+                }
                 const allAdsUrl = canonicalUrl(profile.allAdsUrl);
                 if (!allAdsUrl) throw new Error('Primeira pagina do vendedor salvo indisponivel.');
-                await this.read(allAdsUrl, 'first-page');
+                const listing = await this.read(allAdsUrl, 'first-page');
+                if (internationalSellerId(this.checkpoint, seller, listing)) {
+                    if (republish) delete this.checkpoint.sellerCollection;
+                    continue;
+                }
                 const result = await this.complementSellerListings(seller, {
                     anuncios, reason: 'avant_data_incomplete', incomplete: true, primeira_pagina: true
                 }, allAdsUrl, null, legacySellerOnly);
                 this.check();
-                await this.publishSeller(seller, result, true);
+                if (result) await this.publishSeller(seller, result, true);
                 delete this.checkpoint.sellerCollection;
-                if (result.incomplete) this.checkpoint.salesRecoveryPending = true;
+                if (result?.incomplete) this.checkpoint.salesRecoveryPending = true;
             } catch (error) {
                 this.check();
                 if (error.code === AVANT_DETAIL_UNCONFIRMED || isResearchNavigationPause(error) || error.waitingLogin
@@ -2644,7 +2695,7 @@ class PesquisaMercadoRunner {
         return found;
     }
 
-    recordConsultedSeed(seed, key, sellerKey = '', international = false) {
+    recordConsultedSeed(seed, key, sellerKey = '', international = '') {
         if (!this.seenSeeds.has(key)) {
             this.checkpoint.seenSeedIds.push(key);
             this.seenSeeds.add(key);
@@ -2653,10 +2704,13 @@ class PesquisaMercadoRunner {
             category_key: this.checkpoint.currentCategory.key, seller_key: sellerKey, status: 'consulted' };
         this.checkpoint.phase = 'discovery';
         if (international) {
-            if (this.checkpoint.sellerCollection?.seedKey === key) delete this.checkpoint.sellerCollection;
-            if (this.checkpoint.preservedSellerCollection?.collection?.seedKey === key) delete this.checkpoint.preservedSellerCollection;
+            const excluded = collection => collection && (collection.seedKey === key
+                || international === 'seller' && sellerKey && collection.sellerKey === sellerKey);
+            if (excluded(this.checkpoint.sellerCollection)) delete this.checkpoint.sellerCollection;
+            if (excluded(this.checkpoint.preservedSellerCollection?.collection)) delete this.checkpoint.preservedSellerCollection;
         }
-        const message = international ? 'Oferta de compra internacional ignorada. ' : '';
+        const message = international === 'seller' ? 'Vendedor internacional confirmado e ignorado. '
+            : international === 'offer' ? 'Oferta de compra internacional ignorada. ' : '';
         this.setProgress('discovery', `${message}Descobrindo outros vendedores em ${this.checkpoint.currentCategory.nome}...`);
     }
 
@@ -2664,7 +2718,14 @@ class PesquisaMercadoRunner {
         const key = String(retryFailed ? seed.key || seed.id || canonicalUrl(seed.url) : seed.id || canonicalUrl(seed.url));
         if (!key || !retryFailed && this.seenSeeds.has(key)) return;
         if (seed.internationalOffer === true) {
-            this.recordConsultedSeed(seed, key, '', true);
+            this.recordConsultedSeed(seed, key, '', 'offer');
+            return;
+        }
+        const knownForeign = seed.catalogo !== true && internationalSellerId(this.checkpoint, {
+            seller_id: seed.seller_id, seller_perfil_url: seed.seller_perfil_url, seller_identity_conflict: seed.seller_identity_conflict
+        });
+        if (knownForeign) {
+            this.recordConsultedSeed(seed, key, 'id:' + knownForeign, 'seller');
             return;
         }
         const history = await this.api('GET', `${ROOT}/${encodeURIComponent(this.job.id)}/descoberta?seed_key=${encodeURIComponent(key)}${retryFailed ? '&include_status=true' : ''}`);
@@ -2672,22 +2733,15 @@ class PesquisaMercadoRunner {
         this.setProgress('discovery', `Consultando anuncio${seed.id ? ' ' + seed.id : ''} para identificar o vendedor...`);
         const page = await this.read(seed.url, 'item');
         let seller = sellerFromPage(page);
+        if (internationalSellerId(this.checkpoint, seller, page)) {
+            this.recordConsultedSeed(seed, key, seller.key, 'seller');
+            return;
+        }
         if (page.internationalOffer === true) {
-            // Only a direct, matching offer can establish the seller's origin.
-            if (seller && seed.id && (page.anuncios || []).some(item => item.id === seed.id
-                && item.internationalOffer === true && item.catalogo !== true && sameSeller(seller, item))
-                && !this.internationalSellers.has(seller.key)) {
-                this.internationalSellers.add(seller.key);
-                this.checkpoint.internationalSellerKeys.push(seller.key);
-            }
-            this.recordConsultedSeed(seed, key, seller?.key, true);
+            this.recordConsultedSeed(seed, key, seller?.key, 'offer');
             return;
         }
         if (!seller) throw new Error('Nao foi possivel confirmar o perfil do vendedor deste anuncio.');
-        if (this.internationalSellers.has(seller.key)) {
-            this.recordConsultedSeed(seed, key, seller.key, true);
-            return;
-        }
         const discoveredKey = seller.key;
         if (!(await this.sellerPublished(seller.key))) {
             this.setProgress('seller', `Consultando a primeira pagina de ${seller.nome || seller.id || 'vendedor'}...`);
@@ -2701,6 +2755,10 @@ class PesquisaMercadoRunner {
                 throw new Error('O perfil retornou um vendedor diferente do anuncio consultado.');
             }
             if (confirmed && sameSeller(seller, confirmed)) seller = { ...seller, ...confirmed, key: seller.key, id: confirmed.id || seller.id, nome: confirmed.nome || seller.nome };
+            if (internationalSellerId(this.checkpoint, seller, profile)) {
+                this.recordConsultedSeed(seed, key, seller.key, 'seller');
+                return;
+            }
             const allAdsUrl = canonicalUrl(profile.allAdsUrl || page.allAdsUrl);
             if (!allAdsUrl) throw new Error('A opcao ver todos os anuncios deste vendedor nao foi encontrada.');
             const allAdsPage = await this.read(allAdsUrl, 'first-page');
@@ -2712,8 +2770,8 @@ class PesquisaMercadoRunner {
             if (listingSeller && sameSeller(seller, listingSeller)) seller = { ...seller, ...listingSeller, key: listingSeller.id ? listingSeller.key : seller.key, id: listingSeller.id || seller.id,
                 nome: seller.seller_name_kind === 'store_brand' && seller.nome ? seller.nome : listingSeller.nome || seller.nome,
                 seller_name_kind: seller.seller_name_kind === 'store_brand' && seller.nome ? 'store_brand' : listingSeller.seller_name_kind };
-            if (this.internationalSellers.has(seller.key)) {
-                this.recordConsultedSeed(seed, key, seller.key, true);
+            if (internationalSellerId(this.checkpoint, seller, allAdsPage)) {
+                this.recordConsultedSeed(seed, key, seller.key, 'seller');
                 return;
             }
             if (!(await this.sellerPublished(seller.key))) {
@@ -2730,6 +2788,7 @@ class PesquisaMercadoRunner {
                         browser: this.browser, signal: this.controller.signal, seller: {
                             ...seller, sellerId: seller.id, vendedor: seller.nome
                         }, wait: this.wait, excludeInternational: true,
+                        excludeSeller: snapshot => !!internationalSellerId(this.checkpoint, seller, snapshot),
                         onProgress: progress => {
                             if (this.stopStatus) return;
                             const total = Number(progress.coletados || progress.total || 0);
@@ -2743,6 +2802,10 @@ class PesquisaMercadoRunner {
                 this.check();
                 const complete = await this.complementSellerListings(seller, result, allAdsUrl, seed);
                 this.check();
+                if (!complete) {
+                    this.recordConsultedSeed(seed, key, seller.key, 'seller');
+                    return;
+                }
                 await this.publishSeller(seller, complete);
                 delete this.checkpoint.sellerCollection;
                 if (restore) delete this.checkpoint.preservedSellerCollection;

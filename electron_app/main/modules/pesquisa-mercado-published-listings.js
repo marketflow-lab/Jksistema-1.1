@@ -12,6 +12,7 @@ const listingPaths = new Map([
     ['MLB5726/MLB1576/MLB438215', '/eletrodomesticos/refrigeracao/pecas-acessorios/'],
     ['MLB5726/MLB1576/MLB438215/MLB271848', '/eletrodomesticos/refrigeracao/pecas-acessorios/borrachas/'],
     ['MLB5726/MLB1576/MLB438215/MLB455782', '/eletrodomesticos/refrigeracao/pecas-acessorios/capas-freezers/'],
+    ['MLB5726/MLB1576/MLB438215/MLB271907', '/eletrodomesticos/refrigeracao/pecas-acessorios/dobradicas/'],
     ['MLB5672', '/acessorios-veiculos/'],
     ['MLB5672/MLB438364/MLB412365/MLB456396', '/acessorios-caminhoes-interior-aquecedores/'],
     ['MLB1368', '/arte-papelaria-armarinho/'],

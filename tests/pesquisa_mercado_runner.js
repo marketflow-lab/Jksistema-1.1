@@ -140,18 +140,20 @@ async function internationalSeedsDoNotExcludeUnprovenSellers() {
     const domestic = offer(7, local, { titulo: 'Produto importado com garantia internacional' });
     const wrongOffer = offer(8, local);
     const filteredStore = offer(9, allInternational);
-    const seeds = [card, direct, anotherForeign, catalog, conflict, wrongOffer, domestic, filteredStore];
+    const crossBorder = offer(10, local);
+    const seeds = [card, direct, anotherForeign, catalog, conflict, wrongOffer, crossBorder, domestic, filteredStore];
     const internationalPage = (owner, ad) => ({ ...owner, internationalOffer: true,
         anuncios: [{ ...ad, internationalOffer: true }] });
     const pages = {
         [base + '/']: { categories: [{ key: 'a', nome: 'A', url: base + '/a' }] },
         [base + '/a']: { anuncios: seeds },
-        [direct.url]: internationalPage(foreign, direct),
+        [direct.url]: { ...foreign, sellerCountryEvidence: { sellerId: '222', countryId: 'CN' }, anuncios: [direct] },
         [anotherForeign.url]: { ...foreign, anuncios: [anotherForeign] },
         [catalog.url]: internationalPage(local, catalog),
         [conflict.url]: internationalPage(local, { ...conflict, seller_id: '222', seller_perfil_url: foreign.perfilUrl }),
         [wrongOffer.url]: internationalPage(local, recommended),
-        [domestic.url]: { ...local, anuncios: [domestic, recommended] },
+        [crossBorder.url]: internationalPage(local, crossBorder),
+        [domestic.url]: { ...local, sellerCountryEvidence: { sellerId: '111', countryId: 'BR' }, anuncios: [domestic, recommended] },
         [filteredStore.url]: { ...allInternational, anuncios: [filteredStore] },
         [allInternational.perfilUrl]: allInternational, [allInternational.allAdsUrl]: allInternational,
         [local.perfilUrl]: local, [local.allAdsUrl]: local,
@@ -165,18 +167,114 @@ async function internationalSeedsDoNotExcludeUnprovenSellers() {
         }
         return { anuncios: [{ ...domestic, vendas: 25, media_mensal: 5, rankable: true }], reason: 'complete' };
     });
-    await h.runner.start(); await h.runner.task;
+    h.restoreCheckpoint({ ...h.saved(), status: 'paused', checkpoint: {
+        categories: [{ key: 'a', nome: 'A', url: base + '/a' }], categoryIndex: 0, discoveryInitialized: true,
+        internationalSellerKeys: ['id:111']
+    } });
+    await h.runner.resume(h.saved().id); await h.runner.task;
     assert(!h.visited.includes(card.url), 'the native badge on a result card skips opening that offer');
-    assert(!h.visited.includes(foreign.perfilUrl), 'a direct offer proves this seller even for a later unmarked seed');
+    assert(!h.visited.includes(foreign.perfilUrl), 'confirmed account country excludes even an unmarked offer');
     assert([catalog, conflict, wrongOffer].every(seed => h.visited.includes(seed.url)));
-    assert(h.visited.includes(domestic.url) && h.visited.indexOf(domestic.url) < h.visited.indexOf(local.perfilUrl),
-        'neither catalog nor conflicting seller evidence triggers a seller visit or blocks the next domestic seed');
+    assert(h.visited.includes(crossBorder.url) && h.visited.includes(domestic.url) && h.visited.indexOf(domestic.url) < h.visited.indexOf(local.perfilUrl),
+        'a matching direct international offer and a legacy shipping-based flag do not block a later domestic offer');
     assert.deepEqual(firstPages, [['111', true], ['333', true]], 'each remaining store gets one filtered inventory collection');
     assert.deepEqual([...h.vendors.keys()], ['id:111'], 'excluding the entire inventory does not publish an empty seller');
     assert.deepEqual(h.vendors.get('id:111').anuncios.map(item => item.id), [domestic.id]);
     assert(seeds.every(seed => h.discovery.get(seed.id)?.status === 'consulted'), 'excluded seeds are resolved');
     assert.equal(h.saved().status, 'completed');
     assert.deepEqual(h.saved().checkpoint.incompleteCategories, []);
+    assert.deepEqual(h.saved().checkpoint.confirmedInternationalSellerCountries, { '222': 'CN' });
+    assert.equal(h.saved().checkpoint.internationalSellerKeys, undefined);
+
+    const nextOffer = offer(11, foreign);
+    const reopened = harness({ [base + '/a']: { anuncios: [nextOffer] } });
+    reopened.restoreCheckpoint({ ...h.saved(), status: 'paused', checkpoint: {
+        ...h.saved().checkpoint, categoryIndex: 0, currentCategory: null, page: null
+    } });
+    await reopened.runner.resume(h.saved().id); await reopened.runner.task;
+    assert.equal(reopened.saved().status, 'completed');
+    assert.equal(reopened.discovery.get(nextOffer.id)?.status, 'consulted');
+    assert(!reopened.visited.includes(nextOffer.url), 'the saved, confirmed seller ID resolves its next direct card without analysis');
+}
+
+async function confirmedForeignCountryRequiresTheSameSellerAtEachStep() {
+    const profileForeign = seller('555'), inventoryForeign = seller('666'), unknown = seller('777');
+    const offer = owner => salesListing('MLB1000001' + owner.sellerId, { seller_id: owner.sellerId });
+    const doc = owner => ({ ...owner, anuncios: [offer(owner)] });
+    const page = { key: 'a', nome: 'A', url: base + '/a' };
+    const h = harness({
+        [base + '/']: { categories: [page] }, [page.url]: { anuncios: [profileForeign, inventoryForeign, unknown].map(offer) },
+        [offer(profileForeign).url]: doc(profileForeign),
+        [profileForeign.perfilUrl]: { ...profileForeign, sellerCountryEvidence: { sellerId: '555', countryId: 'US' } },
+        [offer(inventoryForeign).url]: doc(inventoryForeign), [inventoryForeign.perfilUrl]: inventoryForeign,
+        [inventoryForeign.allAdsUrl]: { ...inventoryForeign, sellerCountryEvidence: { sellerId: '666', countryId: 'MX' } },
+        [offer(unknown).url]: { ...doc(unknown), sellerCountryEvidence: { sellerId: '555', countryId: 'US' } },
+        [unknown.perfilUrl]: { ...unknown, sellerCountryEvidence: { sellerId: '777', countryId: 'ZZ' } },
+        [unknown.allAdsUrl]: unknown
+    }, async ({ seller: owner }) => {
+        assert.equal(owner.id, '777', 'only the unconfirmed store reaches the analysis of its offers');
+        return { anuncios: [offer(unknown)], reason: 'complete' };
+    });
+    await h.runner.start(); await h.runner.task;
+    assert.equal(h.saved().status, 'completed');
+    assert(!h.visited.includes(profileForeign.allAdsUrl), 'the profile proves the seller country before inventory navigation');
+    assert(h.visited.includes(inventoryForeign.allAdsUrl));
+    assert.deepEqual([...h.vendors.keys()], ['id:777']);
+    assert.deepEqual(h.saved().checkpoint.confirmedInternationalSellerCountries, { '555': 'US', '666': 'MX' });
+}
+
+async function confirmedForeignSellerInDetailStopsOnlyItsOwnWork() {
+    const domestic = seller('222'), evidence = { sellerId: '111', countryId: 'CN' };
+    const ids = Array.from({ length: 9 }, (_, i) => 'MLB' + (1000001810 + i));
+    const domesticOffer = salesListing('MLB1000001820', { seller_id: '222', seller_perfil_url: domestic.perfilUrl,
+        vendas: 40, media_mensal: 5, rankable: true });
+    const pages = { ...avantFlowPages(), [base + '/a']: { anuncios: [
+        { id: 'seed-a', url: base + '/product-a' }, { id: 'seed-b', url: base + '/product-b' }
+    ] }, [base + '/product-b']: domestic, [domestic.perfilUrl]: domestic, [domestic.allAdsUrl]: domestic };
+    const h = harness(pages, async ({ seller: owner }) => owner.id === '111'
+        ? { anuncios: ids.map(id => salesListing(id)), reason: 'avant_data_incomplete', incomplete: true }
+        : { anuncios: [domesticOffer], reason: 'complete' });
+    parallelDetailBrowsers(h);
+    const started = [], gate = Promise.withResolvers();
+    withDetailCollector(h, async options => {
+        await beginObservedDetail(options);
+        if (options.seller.id === '222') return { anuncios: [domesticOffer], reason: 'complete' };
+        started.push(options.expectedItem.id);
+        await gate.promise;
+        if (options.expectedItem.id !== ids[0]) return waitForDetailAbort(options.signal);
+        assert(options.excludeSeller({ sellerId: '111', sellerCountryEvidence: evidence }));
+        return { anuncios: [], reason: 'international_seller' };
+    });
+    await h.runner.start();
+    try {
+        await untilDetail(() => started.length === 8);
+    } finally {
+        gate.resolve();
+        await h.runner.task;
+    }
+    assert.deepEqual(started.sort(), ids.slice(0, 8), 'the next batch of the confirmed foreign seller never starts');
+    assert.equal(h.saved().status, 'completed');
+    assert.deepEqual(h.saved().checkpoint.confirmedInternationalSellerCountries, { '111': 'CN' });
+    assert(!h.saved().checkpoint.sellerCollection);
+    assert.deepEqual([...h.vendors.keys()], ['id:222']);
+    assert.deepEqual(h.vendors.get('id:222').anuncios.map(ad => ad.id), [domesticOffer.id]);
+    assert.equal(h.discovery.get('seed-a')?.status, 'consulted');
+
+    const history = harness(avantFlowPages());
+    const previous = { ...seller('111'), id: '111', seller_key: 'id:111', pending: 1 };
+    const historicOffer = salesListing(ids[0]);
+    historicResearch(history, [previous], new Map([['id:111', [historicOffer]]]));
+    withDetailCollector(history, async options => {
+        await beginObservedDetail(options);
+        assert(options.excludeSeller({ sellerId: '111', sellerCountryEvidence: evidence }));
+        return { anuncios: [], reason: 'international_seller' };
+    });
+    await history.runner.resume('run-1'); await history.runner.task;
+    assert.equal(history.saved().status, 'completed');
+    assert.deepEqual(history.saved().checkpoint.confirmedInternationalSellerCountries, { '111': 'CN' });
+    assert(!history.saved().checkpoint.sellerCollection);
+    assert(!history.calls.some(call => call.method === 'PUT'), 'confirmation during recovery preserves the historic publication');
+    assert.deepEqual(history.vendors.get('id:111').anuncios, [historicOffer]);
 }
 
 async function pauseAndResume() {
@@ -2655,7 +2753,7 @@ async function refrigerationRecoveryContinuesAfterMissingDepartmentFilters() {
     const department = category('MLB5726', 'Eletrodomésticos', base + '/c/eletrodomesticos');
     const refrigeration = category('MLB1576', 'Refrigeração'), scope = category('MLB438215', 'Peças e Acessórios');
     const gaskets = category('MLB271848', 'Borrachas'), covers = category('MLB455782', 'Capas para Freezers');
-    const hinges = category('MLB271907', 'Dobradiças'), leaves = [gaskets, covers, hinges];
+    const filters = category('MLB271905', 'Filtros'), leaves = [gaskets, covers, filters];
     const refrigerationUrl = 'https://lista.mercadolivre.com.br/eletrodomesticos/refrigeracao/';
     const scopeUrl = refrigerationUrl + 'pecas-acessorios/', gasketUrl = scopeUrl + 'borrachas/', coverUrl = scopeUrl + 'capas-freezers/';
     const coverSeed = { id: 'MLB1000000301', url: base + '/product-freezer-cover' };
@@ -2680,7 +2778,7 @@ async function refrigerationRecoveryContinuesAfterMissingDepartmentFilters() {
         checkpoint: { scope: { category: scope }, categories: [scope, ...leaves], categoryIndex: 1, currentCategory: gaskets,
             discoveryInitialized: true, countedCategoryKeys: [scope.key], salesCollectionVersion: 2,
             officialTaxonomy: { updatedAt: '2026-12-02T13:03:33Z', ancestry: [department, refrigeration, scope],
-                children: { [scope.key]: leaves, [gaskets.key]: [], [covers.key]: [], [hinges.key]: [] } },
+                children: { [scope.key]: leaves, [gaskets.key]: [], [covers.key]: [], [filters.key]: [] } },
             incompleteCategories: [{ ...gaskets, code: 'category_filters_unavailable', dependency_key: department.key,
                 stage: 'navigation', discovery_outcome: 'unconfirmed' }],
             recovery: { version: 1, generation: 3, categoryKeys: [gaskets.key], index: 0, started: true } } });
@@ -2689,7 +2787,7 @@ async function refrigerationRecoveryContinuesAfterMissingDepartmentFilters() {
     assert.equal(first.status, 'completed_partial', 'a missing department filter cannot prevent an independent sibling listing');
     assert.equal(first.checkpoint.recovery.index, 1);
     assert.equal(first.checkpoint.categoryIndex, 4);
-    assert.deepEqual(first.checkpoint.incompleteCategories.map(item => item.key), [gaskets.key, hinges.key]);
+    assert.deepEqual(first.checkpoint.incompleteCategories.map(item => item.key), [gaskets.key, filters.key]);
     assert.equal(first.counters.pages, 1);
     assert.equal(first.counters.sellers, 1);
     assert.equal(first.counters.ads, 1);
@@ -2697,11 +2795,11 @@ async function refrigerationRecoveryContinuesAfterMissingDepartmentFilters() {
     assert.equal(h.visited.filter(url => url === department.url).length, 1, 'two leaves share the same missing link to Refrigeração in this attempt');
 
     pages[gasketUrl] = listing(gaskets, gasketUrl, []);
-    const hingeUrl = scopeUrl + 'dobradicas/', groupListing = scopeUrl + '*_NoIndex_True';
+    const filterUrl = scopeUrl + 'filtros/', groupListing = scopeUrl + '*_NoIndex_True';
     pages[department.url].categories = [{ ...refrigeration, url: refrigerationUrl }];
     pages[refrigerationUrl] = { readyState: 'complete', categories: [{ ...scope, url: groupListing }] };
-    pages[groupListing] = { ...listing(scope, groupListing, []), categories: [{ ...hinges, url: hingeUrl }] };
-    pages[hingeUrl] = listing(hinges, hingeUrl, []);
+    pages[groupListing] = { ...listing(scope, groupListing, []), categories: [{ ...filters, url: filterUrl }] };
+    pages[filterUrl] = listing(filters, filterUrl, []);
     await h.runner.recoverIncomplete('run-1', first.revision); await h.runner.task;
     const last = h.saved();
     assert.equal(last.status, 'completed', 'a new recovery reads the department again and can confirm the remaining categories');
@@ -3969,6 +4067,8 @@ async function manualChromeOpenPausesWithoutLosingScope() {
 
 (async () => {
     await internationalSeedsDoNotExcludeUnprovenSellers();
+    await confirmedForeignCountryRequiresTheSameSellerAtEachStep();
+    await confirmedForeignSellerInDetailStopsOnlyItsOwnWork();
     await internationalDetailKeepsOtherOffersAndTheResumeCursor();
     await nextDetailBatchWaitsForEveryOpenPanel();
     await automaticDetailRetryKeepsTheOtherOffersOpen();
