@@ -657,7 +657,8 @@ async function testDetailBrowserMethodsWhileAvantLoads() {
 async function testStableCatalogDetailDoesNotScheduleThreeVisits() {
     const { PesquisaMercadoRunner } = require('../electron_app/main/modules/pesquisa-mercado-runner');
     const fixture = detailGeometryBrowser({ height: 'oscillating', atBottom: false, catalogue: true,
-        item: { avant_metrics_version: 3, data_criacao: 'mar/2024 (aprox.)', media_mensal_rotulo: 'vendas mensais' } });
+        item: { avant_metrics_version: 3, data_criacao: 'mar/2024 (aprox.)',
+            dataCriacaoFonte: 'avantpro_dom_estruturado', media_mensal_rotulo: 'vendas mensais' } });
     const seller = { key: 'id:123456', id: '123456', nome: 'Fixture Seller',
         perfilUrl: 'https://www.mercadolivre.com.br/perfil/FIXTURE' };
     const waits = [];
@@ -679,8 +680,8 @@ async function testStableCatalogDetailDoesNotScheduleThreeVisits() {
     assert.equal(fixture.browser.counts.navigations, 1, 'the real collector supplies a final catalog result after one individual visit');
     assert(!waits.includes(5000) && !waits.includes(15000), 'a final structural proof failure does not enter retry backoff');
     assert.equal(result.reason, 'avant_data_incomplete');
-    assert.equal(result.anuncios[0].vendas, 100);
-    assert.equal(result.anuncios[0].media_vendas_mensal, 5);
+    assert.equal(result.anuncios[0].vendas, null, 'aggregate catalog sales do not belong to the selected offer');
+    assert.equal(result.anuncios[0].media_vendas_mensal, null);
     assert.equal(result.anuncios[0].rankable, false, 'preventing repeated visits does not relax catalog provenance');
     assert.equal(result.anuncios[0].rank, null);
 }

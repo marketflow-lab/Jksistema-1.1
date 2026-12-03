@@ -37,6 +37,7 @@ const { OfficialCategoryNavigation, unsupportedCategoryAlias, CategoryNavigation
 const { validCategoryRouteUrl, originalCategoryLandingBase } = require('./pesquisa-mercado-category-route-store');
 const { publishedCategoryListing } = require('./pesquisa-mercado-published-listings');
 const { confirmedSellerCountry } = require('./pesquisa-mercado-seller-country');
+const { hasAvantDetailData, isComplete } = require('../../../static/pesquisa-mercado/shared-collector');
 const { discoverCategoryRouteResult } = require('./pesquisa-mercado-category-discovery');
 const { scopeCategoryItems, validateCategoryItemScope, categoryItemScopeUrlAllowed } = require('./pesquisa-mercado-category-item-scope');
 const CATEGORY_FAILURES = Object.freeze({
@@ -50,11 +51,6 @@ const CATEGORY_FAILURES = Object.freeze({
     category_read_failed: 'Nao foi possivel consultar a categoria.',
     category_pagination_failed: 'Nao foi possivel abrir a proxima pagina da categoria.'
 });
-
-function hasLegacyAvantMetrics(item, version) {
-    return item?.rankable === true
-        && (!Number.isSafeInteger(item.avant_metrics_version) || item.avant_metrics_version < version);
-}
 
 const DISCOVERY_OUTCOMES = new Set(['ambiguous', 'timeout', 'unconfirmed', 'candidate']);
 
@@ -361,6 +357,55 @@ function conflictingSeller(expected, observed) {
     if (left.id && right.id) return left.id !== right.id;
     return !!(left.profile && right.profile && left.profile.split(':', 1)[0] === right.profile.split(':', 1)[0]
         && left.profile !== right.profile);
+}
+
+function observedIndividualDetail(seller, item) {
+    if (!item || item.avant_detail_observed !== true || item.avant_metrics_version !== 3
+        || !/^MLB\d+$/.test(item.id || '') || item.seller_confirmed === false
+        || !sameSeller(seller, item) || !allowedUrl(item.url)) return false;
+    const url = new URL(item.url);
+    const direct = /\/MLB-(\d+)(?:-|\/|$)/i.exec(url.pathname);
+    if (direct && 'MLB' + direct[1] !== item.id) return false;
+    const product = /\/(p|up)\/(MLBU?\d+)(?:\/|$)/i.exec(url.pathname);
+    if (!direct && !product || product?.[2].toUpperCase() === item.id) return false;
+    const ownerId = sellerIdentity(seller).id;
+    const selectors = new URLSearchParams(url.search);
+    for (const [key, value] of new URLSearchParams(url.hash.slice(1))) selectors.append(key, value);
+    for (const [key, value] of selectors) {
+        if (/^(?:wid|item_id)$/i.test(key) && value.toUpperCase().replace('-', '') !== item.id) return false;
+        if (/^(?:seller_id|cust_id)$/i.test(key) && (!ownerId || value !== ownerId)) return false;
+        if (/^pdp_filters$/i.test(key)) {
+            for (const filter of value.split(/[|,;]/)) {
+                if (/^item_id:/i.test(filter) && filter.slice(8).toUpperCase().replace('-', '') !== item.id) return false;
+                if (/^seller_id:/i.test(filter) && (!ownerId || filter.slice(10) !== ownerId)) return false;
+            }
+        }
+    }
+    const hasPanelSeller = item.avant_seller_id || item.avant_seller_perfil_url;
+    const catalog = item.catalogo || product?.[1].toLowerCase() === 'p';
+    if (catalog && (!hasPanelSeller || !/an[úu]ncio|item/i.test(item.vendas_rotulo || ''))) return false;
+    return !hasPanelSeller || sameSeller(seller, { id: item.avant_seller_id, perfilUrl: item.avant_seller_perfil_url });
+}
+
+function sourcedPanelMetrics(item) {
+    const avantSource = value => /^(?:avant(?:_pro|-pro)?$|avantpro)/i.test(value || '');
+    return hasAvantDetailData(item) && avantSource(item.dataCriacaoFonte) && avantSource(item.media_mensal_fonte || item.media_vendas_mensal_fonte)
+        && (item.vendas == null || avantSource(item.vendasFonte || item.vendas_fonte));
+}
+
+function completeIndividualPanel(seller, item) {
+    return observedIndividualDetail(seller, item) && sourcedPanelMetrics(item);
+}
+
+function pendingIndividualDetail(item) {
+    const pending = { ...item, rankable: false, rank: null, status: 'sem_dados_avant',
+        erro: item.erro || 'Aguardando a leitura do painel Avant Pro na página deste anúncio.' };
+    for (const field of AVANT_METRIC_FIELDS) delete pending[field];
+    delete pending.avant_detail_observed;
+    pending.vendas = null;
+    pending.media_mensal = null;
+    pending.media_vendas_mensal = null;
+    return pending;
 }
 
 function enrichSellerName(seller, anuncios) {
@@ -690,14 +735,12 @@ class PesquisaMercadoRunner {
         this.job = clone(job);
         this.job.counters = { categories: 0, pages: 0, sellers: 0, ads: 0, pending: 0, ...(job.counters || {}) };
         this.checkpoint = initialCheckpoint(job.checkpoint);
-        const metricsVersion = this.collector.AVANT_METRICS_VERSION;
-        const savedCollections = [this.checkpoint.sellerCollection, this.checkpoint.preservedSellerCollection?.collection];
-        this.refreshLegacyAvant = !!(job.legacyAvantMetricsPending || this.checkpoint.legacyAvantMetricsPending
-            || metricsVersion && savedCollections.some(collection => {
-                const anuncios = collection?.result?.anuncios;
-                return Array.isArray(anuncios) && anuncios.some(item => hasLegacyAvantMetrics(item, metricsVersion));
-            }));
-        if (job.legacyAvantMetricsPending && !this.checkpoint.legacyAvantMetricsPending && metricsVersion) {
+        if (this.checkpoint.individualDetailVersion !== 1) {
+            // Older recovery cursors skipped sellers whose cards appeared complete.
+            delete this.checkpoint.salesRecoverySellerKeys;
+            this.checkpoint.individualDetailVersion = 1;
+        }
+        if (job.legacyAvantMetricsPending && !this.checkpoint.legacyAvantMetricsPending) {
             delete this.checkpoint.salesRecoverySellerKeys;
             this.checkpoint.legacyAvantMetricsPending = true;
         }
@@ -1979,26 +2022,19 @@ class PesquisaMercadoRunner {
             || /^pdp_filters$/i.test(key));
     }
 
-    needsLegacyAvantRefresh(item) {
-        const version = this.collector.AVANT_METRICS_VERSION;
-        return this.refreshLegacyAvant && !!version && hasLegacyAvantMetrics(item, version);
+    areAvantMetricsComplete(item, seller) {
+        return completeIndividualPanel(seller, item) && isComplete(item);
     }
 
-    areAvantMetricsComplete(item) {
-        return !this.needsLegacyAvantRefresh(item) && this.collector.isComplete(item);
-    }
-
-    canConsultDetail(seller, item, enrichComplete = true) {
+    canConsultDetail(seller, item) {
         if (item.internationalOffer === true) return false;
-        const metricsVersion = this.collector.AVANT_METRICS_VERSION;
-        const needsPanel = enrichComplete && metricsVersion && item.avant_metrics_version === metricsVersion
-            && !item.avant_detail_observed && (item.media_mensal_rotulo !== 'vendas mensais' || !item.data_criacao);
-        return (!this.areAvantMetricsComplete(item) || needsPanel) && allowedUrl(item.url) && !this.detailRetryBlocked(seller, item);
+        const settled = completeIndividualPanel(seller, item) && (isComplete(item) || item.vendas == null);
+        return !settled && allowedUrl(item.url) && !this.detailRetryBlocked(seller, item);
     }
 
     detailProgressCounts(seller, items) {
         const eligible = items.filter(item => item.internationalOffer !== true);
-        const pending = eligible.filter(item => !this.areAvantMetricsComplete(item));
+        const pending = eligible.filter(item => !this.areAvantMetricsComplete(item, seller));
         const blocked = pending.filter(item => !allowedUrl(item.url) || this.detailRetryBlocked(seller, item)).length;
         const loading = pending.filter(item => String(item.erro || '').includes(AVANT_PANEL_LOADING_MESSAGE)).length;
         return `validados: ${eligible.length - pending.length}; pendentes: ${pending.length}; sem reconsulta automatica: ${blocked}`
@@ -2029,6 +2065,21 @@ class PesquisaMercadoRunner {
         const matchesItem = candidate => !!candidate && (item.id
             ? String(candidate.id || '').replace(/-/g, '').toUpperCase() === String(item.id).replace(/-/g, '').toUpperCase()
             : canonicalUrl(candidate.url) === detailUrl);
+        const retainDetail = (found, settled) => {
+            if (!observedIndividualDetail(seller, found)) return false;
+            // Identity and metrics belong to one individual observation. A previous
+            // card or panel cannot supply fields missing in the current offer.
+            const merged = { ...item, ...found, id: found.id, url: item.url, ordem_coleta: item.ordem_coleta };
+            for (const field of [...AVANT_METRIC_FIELDS, 'avant_seller_id', 'avant_seller_perfil_url', 'seller_id',
+                'seller_perfil_url', 'seller_confirmed', 'seller_identity_conflict', 'catalogo']) {
+                if (!Object.hasOwn(found, field)) delete merged[field];
+            }
+            merged.rankable = settled && this.areAvantMetricsComplete(found, seller);
+            if (merged.rankable) { merged.status = 'analisado'; merged.erro = ''; }
+            else if (merged.status === 'analisado') merged.status = 'sem_dados_avant';
+            items[index] = merged;
+            return true;
+        };
         const controller = new AbortController();
         const abort = () => controller.abort();
         signal.addEventListener('abort', abort, { once: true });
@@ -2163,106 +2214,27 @@ class PesquisaMercadoRunner {
             }
             const found = (detail.anuncios || []).find(matchesItem);
             panelLoading = !!found && detail.avantPanelLoading === true;
-            const avantSource = value => /^(?:avant|avant_pro|avant-pro)$/.test(String(value || '').toLowerCase())
-                || String(value || '').toLowerCase().startsWith('avantpro');
-            if (found && found.seller_confirmed === true && sameSeller(seller, found)
-                && (!(found.avant_seller_id || found.avant_seller_perfil_url) || sameSeller(seller, {
-                    id: found.avant_seller_id, perfilUrl: found.avant_seller_perfil_url
-                }))) {
-                const previousError = String(item.erro || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
-                const previousProof = item.seller_confirmed !== false
-                    && !['vendedor_nao_confirmado', 'catalogo_sem_evidencia_vendedor'].includes(item.status)
-                    && !/identidade|vendedor|escopo|catalogo/.test(previousError) && sameSeller(seller, item)
-                    && (!(item.avant_seller_id || item.avant_seller_perfil_url) || sameSeller(seller, {
-                        id: item.avant_seller_id, perfilUrl: item.avant_seller_perfil_url
-                    })) && (!item.catalogo || item.seller_confirmed === true && /anuncio|item/i.test(String(item.vendas_rotulo || '')) && sameSeller(seller, {
-                        id: item.avant_seller_id, perfilUrl: item.avant_seller_perfil_url
-                    }));
-                const merged = { ...item, ...found, id: item.id || found.id, url: item.url, ordem_coleta: item.ordem_coleta };
-                const freshComplete = this.collector.isComplete(found);
-                const currentVersion = this.collector.AVANT_METRICS_VERSION;
-                const loadedPanel = detail.avantDataLoaded === true && !usedPartial;
-                if (this.needsLegacyAvantRefresh(item) && found.avant_metrics_version !== currentVersion) return;
-                if (loadedPanel || currentVersion && found.avant_metrics_version === currentVersion && item.avant_metrics_version !== currentVersion) {
-                    const settled = !usedPartial && !['partial', 'timeout', 'page_changed', 'invalid_page_result', 'no_listings_detected'].includes(detail.reason);
-                    const showedPanelMetrics = !!(found.vendas_exibicao || found.data_criacao || found.media_vendas_mensal_exibicao);
-                    if (loadedPanel || freshComplete || !this.needsLegacyAvantRefresh(item) || settled && showedPanelMetrics) {
-                        // Do not complete fresh panel data with values from a prior observation.
-                        for (const field of AVANT_METRIC_FIELDS) {
-                            if (!Object.hasOwn(found, field)) delete merged[field];
-                        }
-                        merged.rankable = freshComplete;
-                        items[index] = merged;
-                    }
-                    if (found.status === 'catalogo_sem_evidencia_vendedor' && settled && showedPanelMetrics) return 'catalogue_proof_missing';
-                    return;
-                }
-                let reusedUnconfirmed = false;
-                // A detail panel may expose only the metric missing from the card.
-                // Keep existing values visible, but only reuse proven provenance
-                // to construct a complete rank from separate observations.
-                for (const [value, sources] of [
-                    ['vendas', ['vendasFonte', 'vendas_fonte', 'vendas_rotulo', 'vendas_exibicao', 'vendas_estimadas', 'vendas_limite_inferior']],
-                    ['media_mensal', ['media_mensal_fonte', 'media_mensal_rotulo', 'media_vendas_mensal_exibicao']],
-                    ['media_vendas_mensal', ['media_vendas_mensal_fonte']],
-                    ['data_criacao', ['dataCriacaoFonte']]
-                ]) {
-                    if (freshComplete) {
-                        merged[value] = found[value] ?? (value === 'data_criacao' ? '' : null);
-                        for (const source of sources) merged[source] = found[source] || '';
-                        continue;
-                    }
-                    if (value === 'media_vendas_mensal' && (found[value] === null || found[value] === undefined)
-                        && Number.isFinite(found.media_mensal)) {
-                        merged[value] = found.media_mensal;
-                        merged.media_vendas_mensal_fonte = found.media_mensal_fonte;
-                        continue;
-                    }
-                    if (found[value] === null || found[value] === undefined || found[value] === '') {
-                        if (item[value] !== undefined) {
-                            merged[value] = item[value];
-                            for (const source of sources) if (item[source] !== undefined) merged[source] = item[source];
-                            const monthlySource = item.media_mensal_fonte || item.media_vendas_mensal_fonte;
-                            const provenance = value === 'vendas' ? avantSource(item.vendasFonte || item.vendas_fonte)
-                                : value === 'data_criacao' ? avantSource(item.dataCriacaoFonte)
-                                    || monthlySource === 'calculado_vendas_dias_avantpro' && avantSource(item.vendasFonte)
-                                : avantSource(monthlySource) || monthlySource === 'calculado_vendas_dias_avantpro' && avantSource(item.vendasFonte);
-                            if (item[value] !== null && item[value] !== '' && (!previousProof || !provenance)) reusedUnconfirmed = true;
-                        }
-                    }
-                }
-                const catalogueProof = !merged.catalogo || /anuncio|item/i.test(String(merged.vendas_rotulo || '')) && sameSeller(seller, {
-                    id: merged.avant_seller_id, perfilUrl: merged.avant_seller_perfil_url
-                });
-                merged.rankable = (found.rankable === true || ['sem_dados_avant', 'sem_quantidade_avant'].includes(found.status)) && catalogueProof;
-                merged.rankable = !reusedUnconfirmed && this.collector.isComplete(merged);
-                if (merged.rankable) { merged.status = 'analisado'; merged.erro = ''; }
-                else if (reusedUnconfirmed) {
-                    merged.status = 'vendedor_nao_confirmado';
-                    merged.erro = 'A origem dos dados anteriores deste anuncio precisa ser confirmada em uma nova coleta completa.';
-                }
-                items[index] = merged;
+            if (!found) return;
+            const settled = !usedPartial && !['partial', 'timeout', 'page_changed', 'invalid_page_result', 'no_listings_detected'].includes(detail.reason);
+            if (!settled) return;
+            const readPanel = sourcedPanelMetrics(found);
+            if (readPanel && found.status === 'catalogo_sem_evidencia_vendedor') return 'catalogue_proof_missing';
+            if (conflictingSeller(seller, found) || conflictingSeller(seller, {
+                id: found.avant_seller_id, perfilUrl: found.avant_seller_perfil_url
+            }) || readPanel && found.seller_confirmed === false) {
+                if (requiresAvantData && found.seller_confirmed !== false) throw unconfirmedDetail('offer_identity_mismatch');
+                return 'seller_not_confirmed';
             }
-            // Only a settled response for this exact offer can stop automatic
-            // retries. A timeout/partial may still acquire seller proof later.
-            if (found && !this.collector.isComplete(items[index]) && !usedPartial
-                && !['partial', 'timeout', 'page_changed', 'invalid_page_result', 'no_listings_detected'].includes(detail.reason)) {
-                // A missing/partial Avant widget can carry these same statuses.
-                // Classify only its fresh metrics, never the merged card or rank.
-                const readAvantMetrics = avantSource(found.vendasFonte || found.vendas_fonte)
-                    && this.collector.isComplete({ ...found, rankable: true });
-                if (readAvantMetrics && found.status === 'catalogo_sem_evidencia_vendedor') return 'catalogue_proof_missing';
-                if (conflictingSeller(seller, found) || conflictingSeller(seller, {
-                    id: found.avant_seller_id, perfilUrl: found.avant_seller_perfil_url
-                }) || readAvantMetrics && (found.status === 'vendedor_nao_confirmado' || found.seller_confirmed === false)) {
-                    return 'seller_not_confirmed';
-                }
-            }
+            if (!retainDetail(found, true) && requiresAvantData && detail.avantDataLoaded) throw unconfirmedDetail('offer_identity_mismatch');
         } catch (error) {
             this.check(signal);
             if (isMarketplaceAccessPause(error) || error.waitingLogin || error.avantSessionRejected || error.status === 401 || error.status === 403) throw error;
             if (error.code === CHROME_CLEANUP_PENDING) throw unconfirmedDetail('chrome_cleanup_pending');
-            if (retryExpired) throw unconfirmedDetail('avant_detail_timeout');
+            if (retryExpired) {
+                const partial = latestPartial?.reason === 'partial' && latestPartial.anuncios?.find(matchesItem);
+                if (partial && !hasAvantDetailData(partial)) retainDetail(partial, false);
+                throw unconfirmedDetail('avant_detail_timeout');
+            }
             if (error.code === AVANT_DETAIL_UNCONFIRMED) throw error;
             if (requiresAvantData || waitedForData) {
                 throw unconfirmedDetail(navigationCompleted ? undefined : 'navigation_failed', error);
@@ -2287,14 +2259,13 @@ class PesquisaMercadoRunner {
         const items = collection.result.anuncios;
         const savedFailures = collection.detailAttemptFailures;
         const failures = savedFailures && typeof savedFailures === 'object' && !Array.isArray(savedFailures) ? savedFailures : {};
-        const enrichComplete = collection.detailRound === 0;
         // Keep out-of-order completions until the contiguous cursor catches up.
         // Unavailable details also count as attempted within this round.
         const completed = new Set((Array.isArray(collection.completedIndices) ? collection.completedIndices : []).filter(index =>
             Number.isSafeInteger(index) && index >= collection.index && index < items.length));
         const advance = () => {
             while (collection.index < items.length && (completed.has(collection.index)
-                || !this.canConsultDetail(seller, items[collection.index], enrichComplete))) {
+                || !this.canConsultDetail(seller, items[collection.index]))) {
                 completed.delete(collection.index);
                 collection.index += 1;
             }
@@ -2304,7 +2275,7 @@ class PesquisaMercadoRunner {
         const pending = [];
         for (let index = 0; index < items.length; index += 1) {
             if (this.canRecheckLegacySeller(seller, items[index]) || (!legacySellerOnly && index >= collection.index
-                && !completed.has(index) && this.canConsultDetail(seller, items[index], enrichComplete))) pending.push(index);
+                && !completed.has(index) && this.canConsultDetail(seller, items[index]))) pending.push(index);
         }
         if (!pending.length) {
             this.setProgress('collecting', `Sem novas consultas automaticas de ${seller.nome || seller.id || 'vendedor'}; ${this.detailProgressCounts(seller, items)}.`);
@@ -2451,19 +2422,28 @@ class PesquisaMercadoRunner {
                 ...(discoverySeed ? { categoryKey: this.checkpoint.currentCategory.key,
                     seedKey: String(discoverySeed.id || canonicalUrl(discoverySeed.url)), seed: clone(discoverySeed) } : {}) };
         if (!Array.isArray(collection.result.anuncios)) return result;
+        if (collection.individualDetailVersion !== 1) {
+            const offers = collection.result.anuncios;
+            // Revisit already-passed cards when older checkpoints advanced without a PDP.
+            // Preserve attempt counters and the boundary of an interrupted detail batch.
+            const missed = offers.findIndex((item, index) => index < collection.index
+                && item.rankable && this.canConsultDetail(seller, item));
+            if (missed >= 0) collection.index = missed;
+            collection.completedIndices = (collection.completedIndices || []).filter(index =>
+                offers[index] && !(offers[index].rankable && this.canConsultDetail(seller, offers[index])));
+            collection.result.anuncios = offers.map(item => observedIndividualDetail(seller, item) ? item : pendingIndividualDetail(item));
+            collection.individualDetailVersion = 1;
+        }
         if (legacySellerOnly && !Array.isArray(collection.legacySellerProofKeys)) {
             collection.legacySellerProofKeys = collection.result.anuncios.filter(item => this.canRecheckLegacySeller(seller, item))
                 .map(item => this.detailRetryKey(seller, item));
         }
         const generation = Number(this.job.generation || 0);
-        const metricsVersion = this.collector.AVANT_METRICS_VERSION;
-        const refreshLegacyCursor = !!(metricsVersion && collection.detailMetricsVersion !== metricsVersion
-            && collection.result.anuncios.some(item => this.needsLegacyAvantRefresh(item)));
-        if (collection.detailGeneration !== generation || refreshLegacyCursor) {
+        if (collection.detailGeneration !== generation) {
             // A manual recovery is a fresh consultation, including an exhausted
             // collection preserved before publication. Completed ads still skip.
             // Legacy generation-zero cursors retain their interrupted position.
-            if (Number.isSafeInteger(collection.detailGeneration) || generation > 0 || refreshLegacyCursor) {
+            if (Number.isSafeInteger(collection.detailGeneration) || generation > 0) {
                 collection.index = 0;
                 collection.detailRound = 0;
                 collection.completedIndices = [];
@@ -2473,7 +2453,6 @@ class PesquisaMercadoRunner {
             }
             collection.detailGeneration = generation;
         }
-        if (metricsVersion) collection.detailMetricsVersion = metricsVersion;
         if (!Number.isSafeInteger(collection.detailRound) || collection.detailRound < 0
             || collection.detailRound > this.detailRetryDelaysMs.length) collection.detailRound = 0;
         this.checkpoint.sellerCollection = collection;
@@ -2483,7 +2462,7 @@ class PesquisaMercadoRunner {
         while (true) {
             this.check();
             if (collection.retryDelayMs !== undefined) {
-                const pending = items.filter(item => this.canConsultDetail(seller, item, false)).length;
+                const pending = items.filter(item => this.canConsultDetail(seller, item)).length;
                 if (pending) {
                     this.setProgress('collecting', `Aguardando para reconsultar ${pending} anuncio(s) com falha temporaria de ${seller.nome || seller.id || 'vendedor'}; ${this.detailProgressCounts(seller, items)}; tentativa ${collection.detailRound + 1} de ${this.detailRetryDelaysMs.length + 1}...`);
                     await this.nameStep(() => this.wait(this.detailRetryDelaysMs[collection.detailRound - 1] || 0), this.controller.signal);
@@ -2495,7 +2474,7 @@ class PesquisaMercadoRunner {
             navigated = await this.collectDetailRound(seller, collection, legacySellerOnly) || navigated;
             if (internationalSellerId(this.checkpoint, seller)) return null;
             if (legacySellerOnly || collection.detailRound >= this.detailRetryDelaysMs.length
-                || !items.some(item => this.canConsultDetail(seller, item, false))) break;
+                || !items.some(item => this.canConsultDetail(seller, item))) break;
             // An empty successful response also needs a fresh consultation. Save
             // the next round before waiting so pause/login keeps its exact cursor.
             collection.retryDelayMs = this.detailRetryDelaysMs[collection.detailRound];
@@ -2512,13 +2491,12 @@ class PesquisaMercadoRunner {
         }
         const eligible = items.filter(item => item.internationalOffer !== true);
         const internationalExcluded = (collection.result.internationalExcluded || 0) + items.length - eligible.length;
-        const missing = eligible.filter(item => !this.areAvantMetricsComplete(item)).length;
+        const missing = eligible.filter(item => !this.areAvantMetricsComplete(item, seller)).length;
         const previousReason = collection.result.reason || 'complete';
         const reason = !missing && ['complete', 'avant_data_incomplete'].includes(previousReason)
             ? 'complete' : missing && previousReason === 'complete' ? 'avant_data_incomplete' : previousReason;
         const rechecked = legacySellerOnly ? new Set(collection.legacySellerProofKeys) : null;
-        const preserved = new Map(eligible.filter(item => this.needsLegacyAvantRefresh(item)
-            || rechecked && !rechecked.has(this.detailRetryKey(seller, item)))
+        const preserved = new Map(eligible.filter(item => rechecked && !rechecked.has(this.detailRetryKey(seller, item)))
             .map(item => [this.detailRetryKey(seller, item), item]));
         const anuncios = typeof this.collector.finalizeListings === 'function'
             ? this.collector.finalizeListings(eligible).map(item => preserved.get(this.detailRetryKey(seller, item)) || item)
@@ -2546,7 +2524,8 @@ class PesquisaMercadoRunner {
             this.checkpoint.salesRecoverySellerKeys = [];
             this.checkpoint.salesRecoveryPending = false;
             if (saved && Array.isArray(saved.result && saved.result.anuncios)) {
-                const pendingIndex = saved.result.anuncios.findIndex(item => !this.areAvantMetricsComplete(item));
+                const pendingIndex = saved.result.anuncios.findIndex(item => this.canConsultDetail({ key: saved.sellerKey,
+                    id: /^id:(\d+)$/.exec(saved.sellerKey)?.[1], perfilUrl: saved.url }, item));
                 saved.index = pendingIndex < 0 ? saved.result.anuncios.length : pendingIndex;
             }
             await this.save();
@@ -2594,7 +2573,7 @@ class PesquisaMercadoRunner {
                     anuncios.push(...page.items);
                 }
                 if (legacySellerOnly && !republish && !anuncios.some(item => this.canRecheckLegacySeller(seller, item))) continue;
-                if (!republish && anuncios.every(item => this.areAvantMetricsComplete(item))
+                if (!republish && anuncios.every(item => this.areAvantMetricsComplete(item, seller))
                     && !anuncios.some(item => this.canConsultDetail(seller, item))) {
                     done.add(key);
                     this.checkpoint.salesRecoverySellerKeys = [...done];
@@ -2632,7 +2611,7 @@ class PesquisaMercadoRunner {
                     anuncios, reason: 'avant_data_incomplete', incomplete: true, primeira_pagina: true
                 }, allAdsUrl, null, legacySellerOnly);
                 this.check();
-                if (result) await this.publishSeller(seller, result, true);
+                if (result) await this.publishSeller(seller, result, anuncios);
                 delete this.checkpoint.sellerCollection;
                 if (result?.incomplete) this.checkpoint.salesRecoveryPending = true;
             } catch (error) {
@@ -2659,24 +2638,33 @@ class PesquisaMercadoRunner {
         this.salesRecoveryFinished = true;
     }
 
-    async publishSeller(seller, result, preserveCategories = false) {
+    async publishSeller(seller, result, historicalAds = null) {
         this.checkMutationGeneration();
-        if (!preserveCategories && result.internationalExcluded && !result.anuncios.length) return;
+        if (!historicalAds && result.internationalExcluded && !result.anuncios.length) return;
         seller = enrichSellerName(seller, result.anuncios);
         const category = this.checkpoint.currentCategory;
-        const anuncios = (result.anuncios || []).map((item, index) => ({
-            ...item, seller_key: seller.key, vendedor: item.vendedor || seller.nome,
-            categoria: preserveCategories ? item.categoria || seller.categoria || '' : category && category.nome || '',
-            categoria_key: preserveCategories ? item.categoria_key || '' : category && category.key || '',
-            ordem_coleta: preserveCategories ? item.ordem_coleta ?? index : Number(this.job.counters && this.job.counters.ads || 0) + index
-        }));
+        const previous = historicalAds && new Map(historicalAds.map(ad => [this.detailRetryKey(seller, ad), ad]));
+        const anuncios = (result.anuncios || []).map((ad, index) => {
+            // A retry may finish with no observation. Preserve that saved row
+            // for historical display without using its values to complete a PDP.
+            const prior = previous?.get(this.detailRetryKey(seller, ad));
+            const item = observedIndividualDetail(seller, ad) ? ad
+                : prior ? { ...prior, rankable: false, rank: null, status: 'sem_dados_avant', erro: ad.erro || prior.erro }
+                    : pendingIndividualDetail(ad);
+            return {
+                ...item, rankable: this.areAvantMetricsComplete(item, seller), seller_key: seller.key, vendedor: item.vendedor || seller.nome,
+                categoria: historicalAds ? item.categoria || seller.categoria || '' : category && category.nome || '',
+                categoria_key: historicalAds ? item.categoria_key || '' : category && category.key || '',
+                ordem_coleta: historicalAds ? item.ordem_coleta ?? index : Number(this.job.counters && this.job.counters.ads || 0) + index
+            };
+        });
         const response = await this.api('PUT', `${ROOT}/${encodeURIComponent(this.job.id)}/vendedores/${encodeURIComponent(seller.key)}`, {
-            seller: { ...seller, categoria: preserveCategories ? seller.categoria || '' : category && category.nome || '' }, anuncios,
+            seller: { ...seller, categoria: historicalAds ? seller.categoria || '' : category && category.nome || '' }, anuncios,
             generation: Number(this.job.generation || 0)
         });
         this.job = { ...this.job, ...response.job, status: this.stopStatus || response.job.status, message: this.checkpoint.progress.detail };
         this.rememberSeller(seller.key);
-        if (result.incomplete) this.incomplete('Alguns anuncios ficaram sem dados suficientes do Avant.');
+        if (result.incomplete || anuncios.some(ad => !ad.rankable)) this.incomplete('Alguns anuncios ficaram sem dados suficientes do Avant.');
         this.emit(this.snapshot());
     }
 
@@ -2784,20 +2772,20 @@ class PesquisaMercadoRunner {
                 const result = pending && pending.sellerKey === seller.key && pending.url === allAdsUrl
                     ? clone(pending.result) : await this.attempt(async avantState => {
                     await this.ensureAvantSession(this.controller.signal, avantState);
-                    return this.collector.collectFirstPage({
+                    const inventory = await this.collector.collectFirstPage({
                         browser: this.browser, signal: this.controller.signal, seller: {
                             ...seller, sellerId: seller.id, vendedor: seller.nome
-                        }, wait: this.wait, excludeInternational: true,
+                        }, wait: this.wait, excludeInternational: true, listOffersOnly: true,
                         excludeSeller: snapshot => !!internationalSellerId(this.checkpoint, seller, snapshot),
                         onProgress: progress => {
                             if (this.stopStatus) return;
                             const total = Number(progress.coletados || progress.total || 0);
-                            const avant = Number(progress.com_dados_avant);
-                            const detail = `Consultando ${seller.nome || seller.id || 'vendedor'}: ${total} anuncio(s) encontrado(s)`
-                                + (Number.isFinite(avant) ? `; ${avant} com dados do Avant.` : '.');
+                            const detail = `Consultando ${seller.nome || seller.id || 'vendedor'}: ${total} anuncio(s) encontrado(s).`;
                             this.setProgress('collecting', detail);
                         }
                     });
+                    if (!Array.isArray(inventory?.anuncios)) return inventory;
+                    return { ...inventory, anuncios: inventory.anuncios.map(pendingIndividualDetail) };
                 });
                 this.check();
                 const complete = await this.complementSellerListings(seller, result, allAdsUrl, seed);

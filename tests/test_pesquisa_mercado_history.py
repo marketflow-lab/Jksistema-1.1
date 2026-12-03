@@ -38,7 +38,10 @@ def seller(number="123", key=None):
 
 
 def ad(number=1, monthly=10, sales=100, owner="123", **extras):
-    return {"id": "MLB" + str(number), "url": f"https://produto.mercadolivre.com.br/MLB-{number}-produto-_JM", "titulo": f"Produto {number}", "vendas": sales, "vendasFonte": "avantpro_anuncio", "media_vendas_mensal": monthly, "seller_id": owner, **extras}
+    return {"id": "MLB" + str(number), "url": f"https://produto.mercadolivre.com.br/MLB-{number}-produto-_JM",
+            "titulo": f"Produto {number}", "vendas": sales, "vendasFonte": "avantpro_anuncio", "media_vendas_mensal": monthly,
+            "avant_metrics_version": 3, "avant_detail_observed": True, "data_criacao": "2026-01-01",
+            "dataCriacaoFonte": "avantpro_painel", "media_mensal_fonte": "avantpro_painel", "seller_id": owner, **extras}
 
 
 def publish(store, job, ads, vendor=None, client="cliente-a", user="alice"):
@@ -112,7 +115,9 @@ def test_catalog_identity_fallback_missing_avant_and_seller_aliases_remain_corre
     assert origins["total"] == 2 and origins["items"][1]["media_vendas_mensal"] == 20
     bad = ad(8, catalogo=True, avant_seller_id="456")
     publish(store, second, [catalog, bad, ad(9, vendasFonte="pagina_anuncio", media_vendas_mensal=None)])
-    assert store.consolidated_ranking("cliente-a", "alice", evidence="pending")["total"] == 2
+    pending = store.consolidated_ranking("cliente-a", "alice", evidence="pending")
+    assert pending["total"] == 4
+    assert all(row["rank"] is None for row in pending["items"])
     assert store.consolidated_sellers("cliente-a", "alice")["total"] == 2
 
 
@@ -186,10 +191,16 @@ def test_legacy_migration_projects_scope_without_fabricating_collection_dates(tm
         conn.execute("INSERT INTO pm_jobs VALUES(?,?,?,?,?,?,?,?,?,?,?)", ("old", "cliente-a", "alice", "completed", 8, json.dumps({"scope": {"category": category()}, "padding": "x" * 1000000}), json.dumps({name: 0 for name in pesquisa_mercado.COUNTER_KEYS}), "", "2025-01-01T00:00:00.000+00:00", "2099-01-01T00:00:00.000+00:00", 2))
         conn.execute("INSERT INTO pm_sellers VALUES(?,?,?,?)", ("old", "id:123", json.dumps(normalized_seller), "legacy"))
         conn.execute("INSERT INTO pm_ads VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", ("old", "id:123", key, json.dumps(normalized_ad), "Ferramentas", "produto 1 loja 123 mlb1", 1, 10, 100, 1, 1, pesquisa_mercado._ranking_key(normalized_ad)))
+        card_key, card = pesquisa_mercado._normalize_ad(ad(2), normalized_seller, 1)
+        card.update(ordem_coleta=2, posicao_original=2)
+        card.pop("avant_detail_observed")
+        conn.execute("INSERT INTO pm_ads VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", ("old", "id:123", card_key, json.dumps(card), "Ferramentas", "produto 2", 1, 10, 100, 2, 2, pesquisa_mercado._ranking_key(card)))
     store = PesquisaMercadoStore(root)
     history = store.history("cliente-a", "alice")
     assert history["items"][0]["scope_category"] == category()
     legacy = store.consolidated_ranking("cliente-a", "alice")["items"][0]
+    assert legacy["rankable"] and legacy["avant_detail_observed"] and legacy["rank"] == 1
+    assert history["items"][0]["revision"] == 9 and history["items"][0]["legacyAvantMetricsPending"]
     assert legacy["date_approximate"] and legacy["observed_at"].startswith("2025-")
     assert PesquisaMercadoStore(root).history("cliente-a", "alice")["owner_revision"] == history["owner_revision"]
     new = store.start("cliente-a", "alice")
@@ -200,6 +211,10 @@ def test_legacy_migration_projects_scope_without_fabricating_collection_dates(tm
     assert store.consolidated_ranking("cliente-a", "alice")["items"][0]["observed_at"] == latest["observed_at"]
     origins = store.consolidated_origins("cliente-a", "alice", ad_key=key, seller_key="id:123")
     assert origins["items"][1]["date_approximate"] is True
+    store.delete("old", "cliente-a", "alice")
+    with store._connection("cliente-a") as conn:
+        assert conn.execute("SELECT count(*) FROM pm_ad_detail_reviews").fetchone()[0] == 0
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
 def test_large_database_decodes_only_the_requested_payload_page(store, monkeypatch):

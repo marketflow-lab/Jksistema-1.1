@@ -24,6 +24,8 @@ def ad(number, title, monthly, sales, owner='123', pending=False):
     return {'id': 'MLB' + str(number), 'url': 'https://produto.mercadolivre.com.br/MLB-' + str(number) + '-produto-_JM',
             'titulo': title, 'vendedor': seller(owner)['nome'], 'seller_id': owner, 'preco': 99,
             'vendas': sales, 'vendasFonte': 'page_fallback' if pending else 'avantpro_anuncio',
+            'avant_metrics_version': 3, 'avant_detail_observed': not pending, 'dataCriacaoFonte': 'avantpro_painel',
+            'media_mensal_fonte': 'avantpro_painel',
             'media_vendas_mensal': monthly, 'data_criacao': '2026-01-01'}
 
 category = {'key': 'MLB22693', 'nome': 'Peças de Carros e Caminhonetes', 'url': 'https://lista.mercadolivre.com.br/_CatId_MLB22693'}

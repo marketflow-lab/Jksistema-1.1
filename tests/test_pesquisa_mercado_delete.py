@@ -36,6 +36,8 @@ def vendor(name="Loja 123"):
 def ad(number=1, monthly=10):
     return {"id": f"MLB{number}", "url": f"https://produto.mercadolivre.com.br/MLB-{number}-produto-_JM",
             "titulo": f"Produto {number}", "vendas": monthly * 10,
+            "avant_metrics_version": 3, "avant_detail_observed": True, "data_criacao": "2026-01-01",
+            "dataCriacaoFonte": "avantpro_painel", "media_mensal_fonte": "avantpro_painel",
             "vendasFonte": "avantpro_anuncio", "media_vendas_mensal": monthly, "seller_id": "123"}
 
 

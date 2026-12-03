@@ -87,7 +87,22 @@ function harness(pages, collect, options = {}) {
             }, getURL: () => url,
             stop: () => { stopped += 1; }, async finish() {}
         }, pageScripts: { discoveryScript: () => 'discovery', nextCategoryPageScript: url => `next:${url}` },
-        collector: { collectFirstPage: collect || (async ({ seller }) => ({ anuncios: [{ id: 'MLB1000000001', rankable: true, seller_id: seller.id, vendas: 40, vendasFonte: 'avantpro', media_vendas_mensal: 10 }] })) },
+        collector: {
+            async collectFirstPage(options) {
+                const result = collect ? await collect(options) : { anuncios: [{ id: 'MLB1000000001' }] };
+                const owner = options.seller;
+                return { ...result, anuncios: (result.anuncios || []).map(ad => /^MLB\d+$/.test(ad.id) && !Object.hasOwn(ad, 'url')
+                    ? salesListing(ad.id, { seller_id: owner.id, seller_perfil_url: owner.perfilUrl, ...ad }) : ad) };
+            },
+            async collectDetail(options) {
+                await beginObservedDetail(options);
+                return { reason: 'complete', avantDataLoaded: true, anuncios: [panelListing(options.expectedItem.id, {
+                    seller_id: options.seller.id, seller_perfil_url: options.seller.perfilUrl,
+                    vendas: 40, media_mensal: 10, rankable: true
+                })] };
+            },
+            isComplete: require('../static/pesquisa-mercado/shared-collector').isComplete
+        },
         emit: event => events.push(copy(event)),
         // Existing cases isolate one collection round; retry cases use production defaults explicitly.
         detailRetryDelaysMs: [], ...options
@@ -238,7 +253,7 @@ async function confirmedForeignSellerInDetailStopsOnlyItsOwnWork() {
     const started = [], gate = Promise.withResolvers();
     withDetailCollector(h, async options => {
         await beginObservedDetail(options);
-        if (options.seller.id === '222') return { anuncios: [domesticOffer], reason: 'complete' };
+        if (options.seller.id === '222') return { anuncios: [panelListing(domesticOffer.id, domesticOffer)], reason: 'complete' };
         started.push(options.expectedItem.id);
         await gate.promise;
         if (options.expectedItem.id !== ids[0]) return waitForDetailAbort(options.signal);
@@ -480,12 +495,13 @@ async function progressWarningAndRestart() {
         }
         return { anuncios: [{ id: 'MLB1000000001', rankable: true }], incomplete: true };
     });
+    h.runner.collector.collectDetail = undefined;
     await h.runner.start();
     await started;
     const partial = h.events.find(event => event.job.status === 'running' && event.job.progress.warning === warning);
     assert.ok(partial, 'incomplete Avant collection still reports a running job');
     assert.strictEqual(partial.job.progress.phase, 'collecting');
-    assert.match(partial.job.progress.detail, /Seller 111: 2 anuncio\(s\).*1 com dados do Avant/);
+    assert.match(partial.job.progress.detail, /Seller 111: 2 anuncio\(s\) encontrado/);
     assert.strictEqual(partial.job.message, partial.job.progress.detail, 'warning does not replace the current activity');
     const nextSeller = h.events.find(event => event.job.progress.phase === 'seller' && /Seller 222/.test(event.job.progress.detail));
     assert.ok(nextSeller, 'the next seller replaces the previous activity');
@@ -503,6 +519,7 @@ async function progressWarningAndRestart() {
         onProgress({ total: 1, com_dados_avant: 1 });
         return { anuncios: [{ id: 'MLB2000000001', rankable: true }] };
     });
+    restarted.runner.collector.collectDetail = undefined;
     restarted.restoreCheckpoint({ ...paused, checkpoint: { ...paused.checkpoint,
         auth: { accessToken: 'fixture-secret' }, progress: { ...paused.checkpoint.progress, extra: { accessToken: 'fixture-secret' } }
     } });
@@ -769,7 +786,7 @@ async function nauticalOfficialNavigation() {
     const listing = salesListing('MLB1000000001', { avant_metrics_version: 3 });
     const panel = { ...listing, vendas: 188, vendas_exibicao: '188', vendas_rotulo: 'vendas do anuncio',
         media_mensal: 5, media_mensal_rotulo: 'vendas mensais', media_vendas_mensal_exibicao: '5/Mês',
-        data_criacao: '04/2023', dataCriacaoFonte: listing.vendasFonte, status: 'analisado', rankable: true };
+        data_criacao: '04/2023', dataCriacaoFonte: listing.vendasFonte, status: 'analisado', avant_detail_observed: true, rankable: true };
     const seedUrl = listing.url;
     const full = harness({
         [vehicles.url]: departmentPage,
@@ -1827,6 +1844,11 @@ function salesListing(id, metrics = {}) {
         media_mensal_fonte: 'avantpro_dom_estruturado', ...metrics };
 }
 
+function panelListing(id, metrics) {
+    return salesListing(id, { avant_metrics_version: 3, avant_detail_observed: true,
+        data_criacao: '01/02/2025', dataCriacaoFonte: 'avantpro_dom_estruturado', media_mensal_rotulo: 'vendas mensais', ...metrics });
+}
+
 function withDetailCollector(h, detail) {
     const shared = require('../static/pesquisa-mercado/shared-collector');
     h.runner.collector = { ...h.runner.collector, collectDetail: detail,
@@ -1845,12 +1867,14 @@ async function automaticMissingDetailsRetryUntilComplete() {
         const id = options.expectedItem.id, attempt = (attempts.get(id) || 0) + 1;
         calls.push(id); attempts.set(id, attempt);
         await options.browser.navigate(options.url);
+        if (id === ids[0]) return { reason: 'complete', avantDataLoaded: true,
+            anuncios: [panelListing(id, { vendas: 0, media_mensal: 0, rankable: true })] };
         const available = attempt >= (id === ids[1] ? 2 : 3);
-        return { anuncios: available ? [salesListing(id, { vendas: 100, media_mensal: 10, rankable: true })] : [] };
+        return { anuncios: available ? [panelListing(id, { vendas: 100, media_mensal: 10, rankable: true })] : [] };
     });
     await h.runner.start(); await h.runner.task;
-    assert.deepEqual(calls, [ids[1], ids[2], ids[1], ids[2], ids[2]],
-        'only unresolved details are revisited; complete zero metrics and newly resolved details are skipped');
+    assert.deepEqual(calls, [ids[0], ids[1], ids[2], ids[1], ids[2], ids[2]],
+        'the first round opens the zero-sales card; only unresolved panels are retried');
     assert.deepEqual(delays, [5000, 15000], 'production retry intervals increase between the three collection rounds');
     assert.equal(h.saved().status, 'completed', 'new research resolves transient missing data without a manual resume');
     const ads = h.vendors.get('id:111').anuncios;
@@ -1872,8 +1896,8 @@ async function automaticMissingDetailsKeepEvidenceAndStopAtLimit() {
         calls.push(id); attempts.set(id, attempt);
         await options.browser.navigate(options.url);
         if (id === unavailableId) return { anuncios: [] };
-        return { anuncios: [salesListing(id, attempt === 1 ? { vendas: 0 }
-            : { media_mensal: 0, status: 'sem_quantidade_avant' })] };
+        return { anuncios: [panelListing(id, attempt === 1 ? { vendas: 0 }
+            : { vendas: 0, media_mensal: 0, rankable: true })] };
     });
     await h.runner.start(); await h.runner.task;
     assert.deepEqual(calls, [zeroId, unavailableId, zeroId, unavailableId, unavailableId],
@@ -1881,11 +1905,11 @@ async function automaticMissingDetailsKeepEvidenceAndStopAtLimit() {
     assert.deepEqual(delays, [5000, 15000]);
     assert.equal(h.saved().status, 'completed_partial', 'missing external data ends with a recoverable partial result');
     const ads = h.vendors.get('id:111').anuncios, zero = ads.find(item => item.id === zeroId);
-    assert.equal(zero.vendas, 0, 'confirmed zero sales survive a later response containing monthly data only');
+    assert.equal(zero.vendas, 0, 'the second individual observation confirms zero sales');
     assert.equal(zero.media_vendas_mensal, 0);
-    assert.equal(zero.rankable, true, 'separate confirmed observations can complete a zero-sales advertisement');
+    assert.equal(zero.rankable, true, 'a full individual panel can confirm a zero-sales advertisement');
     const unavailable = ads.find(item => item.id === unavailableId);
-    assert.equal(unavailable.vendas, 50, 'empty retry responses cannot erase previously confirmed sales');
+    assert.equal(unavailable.vendas, null, 'empty panels cannot validate sales from a card');
     assert.equal(unavailable.titulo, 'Saved card');
     assert.equal(unavailable.preco, 12);
     assert.equal(unavailable.rankable, false);
@@ -1909,7 +1933,7 @@ async function automaticMissingDetailsPauseDuringBackoff() {
         calls.push(id);
         await options.browser.navigate(options.url);
         return { anuncios: id === ids[0] || calls.filter(value => value === id).length > 1
-            ? [salesListing(id, { vendas: 10, media_mensal: 2, rankable: true })] : [] };
+            ? [panelListing(id, { vendas: 10, media_mensal: 2, rankable: true })] : [] };
     });
     await h.runner.start(); await waiting;
     await h.runner.stop('paused'); await h.runner.task;
@@ -1940,7 +1964,7 @@ async function automaticMissingDetailsPauseDuringLaterRound() {
         calls.push(id); attempts.set(id, attempt);
         await options.browser.navigate(options.url);
         if (id === ids[1] && attempt === 2) { entered(); await waitForDetailAbort(options.signal); }
-        return { anuncios: attempt > 1 ? [salesListing(id, { vendas: 10, media_mensal: 2, rankable: true })] : [] };
+        return { anuncios: attempt > 1 ? [panelListing(id, { vendas: 10, media_mensal: 2, rankable: true })] : [] };
     });
     await h.runner.start(); await waiting;
     await h.runner.stop('paused'); await h.runner.task;
@@ -1968,7 +1992,7 @@ async function automaticMissingDetailsLoginPreservesRetryRound() {
         await options.browser.navigate(options.url);
         if (attempts === 1) return { anuncios: [] };
         if (blocked) return { authRequired: true, reason: 'avant_login_required', anuncios: [] };
-        return { anuncios: [salesListing(id, { vendas: 10, media_mensal: 2, rankable: true })] };
+        return { anuncios: [panelListing(id, { vendas: 10, media_mensal: 2, rankable: true })] };
     });
     await h.runner.start(); await h.runner.task;
     const saved = h.saved();
@@ -1976,7 +2000,7 @@ async function automaticMissingDetailsLoginPreservesRetryRound() {
     assert.equal(attempts, 2, 'login is not retried as missing metrics');
     assert.equal(saved.checkpoint.sellerCollection.detailRound, 1);
     assert.equal(saved.checkpoint.sellerCollection.index, 0, 'login keeps the current advertisement pending');
-    assert.equal(saved.checkpoint.sellerCollection.result.anuncios[0].vendas, 10);
+    assert.equal(saved.checkpoint.sellerCollection.result.anuncios[0].vendas, null);
     blocked = false;
     await h.runner.resume('run-1'); await h.runner.task;
     assert.equal(attempts, 3);
@@ -2005,34 +2029,35 @@ async function completeSalesAndMonthlyDetails() {
         await options.browser.navigate(options.url);
         const metric = id === 'MLB1000000001' ? { media_mensal: 10, status: 'sem_quantidade_avant' }
             : id === 'MLB1000000002' ? { vendas: 70 }
+            : id === 'MLB1000000003' ? { vendas: 0, media_mensal: 0, rankable: true }
             : id === 'MLB1000000004' ? { catalogo: true, vendas: 4, media_mensal: 2, rankable: true, avant_seller_id: '111', vendas_rotulo: 'vendas do vendedor neste anuncio' }
             : id === 'MLB1000000005' ? { vendas: 8, media_mensal: 2, rankable: true, seller_id: '222', seller_perfil_url: `${base}/perfil/111` }
             : id === 'MLB1000000007' || id === 'MLB1000000008' ? { media_mensal: 6, status: 'sem_quantidade_avant', avant_seller_id: '111' }
             : { vendas: 9, media_mensal: 3, rankable: true };
-        return { anuncios: [salesListing(id === 'MLB1000000006' ? 'MLB9999999999' : id, metric)] };
+        return { anuncios: [panelListing(id === 'MLB1000000006' ? 'MLB9999999999' : id, metric)] };
     });
     await h.runner.start(); await h.runner.task;
-    assert.deepEqual(calls, ['MLB1000000001', 'MLB1000000002', 'MLB1000000004', 'MLB1000000005', 'MLB1000000006', 'MLB1000000007', 'MLB1000000008'], 'consult every incomplete advertisement, including absent catalog seller evidence');
+    assert.deepEqual(calls, listing.map(item => item.id), 'every mapped offer including complete zero-sales cards receives an individual visit');
     const publication = h.vendors.get('id:111');
     assert.equal(publication.anuncios.length, listing.length, 'keep all original cards');
     const byId = new Map(publication.anuncios.map(item => [item.id, item]));
-    assert.equal(byId.get('MLB1000000001').vendas, 100, 'keep confirmed total when detail supplies monthly only');
+    assert.equal(byId.get('MLB1000000001').vendas, null, 'a monthly-only panel cannot confirm a card total');
     assert.equal(byId.get('MLB1000000001').media_vendas_mensal, 10);
     assert.equal(byId.get('MLB1000000002').vendas, 70);
-    assert.equal(byId.get('MLB1000000002').media_vendas_mensal, 7, 'keep confirmed monthly when detail supplies total only');
+    assert.equal(byId.get('MLB1000000002').media_mensal, null, 'a sales-only panel cannot confirm the monthly number from the card');
     assert.equal(byId.get('MLB1000000003').media_vendas_mensal, 0, 'zero is a confirmed metric');
     assert.equal(byId.get('MLB1000000004').rankable, true, 'catalog metrics require seller identity');
     assert.equal(byId.get('MLB1000000005').rankable, false, 'reject metrics from another seller');
-    assert.equal(byId.get('MLB1000000005').vendas, 8, 'rejected detail cannot overwrite original evidence');
+    assert.equal(byId.get('MLB1000000005').vendas, null, 'card sales cannot be attributed after a conflicting detail');
     assert.equal(byId.get('MLB1000000006').rankable, false, 'reject recommendations for another advertisement');
-    assert.equal(byId.get('MLB1000000007').vendas, 999, 'keep original foreign sales visible without using them to rank');
+    assert.equal(byId.get('MLB1000000007').vendas, null, 'foreign sales do not belong to the expected seller');
     assert.equal(byId.get('MLB1000000007').rankable, false);
-    assert.equal(byId.get('MLB1000000008').vendas, 888, 'keep original catalog sales visible without using them to rank');
+    assert.equal(byId.get('MLB1000000008').vendas, null, 'catalog product sales do not belong to the expected offer');
     assert.equal(byId.get('MLB1000000008').rankable, false);
     assert.equal(h.runner.browser.getURL(), `${base}/anuncios/111`, 'restore seller first page after detail collection');
     assert.equal(h.saved().status, 'completed_partial');
     assert.equal(h.saved().checkpoint.sellerCollection, undefined, 'published collection no longer needs the pending cursor');
-    assert(h.events.some(event => /Consultando anuncios pendentes.*consultados: 7 de 7 nesta tentativa; validados:/.test(event.job.progress.detail)), 'detail progress remains visible');
+    assert(h.events.some(event => /Consultando anuncios pendentes.*consultados: 8 de 8 nesta tentativa; validados:/.test(event.job.progress.detail)), 'detail progress includes every advertisement');
 }
 
 async function detailTimeoutPreservesPartialAndContinues() {
@@ -2045,12 +2070,12 @@ async function detailTimeoutPreservesPartialAndContinues() {
         calls.push(options.expectedItem.id);
         await options.browser.navigate(options.url);
         if (options.expectedItem.id === 'MLB1000000001') return new Promise(resolve => { release = resolve; });
-        return { anuncios: [salesListing('MLB1000000002', { vendas: 20, media_mensal: 5, rankable: true })] };
+        return { anuncios: [panelListing('MLB1000000002', { vendas: 20, media_mensal: 5, rankable: true })] };
     });
     await h.runner.start(); await h.runner.task;
     assert.deepEqual(calls, ['MLB1000000001', 'MLB1000000002'], 'timeout must not skip remaining advertisements');
     const publication = copy(h.vendors.get('id:111'));
-    assert.equal(publication.anuncios.find(item => item.id === 'MLB1000000001').vendas, 100, 'timeout keeps partial sales');
+    assert.equal(publication.anuncios.find(item => item.id === 'MLB1000000001').vendas, null, 'a timeout cannot confirm sales displayed only on the card');
     assert.equal(publication.anuncios.find(item => item.id === 'MLB1000000002').rankable, true);
     assert.equal(h.stopped(), 1, 'stop timed out browser activity before navigating to next detail');
     release({ anuncios: [salesListing('MLB1000000001', { vendas: 999, media_mensal: 999, rankable: true })] });
@@ -2083,7 +2108,7 @@ async function detailNavigationDoesNotConsumeCollectionBudget() {
         assert.equal(options.signal.aborted, false, 'navigation does not spend the loaded panel budget');
         await options.onNavigationComplete();
         await detailDelay(15);
-        return { anuncios: [salesListing(options.expectedItem.id, { vendas: 100, media_mensal: 5, rankable: true })] };
+        return { anuncios: [panelListing(options.expectedItem.id, { vendas: 100, media_mensal: 5, rankable: true })] };
     });
     await h.runner.start(); await h.runner.task;
     assert.equal(h.vendors.get('id:111').anuncios[0].vendas, 100);
@@ -2104,14 +2129,14 @@ async function loadingOfferKeepsItsTabAndCursor() {
             await beginObservedDetail(options);
             const shown = outcome === 'foreign_offer' ? 'MLB9999999999' : id;
             await options.onPartial({ reason: 'partial', avantPanelLoading: true, avantLoadingOffer: { id: shown, url: options.url },
-                anuncios: outcome === 'ready' || outcome === 'foreign_offer' ? [] : [salesListing(shown)] });
+                anuncios: outcome === 'ready' || outcome === 'foreign_offer' ? [] : [panelListing(shown)] });
             observed();
             await finishReading;
             if (outcome === 'loader_gone') {
-                await options.onPartial({ reason: 'partial', anuncios: [salesListing(id)] });
+                await options.onPartial({ reason: 'partial', anuncios: [panelListing(id)] });
                 await detailDelay(55);
             }
-            return { reason: 'complete', anuncios: [salesListing(id, { vendas: 188, media_mensal: 5, rankable: true })] };
+            return { reason: 'complete', anuncios: [panelListing(id, { vendas: 188, media_mensal: 5, rankable: true })] };
         });
         await h.runner.start();
         await firstRead;
@@ -2146,7 +2171,7 @@ async function detailOwnTimeoutKeepsObservedMetricsWithoutCatalogRank() {
     let latePartial, release;
     withDetailCollector(h, async options => {
         await beginObservedDetail(options);
-        const found = salesListing(options.expectedItem.id, { vendas: 100, media_mensal: 5, rankable: options.expectedItem.id === ids[1],
+        const found = panelListing(options.expectedItem.id, { vendas: 100, media_mensal: 5, rankable: options.expectedItem.id === ids[1],
             catalogo: options.expectedItem.id === ids[0], status: options.expectedItem.id === ids[0] ? 'catalogo_sem_evidencia_vendedor' : 'analisado' });
         if (options.expectedItem.id === ids[1]) return { anuncios: [found] };
         await options.onPartial({ anuncios: [found], reason: 'partial', incomplete: true });
@@ -2156,8 +2181,8 @@ async function detailOwnTimeoutKeepsObservedMetricsWithoutCatalogRank() {
     await h.runner.start(); await h.runner.task;
     const published = copy(h.vendors.get('id:111'));
     const byId = new Map(published.anuncios.map(item => [item.id, item]));
-    assert.equal(byId.get(ids[0]).vendas, 100, 'own timeout keeps sales observed before the abort');
-    assert.equal(byId.get(ids[0]).media_mensal, 5);
+    assert.equal(byId.get(ids[0]).vendas, null, 'a partial catalog panel supplies no seller-specific sales');
+    assert.equal(byId.get(ids[0]).media_mensal, null);
     assert.equal(byId.get(ids[0]).rankable, false, 'catalog metrics still require specific seller proof');
     assert.equal(byId.get(ids[1]).rankable, true, 'bounded timeout does not skip the next advertisement');
     assert.equal(h.stopped(), 1);
@@ -2195,13 +2220,13 @@ async function timedOutLatestPartialRespectsIdentityAndTerminalVetoes() {
     withDetailCollector(h, async options => {
         await beginObservedDetail(options);
         const id = options.expectedItem.id;
-        await options.onPartial({ anuncios: [salesListing(id, { vendas: 100, media_mensal: 5, rankable: true })] });
+        await options.onPartial({ anuncios: [panelListing(id, { vendas: 100, media_mensal: 5, rankable: true })] });
         await options.onPartial(invalidResults[ids.indexOf(id)](id));
         return waitForDetailAbort(options.signal);
     });
     await h.runner.start(); await h.runner.task;
     const ads = h.vendors.get('id:111').anuncios;
-    assert(ads.every(item => item.vendas === null && item.media_mensal === null && item.rankable === false),
+    assert(ads.every(item => item.vendas == null && item.media_mensal == null && item.rankable === false),
         'timeout cannot revive data before an item, seller, login or document conflict');
     assert.equal(h.stopped(), invalidResults.length);
     assert.deepEqual(media.attempts, ids);
@@ -2216,7 +2241,7 @@ async function pauseAfterPartialPreservesOriginalAndCursor() {
     const waiting = new Promise(resolve => { entered = resolve; });
     withDetailCollector(h, async options => {
         await beginObservedDetail(options);
-        await options.onPartial({ anuncios: [salesListing(id, { vendas: 100, media_mensal: 5, rankable: true })] });
+        await options.onPartial({ anuncios: [panelListing(id, { vendas: 100, media_mensal: 5, rankable: true })] });
         entered();
         return waitForDetailAbort(options.signal);
     });
@@ -2236,7 +2261,7 @@ async function loginAfterPartialKeepsTheDetailPending() {
     const media = trackRecommendationMedia(h.runner);
     withDetailCollector(h, async options => {
         await beginObservedDetail(options);
-        await options.onPartial({ anuncios: [salesListing(id, { vendas: 100, media_mensal: 5, rankable: true })] });
+        await options.onPartial({ anuncios: [panelListing(id, { vendas: 100, media_mensal: 5, rankable: true })] });
         return { anuncios: [], authRequired: true, reason: 'avant_login_required' };
     });
     await h.runner.start(); await h.runner.task;
@@ -2254,7 +2279,7 @@ async function terminalInvalidResultCannotMergeEarlierAnnouncements() {
         const h = harness(avantFlowPages(), async () => ({ anuncios: [salesListing(id)], incomplete: true }));
         withDetailCollector(h, async options => {
             await beginObservedDetail(options);
-            const anuncios = [salesListing(id, { vendas: 100, media_mensal: 5, rankable: true })];
+            const anuncios = [panelListing(id, { vendas: 100, media_mensal: 5, rankable: true })];
             await options.onPartial({ anuncios, reason: 'partial' });
             return { anuncios, reason, authRequired: reason === 'avant_login_required' };
         });
@@ -2278,9 +2303,9 @@ async function navigationTimeoutIsBoundedAndClearsOldPartial() {
     withDetailCollector(h, async options => {
         if (options.expectedItem.id === ids[1]) {
             await beginObservedDetail(options);
-            return { anuncios: [salesListing(ids[1], { vendas: 100, media_mensal: 5, rankable: true })] };
+            return { anuncios: [panelListing(ids[1], { vendas: 100, media_mensal: 5, rankable: true })] };
         }
-        await options.onPartial({ anuncios: [salesListing(ids[0], { vendas: 999, media_mensal: 999, rankable: true })] });
+        await options.onPartial({ anuncios: [panelListing(ids[0], { vendas: 999, media_mensal: 999, rankable: true })] });
         await options.onNavigationStart();
         return waitForDetailAbort(options.signal);
     });
@@ -2307,7 +2332,7 @@ async function pauseAndResumeSalesDetails() {
                 const error = new Error('interrupted detail'); error.name = 'AbortError'; reject(error);
             }, { once: true }));
         }
-        return { anuncios: [salesListing(id, { vendas: id === 'MLB1000000001' ? 10 : 20, media_mensal: 5, rankable: true })] };
+        return { anuncios: [panelListing(id, { vendas: id === 'MLB1000000001' ? 10 : 20, media_mensal: 5, rankable: true })] };
     });
     await h.runner.start(); await waiting;
     await h.runner.stop('paused'); await h.runner.task;
@@ -2333,12 +2358,12 @@ async function salesDetailLoginKeepsCursor() {
     withDetailCollector(h, async options => {
         await options.browser.navigate(options.url);
         return blocked ? { authRequired: true, reason: 'avant_login_required', anuncios: [] }
-            : { anuncios: [salesListing('MLB1000000001', { vendas: 10, media_mensal: 2, rankable: true })] };
+            : { anuncios: [panelListing('MLB1000000001', { vendas: 10, media_mensal: 2, rankable: true })] };
     });
     await h.runner.start(); await h.runner.task;
     assert.equal(h.saved().status, 'waiting_login');
     assert.equal(h.saved().checkpoint.sellerCollection.index, 0, 'login never advances the pending detail');
-    assert.equal(h.saved().checkpoint.sellerCollection.result.anuncios[0].vendas, 10);
+    assert.equal(h.saved().checkpoint.sellerCollection.result.anuncios[0].vendas, null);
     blocked = false;
     await h.runner.resume('run-1'); await h.runner.task;
     assert.equal(firstPageCalls, 1);
@@ -2378,8 +2403,8 @@ async function legacySalesRecoveryKeepsAllSavedPages() {
     const h = harness(avantFlowPages(), async () => { firstPageCalls += 1; throw new Error('Must preserve saved research cards'); });
     const previous = { ...seller('111'), id: '111', nome: 'Seller 111', seller_key: 'id:111', categoria: 'Historic Category', pending: 0 };
     const listing = Array.from({ length: 105 }, (_value, index) => ({
-        ...salesListing('MLB' + (1000000001 + index), { vendas: index === 102 ? null : 10,
-            media_mensal: undefined, media_vendas_mensal: 2, rankable: true, seller_confirmed: undefined }),
+        ...panelListing('MLB' + (1000000001 + index), { vendas: index === 102 ? null : 10,
+            media_mensal: undefined, media_vendas_mensal: 2, rankable: true }),
         categoria: 'Historic Category', status: 'ranked'
     }));
     const reads = historicResearch(h, [previous], new Map([['id:111', listing]]));
@@ -2387,7 +2412,7 @@ async function legacySalesRecoveryKeepsAllSavedPages() {
     withDetailCollector(h, async options => {
         details.push(options.expectedItem.id);
         await options.browser.navigate(options.url);
-        return { anuncios: [salesListing(options.expectedItem.id, { vendas: 44, media_mensal: 4, rankable: true })] };
+        return { avantDataLoaded: true, anuncios: [panelListing(options.expectedItem.id, { vendas: 44, media_mensal: 4, rankable: true })] };
     });
     await h.runner.resume('run-1'); await h.runner.task;
     assert.deepEqual(reads, [['id:111', 0], ['id:111', 100]], 'read every saved seller page even when old pending counter was zero');
@@ -2410,7 +2435,7 @@ async function reprocessPublishedAvantMetrics() {
     const oldMetrics = { vendas: 100, data_criacao: '24/11/2026', media_vendas_mensal: 3043.75,
         media_mensal_fonte: 'calculado_vendas_dias_avantpro', rankable: true };
     const freshMetrics = { avant_metrics_version: 3, vendas: 188, vendas_exibicao: '188', vendas_rotulo: 'vendas estimadas',
-        data_criacao: 'mar/2024 (aprox.)', media_vendas_mensal_exibicao: '5/Mês', media_mensal: 5,
+        data_criacao: 'mar/2024 (aprox.)', dataCriacaoFonte: 'avantpro_dom_estruturado', media_vendas_mensal_exibicao: '5/Mês', media_mensal: 5,
         media_mensal_rotulo: 'vendas mensais', avant_detail_observed: true, rankable: true };
     const ids = ['MLB1000000661', 'MLB1000000662', 'MLB1000000663'];
     const listings = [
@@ -2425,7 +2450,7 @@ async function reprocessPublishedAvantMetrics() {
     withDetailCollector(h, async ({ expectedItem }) => {
         consulted.push(expectedItem.id);
         return expectedItem.id === ids[0]
-            ? { reason: 'complete', anuncios: [salesListing(ids[0], freshMetrics)] }
+            ? { reason: 'complete', avantDataLoaded: true, anuncios: [salesListing(ids[0], freshMetrics)] }
             : { reason: 'timeout', anuncios: [] };
     });
     h.runner.collector.AVANT_METRICS_VERSION = 3;
@@ -2460,7 +2485,7 @@ async function legacyUnavailableSellerPreservesAdsAndContinues() {
     withDetailCollector(h, async options => {
         details.push(options.seller.id);
         await options.browser.navigate(options.url);
-        return { anuncios: [salesListing(options.expectedItem.id, { seller_id: '222', seller_perfil_url: sellers[1].perfilUrl,
+        return { avantDataLoaded: true, anuncios: [panelListing(options.expectedItem.id, { seller_id: '222', seller_perfil_url: sellers[1].perfilUrl,
             vendas: 10, media_mensal: 2, rankable: true })] };
     });
     await h.runner.resume('run-1'); await h.runner.task;
@@ -2487,14 +2512,9 @@ async function legacyPartialSalesRequireTheirOwnProvenance() {
     });
     await h.runner.resume('run-1'); await h.runner.task;
     const byId = new Map(h.vendors.get('id:111').anuncios.map(item => [item.id, item]));
-    assert.equal(byId.get('MLB1000000001').vendas, 100, 'historical Avant total with matching seller stays valid even when seller_confirmed was not persisted');
-    assert.equal(byId.get('MLB1000000001').media_vendas_mensal, 10);
-    assert.equal(byId.get('MLB1000000001').rankable, true);
-    assert.equal(byId.get('MLB1000000002').vendas, 999, 'preserve a previous visible value with unconfirmed source');
-    assert.equal(byId.get('MLB1000000002').vendasFonte, 'mercadolivre_badge');
-    assert.equal(byId.get('MLB1000000002').rankable, false, 'public badge cannot become an Avant total by merging monthly data');
-    assert.equal(byId.get('MLB1000000003').vendas, 888);
-    assert.equal(byId.get('MLB1000000003').rankable, false, 'historical data from another Avant seller remains pending');
+    for (const id of ['MLB1000000001', 'MLB1000000002', 'MLB1000000003']) {
+        assert.equal(byId.get(id).rankable, false, 'an incomplete detail cannot combine new monthly sales with an old total');
+    }
     assert.equal(h.saved().status, 'completed_partial');
 }
 
@@ -2508,30 +2528,34 @@ async function freshCompleteDetailReplacesUnconfirmedOptionalMetrics() {
     const h = harness(avantFlowPages(), async () => ({ anuncios: ads, incomplete: true, reason: 'avant_data_incomplete' }));
     withDetailCollector(h, async options => {
         await options.browser.navigate(options.url);
-        return { anuncios: [options.expectedItem.id === 'MLB1000000001'
-            ? salesListing('MLB1000000001', { vendas: 100, data_criacao: '01/01/2020', dataCriacaoFonte: 'avantpro_dom_estruturado', seller_perfil_url: '', rankable: true })
-            : salesListing('MLB1000000002', { vendas: 50, media_mensal: 5, data_criacao: '', rankable: true })] };
+        if (options.expectedItem.id === 'MLB1000000001') {
+            return { avantDataLoaded: true, anuncios: [panelListing(options.expectedItem.id, {
+                vendas: 100, media_mensal: 3, data_criacao: '01/01/2020', seller_perfil_url: '', rankable: true
+            })] };
+        }
+        return { reason: 'avant_data_incomplete', anuncios: [panelListing(options.expectedItem.id, {
+            vendas: 50, media_mensal: 5, data_criacao: '', rankable: false
+        })] };
     });
     await h.runner.start(); await h.runner.task;
     const byId = new Map(h.vendors.get('id:111').anuncios.map(item => [item.id, item]));
     const derived = byId.get('MLB1000000001'), direct = byId.get('MLB1000000002');
     assert.equal(derived.rankable, true, 'new complete metrics with numeric seller ID alone can replace unconfirmed catalog data');
     assert.equal(derived.vendas, 100);
-    assert.equal(derived.media_mensal, null, 'old aggregate monthly value must not block freshly confirmed complete metrics');
+    assert.equal(derived.media_mensal, 3, 'the confirmed monthly value replaces the unconfirmed card value');
     assert.equal(derived.data_criacao, '01/01/2020');
     assert.equal(derived.titulo, 'Original card');
     assert.equal(derived.preco, 12);
-    assert.equal(direct.rankable, true);
-    assert.equal(direct.data_criacao, '', 'an old unconfirmed creation date cannot override a fresh direct monthly metric');
-    assert.equal(direct.media_vendas_mensal, 5);
-    assert.equal(h.saved().status, 'completed');
+    assert.equal(direct.rankable, false, 'a prior creation date cannot fill a gap in the current panel');
+    assert.notEqual(direct.data_criacao, '01/01/1980');
+    assert.equal(h.saved().status, 'completed_partial');
 }
 
 async function retryPublishedPendingAfterVersionTwo() {
     let available = false;
     const h = harness(avantFlowPages());
     const previous = { ...seller('111'), id: '111', nome: 'Seller 111', seller_key: 'id:111', categoria: 'Historic Category', pending: 18 };
-    const listing = Array.from({ length: 48 }, (_value, index) => salesListing('MLB' + (1000000001 + index), {
+    const listing = Array.from({ length: 48 }, (_value, index) => panelListing('MLB' + (1000000001 + index), {
         vendas: index < 30 ? 100 : null, media_mensal: index < 30 ? 10 : null,
         rankable: index < 30, categoria: 'Historic Category'
     }));
@@ -2542,7 +2566,9 @@ async function retryPublishedPendingAfterVersionTwo() {
     withDetailCollector(h, async options => {
         calls.push(options.expectedItem.id);
         await options.browser.navigate(options.url);
-        return { anuncios: available ? [salesListing(options.expectedItem.id, { vendas: 100, media_mensal: 10, rankable: true })] : [] };
+        return available
+            ? { avantDataLoaded: true, anuncios: [panelListing(options.expectedItem.id, { vendas: 100, media_mensal: 10, rankable: true })] }
+            : { reason: 'timeout', anuncios: [] };
     });
     await h.runner.resume('run-1'); await h.runner.task;
     assert.equal(calls.length, 18, 'a version two job still consults its eighteen published incomplete advertisements');
@@ -2584,7 +2610,7 @@ async function interruptedPublishedRoundKeepsItsDetailCursor() {
                 const error = new Error('interrupted detail'); error.name = 'AbortError'; reject(error);
             }, { once: true }));
         }
-        return { anuncios: [salesListing(id, { vendas: 100, media_mensal: 10, rankable: true })] };
+        return { avantDataLoaded: true, anuncios: [panelListing(id, { vendas: 100, media_mensal: 10, rankable: true })] };
     });
     await h.runner.resume('run-1'); await waiting;
     await h.runner.stop('paused'); await h.runner.task;
@@ -2620,7 +2646,7 @@ async function failedSavedProfileRetriesOnNextRound() {
     withDetailCollector(h, async options => {
         calls.push(options.seller.id);
         await options.browser.navigate(options.url);
-        return { anuncios: [salesListing(options.expectedItem.id, { seller_id: options.seller.id,
+        return { avantDataLoaded: true, anuncios: [panelListing(options.expectedItem.id, { seller_id: options.seller.id,
             seller_perfil_url: options.seller.perfilUrl, vendas: 100, media_mensal: 10, rankable: true })] };
     });
     await h.runner.resume('run-1'); await h.runner.task;
@@ -2650,7 +2676,7 @@ async function recoveryPreservesRealCategoryWarnings() {
     withDetailCollector(h, async options => {
         await options.browser.navigate(options.url);
         h.runner.incomplete(realWarning);
-        return { anuncios: [salesListing(options.expectedItem.id, { vendas: 100, media_mensal: 10, rankable: true })] };
+        return { avantDataLoaded: true, anuncios: [panelListing(options.expectedItem.id, { vendas: 100, media_mensal: 10, rankable: true })] };
     });
     await h.runner.resume('run-1'); await h.runner.task;
     assert.equal(h.saved().checkpoint.salesRecoveryPending, false);
@@ -2674,7 +2700,7 @@ async function publishedRecoveryWaitsForUnpublishedDetailCheckpoint() {
     h.restoreCheckpoint({ ...saved, checkpoint: { ...saved.checkpoint, categoryIndex: 0, salesCollectionVersion: 2,
         seenSeedIds: [], page: { url: `${base}/a`, nextUrl: '', index: 0, anuncios: [{ id: 'seed-a', url: `${base}/product-a` }] },
         sellerCollection: { sellerKey: 'id:111', url: `${base}/anuncios/111`, index: 1,
-            result: { anuncios: [salesListing('MLB1000000001', { vendas: 100, media_mensal: 10, rankable: true }),
+            result: { anuncios: [panelListing('MLB1000000001', { vendas: 100, media_mensal: 10, rankable: true }),
                 salesListing('MLB1000000002')], reason: 'avant_data_incomplete', incomplete: true }
         }
     } });
@@ -2682,7 +2708,7 @@ async function publishedRecoveryWaitsForUnpublishedDetailCheckpoint() {
     withDetailCollector(h, async options => {
         calls.push([options.seller.id, options.expectedItem.id]);
         await options.browser.navigate(options.url);
-        return { anuncios: [salesListing(options.expectedItem.id, { seller_id: options.seller.id, seller_perfil_url: options.seller.perfilUrl,
+        return { avantDataLoaded: true, anuncios: [panelListing(options.expectedItem.id, { seller_id: options.seller.id, seller_perfil_url: options.seller.perfilUrl,
             vendas: 100, media_mensal: 10, rankable: true })] };
     });
     await h.runner.resume('run-1'); await h.runner.task;
@@ -2718,7 +2744,7 @@ async function interruptedUnpublishedSellerFailurePreservesItsCheckpoint() {
         page: { url: `${base}/a`, nextUrl: '', index: 0, anuncios: [{ id: 'seed-a', url: `${base}/product-a` },
             { id: 'seed-b', url: `${base}/product-b` }] },
         sellerCollection: { sellerKey: 'id:111', url: `${base}/anuncios/111`, index: 1,
-            result: { anuncios: [salesListing('MLB1000000001', { vendas: 100, media_mensal: 10, rankable: true }),
+            result: { anuncios: [panelListing('MLB1000000001', { vendas: 100, media_mensal: 10, rankable: true }),
                 salesListing('MLB1000000002')], reason: 'avant_data_incomplete', incomplete: true }
         }
     } });
@@ -2726,7 +2752,8 @@ async function interruptedUnpublishedSellerFailurePreservesItsCheckpoint() {
     withDetailCollector(h, async options => {
         calls.push(options.expectedItem.id);
         await options.browser.navigate(options.url);
-        return { anuncios: [salesListing(options.expectedItem.id, { vendas: 100, media_mensal: 10, rankable: true })] };
+        return { avantDataLoaded: true, anuncios: [panelListing(options.expectedItem.id, { seller_id: options.seller.id,
+            seller_perfil_url: options.seller.perfilUrl, vendas: 100, media_mensal: 10, rankable: true })] };
     });
     await h.runner.resume('run-1'); await h.runner.task;
     assert.equal(h.saved().status, 'failed', 'a transient error on an interrupted seller leaves a resumable failure');
@@ -2739,7 +2766,7 @@ async function interruptedUnpublishedSellerFailurePreservesItsCheckpoint() {
     assert(!h.visited.includes(`${base}/product-b`), 'the next seller cannot overwrite the unpublished detail checkpoint');
     unavailable = false;
     await h.runner.resume('run-1'); await h.runner.task;
-    assert.deepEqual(calls, ['MLB1000000002'], 'retry resumes only the interrupted detail');
+    assert.deepEqual(calls, ['MLB1000000002', 'MLB1000000003'], 'resume finishes the interrupted detail and opens the next seller offer');
     assert.equal(firstPageCalls, 1, 'subsequent seller collection begins only after the checkpoint is safely published');
     assert.equal(h.vendors.get('id:111').anuncios.length, 2);
     assert(h.vendors.get('id:111').anuncios.every(item => item.rankable));
@@ -3018,7 +3045,7 @@ async function recoveryPreservesInterruptedSellerCollection() {
     const b = { key: 'b', nome: 'B', url: 'https://lista.mercadolivre.com.br/pecas/b/' };
     const seed = { id: 'interrupted-seed', url: base + '/product-interrupted' };
     const listingUrl = base + '/anuncios/222';
-    const ads = [salesListing('MLB1000000001', { seller_id: '222', seller_perfil_url: base + '/perfil/222', vendas: 40, media_mensal: 10, rankable: true }),
+    const ads = [panelListing('MLB1000000001', { seller_id: '222', seller_perfil_url: base + '/perfil/222', vendas: 40, media_mensal: 10, rankable: true }),
         salesListing('MLB1000000002', { seller_id: '222', seller_perfil_url: base + '/perfil/222', vendas: 20 })];
     for (const proven of [true, false]) {
         let firstPages = 0;
@@ -3028,7 +3055,7 @@ async function recoveryPreservesInterruptedSellerCollection() {
         withDetailCollector(h, async options => {
             details.push(options.expectedItem.id);
             await options.browser.navigate(options.url);
-            return { anuncios: [salesListing(options.expectedItem.id, { seller_id: '222', seller_perfil_url: base + '/perfil/222', vendas: 20, media_mensal: 5, rankable: true })] };
+            return { anuncios: [panelListing(options.expectedItem.id, { seller_id: '222', seller_perfil_url: base + '/perfil/222', vendas: 20, media_mensal: 5, rankable: true })] };
         });
         const collection = { sellerKey: 'id:222', url: listingUrl, index: 1,
             result: { anuncios: copy(ads), incomplete: true, reason: 'avant_data_incomplete' },
@@ -3129,12 +3156,12 @@ async function nextDetailBatchWaitsForEveryOpenPanel() {
             await beginObservedDetail(options);
             started.push(id);
             if (id === ids[7]) {
-                await options.onPartial({ reason: 'partial', avantPanelLoading: true, anuncios: [salesListing(id)] });
+                await options.onPartial({ reason: 'partial', avantPanelLoading: true, anuncios: [panelListing(id)] });
                 await lastPanel;
             } else if (id !== ids[8]) {
                 await firstSeven;
             }
-            return { reason: 'complete', anuncios: [salesListing(id, { vendas: 25, media_mensal: 5, rankable: true })] };
+            return { reason: 'complete', anuncios: [panelListing(id, { vendas: 25, media_mensal: 5, rankable: true })] };
         });
         await h.runner.start();
         try {
@@ -3173,7 +3200,7 @@ async function nextDetailBatchWaitsForEveryOpenPanel() {
                 const id = options.expectedItem.id;
                 resumedIds.push(id);
                 if (id === ids[7]) await eighthReady;
-                return { reason: 'complete', anuncios: [salesListing(id, { vendas: 25, media_mensal: 5, rankable: true })] };
+                return { reason: 'complete', anuncios: [panelListing(id, { vendas: 25, media_mensal: 5, rankable: true })] };
             });
             await resumed.runner.resume(paused.id);
             try {
@@ -3207,8 +3234,8 @@ async function internationalDetailKeepsOtherOffersAndTheResumeCursor() {
             await beginObservedDetail(options);
             if (id === foreign) return { reason: 'international_offer', anuncios: [], incomplete: false };
             if (id === held) await release.promise;
-            return { reason: 'complete', avantDataLoaded: true, anuncios: [salesListing(id,
-                { vendas: 25, media_mensal: 5, data_criacao: '01/01/2020', avant_metrics_version: 3, rankable: true })] };
+            return { reason: 'complete', avantDataLoaded: true, anuncios: [panelListing(id,
+                { vendas: 25, media_mensal: 5, data_criacao: '01/01/2020', avant_metrics_version: 3, avant_detail_observed: true, rankable: true })] };
         });
         h.runner.collector.hasAvantDetailData = shared.hasAvantDetailData;
         return h;
@@ -3280,24 +3307,24 @@ async function automaticDetailRetryKeepsTheOtherOffersOpen() {
             const id = options.expectedItem.id;
             calls.push({ id, browser: options.browser, at: Date.now() });
             await beginObservedDetail(options);
-            const item = salesListing(id, { vendas: 20, media_mensal: 2, data_criacao: '01/02/2025',
-                avant_metrics_version: 3, rankable: true });
+            const item = panelListing(id, { vendas: 20, media_mensal: 2, data_criacao: '01/02/2025',
+                avant_metrics_version: 3, avant_detail_observed: true, rankable: true });
             if (id === firstId && callsFor(id).length === 1) {
                 if (outcome === 'panel') {
                     await options.onPartial({ reason: 'partial', avantDataPending: true,
-                        avantDetailProgress: { phase: 'missing_fields', missingFields }, anuncios: [salesListing(id)] });
+                        avantDetailProgress: { phase: 'missing_fields', missingFields }, anuncios: [panelListing(id)] });
                     await failPanel.promise;
                     throw new Error('Temporary fixture error reading the Avant panel');
                 }
                 if (outcome === 'spinner') {
                     await options.onPartial({ reason: 'partial', avantDataPending: true, avantPanelLoading: true,
-                        avantDetailProgress: { phase: 'loading', missingFields }, anuncios: [salesListing(id)] });
+                        avantDetailProgress: { phase: 'loading', missingFields }, anuncios: [panelListing(id)] });
                     return waitForDetailAbort(options.signal);
                 }
             }
             if (id === siblingId) {
                 await options.onPartial({ reason: 'partial', avantDataPending: true,
-                    avantDetailProgress: { phase: 'loading', missingFields }, anuncios: [salesListing(id)] });
+                    avantDetailProgress: { phase: 'loading', missingFields }, anuncios: [panelListing(id)] });
                 await confirmSibling.promise;
                 await options.onPartial({ reason: 'partial', avantDataPending: false,
                     avantDetailProgress: { phase: 'confirming', missingFields: [] }, anuncios: [item] });
@@ -3390,9 +3417,10 @@ async function exhaustedAvantOfferStaysPendingAfterResume() {
     const ids = Array.from({ length: 9 }, (_, index) => 'MLB' + (1000000470 + index));
     const [failedId] = ids, siblingId = ids[7], nextId = ids[8];
     const shared = require('../static/pesquisa-mercado/shared-collector');
-    // An otherwise rankable card still needs its creation date from the offer panel.
+    // Complete metrics displayed on a card cannot replace its individual panel.
     const cards = ids.map(id => salesListing(id, id === failedId
-        ? { vendas: 20, media_mensal: 2, avant_metrics_version: 3, rankable: true } : {}));
+        ? { vendas: 20, media_mensal: 2, data_criacao: '05/03/2025', media_mensal_rotulo: 'vendas mensais',
+            avant_metrics_version: 3, rankable: true } : {}));
     const interval = 400, calls = [], finishSibling = Promise.withResolvers();
     const attempts = id => calls.filter(call => call === id).length;
     const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -3418,13 +3446,21 @@ async function exhaustedAvantOfferStaysPendingAfterResume() {
             calls.push(id);
             await beginObservedDetail(options);
             if (id === failedId && attempts(id) <= 3) {
-                if (attempts(id) < 3) throw new Error('Fixture panel unavailable');
+                if (attempts(id) < 3) {
+                    const wrongOffer = attempts(id) === 1;
+                    const other = panelListing(wrongOffer ? ids[1] : id, {
+                        seller_id: wrongOffer ? '111' : '222', seller_perfil_url: base + '/perfil/' + (wrongOffer ? '111' : '222'),
+                        vendas: 999, media_mensal: 30, data_criacao: '01/02/2020', avant_metrics_version: 3,
+                        media_mensal_rotulo: 'vendas mensais', avant_detail_observed: true, rankable: true
+                    });
+                    return { reason: 'complete', avantDataLoaded: true, anuncios: [other] };
+                }
                 await options.onPartial({ reason: 'partial', avantDataPending: true, avantPanelLoading: true,
                     avantDetailProgress: { phase: 'loading', missingFields: ['data_criacao'] }, anuncios: [cards[0]] });
                 return waitForDetailAbort(options.signal);
             }
-            const item = salesListing(id, { vendas: 10, media_mensal: 2, data_criacao: '01/02/2020',
-                media_mensal_rotulo: 'vendas mensais', avant_metrics_version: 3, rankable: true });
+            const item = panelListing(id, { vendas: 10, media_mensal: 2, data_criacao: '01/02/2020',
+                media_mensal_rotulo: 'vendas mensais', avant_metrics_version: 3, avant_detail_observed: true, rankable: true });
             if (id === siblingId) {
                 await options.onPartial({ reason: 'partial', avantDataPending: false,
                     avantDetailProgress: { phase: 'confirming', missingFields: [] }, anuncios: [item] });
@@ -3480,6 +3516,8 @@ async function exhaustedAvantOfferStaysPendingAfterResume() {
         await h.runner.task;
         const publication = h.vendors.get('id:111');
         const pending = publication.anuncios.find(item => item.id === failedId);
+        assert.notEqual(pending.avant_detail_observed, true, 'a complete panel for another offer or seller cannot confirm this offer');
+        assert.notEqual(pending.vendas, 999, 'another offer or seller cannot supply sales for the expected offer');
         assert.deepEqual([pending.rankable, pending.rank, pending.erro],
             [false, null, 'O Avant Pro não confirmou os dados após 3 tentativas.']);
         assert.equal(publication.anuncios.filter(item => item.rankable).length, 8);
@@ -3516,7 +3554,7 @@ async function confirmedLowerBoundReplacesAnEarlierExactCount() {
         const id = options.expectedItem.id;
         attempted.push(id);
         await beginObservedDetail(options);
-        const observed = salesListing(id, { avant_metrics_version: 3, avant_seller_id: '111',
+        const observed = panelListing(id, { avant_metrics_version: 3, avant_detail_observed: true, avant_seller_id: '111',
             media_mensal: 5, media_vendas_mensal: 5, media_mensal_rotulo: 'vendas mensais',
             data_criacao: '01/02/2025', dataCriacaoFonte: 'avantpro_dom_estruturado',
             ...(id === ids[0] ? { vendas: null, vendasFonte: '', vendas_rotulo: 'vendidos', vendas_exibicao: '+25',
@@ -3530,6 +3568,75 @@ async function confirmedLowerBoundReplacesAnEarlierExactCount() {
     const ad = h.vendors.get('id:111').anuncios.find(item => item.id === ids[0]);
     assert.deepEqual([ad.vendas, ad.vendas_limite_inferior, ad.vendas_exibicao, ad.data_criacao, ad.media_vendas_mensal, ad.rankable, ad.rank],
         [null, '+25', '+25', '01/02/2025', 5, false, null], '75 old sales cannot replace the new displayed lower bound');
+}
+
+async function individualPanelsVerifyEveryCompleteCard() {
+    // These titles identify the reported example. All IDs, sellers and measurements are synthetic.
+    const titles = [
+        'Kit 300 Elástico Reforçado Latex Borracha P/ Dinheiro Nº18',
+        '1000 Un Elástico Gominha Silicone 0,9mmx32mm Não...',
+        'Elástico de Borracha Premier Amarelo 1kg Pacote C/ 1200 Unid',
+        'Elástico Super Amarelo No 18 Com 2200 Un. Mercur 21785'
+    ];
+    const cards = titles.map((titulo, index) => salesListing('MLB' + (1000099811 + index), {
+        titulo, ordem_coleta: index + 1, avant_metrics_version: 3, data_criacao: '01/02/2025',
+        vendas: index === 1 ? 0 : 776, media_mensal: index === 1 ? 0 : 25,
+        media_mensal_rotulo: 'vendas mensais', rankable: true, status: 'analisado'
+    }));
+    const visits = [], held = cards[1], sales = [13, 0, 42, 67];
+    const shared = require('../static/pesquisa-mercado/shared-collector');
+    const create = (pauseOnHeld) => {
+        const h = harness(avantFlowPages(), async () => ({ anuncios: copy(cards), reason: 'complete' }));
+        withDetailCollector(h, async options => {
+            const index = cards.findIndex(card => card.id === options.expectedItem.id);
+            assert(index >= 0);
+            const card = cards[index];
+            assert.equal(options.expectedItem.url, card.url);
+            await beginObservedDetail(options);
+            assert.equal(options.browser.getURL(), card.url);
+            visits.push(card.id);
+            if (pauseOnHeld && card === held) {
+                await options.onPartial({ reason: 'partial', avantDataPending: true, avantPanelLoading: true,
+                    avantDetailProgress: { phase: 'loading', missingFields: ['vendas'] }, anuncios: [] });
+                return waitForDetailAbort(options.signal);
+            }
+            const individual = { ...card, vendas: sales[index], media_mensal: sales[index] === 0 ? 0 : index + 1,
+                data_criacao: '04/03/2025', dataCriacaoFonte: 'avantpro_dom_estruturado', avant_detail_observed: true };
+            return { reason: 'complete', avantDataLoaded: true, anuncios: [individual] };
+        });
+        Object.assign(h.runner.collector, { AVANT_METRICS_VERSION: shared.AVANT_METRICS_VERSION,
+            hasAvantDetailData: shared.hasAvantDetailData });
+        return h;
+    };
+    let h = create(true);
+    try {
+        await h.runner.start();
+        await untilDetail(() => visits.includes(held.id));
+        assert.equal(h.vendors.size, 0, 'the four complete-looking cards cannot publish their storefront');
+        await h.runner.stop('paused'); await h.runner.task;
+        const paused = h.saved(), savedItems = paused.checkpoint.sellerCollection.result.anuncios;
+        assert.deepEqual(visits, cards.slice(0, 2).map(card => card.id));
+        assert.equal(savedItems.find(item => item.id === cards[0].id).avant_detail_observed, true);
+        for (const item of savedItems.filter(item => item.id !== cards[0].id)) {
+            assert.notEqual(item.avant_detail_observed, true, 'an unopened or loading panel cannot confirm an offer');
+        }
+        h = create(false);
+        h.restoreCheckpoint(paused);
+        await h.runner.resume(paused.id); await h.runner.task;
+        assert.equal(h.saved().status, 'completed');
+        assert.deepEqual(visits, [cards[0].id, held.id, ...cards.slice(1).map(card => card.id)],
+            'resume reopens the interrupted panel and then visits every remaining offer once');
+        const publication = h.vendors.get('id:111').anuncios;
+        assert.equal(publication.length, cards.length);
+        for (const [index, card] of cards.entries()) {
+            const item = publication.find(row => row.id === card.id);
+            assert.deepEqual([item.titulo, item.vendas, item.data_criacao, item.avant_detail_observed, item.rankable],
+                [card.titulo, sales[index], '04/03/2025', true, true]);
+        }
+    } finally {
+        if (h.runner.task) await h.runner.stop('cancelled');
+        await h.runner.task;
+    }
 }
 
 async function parallelDetailsOnlyRetryMissing() {
@@ -3550,12 +3657,13 @@ async function parallelDetailsOnlyRetryMissing() {
         assert.equal(options.browser.getURL(), options.url, 'each concurrent navigation keeps its own document');
         activeBrowsers.delete(options.browser);
         const available = id !== ids[2] && (id !== ids[1] || attempt >= 2);
-        return { anuncios: available ? [salesListing(id, { vendas: 50, media_mensal: 5, rankable: true })] : [] };
+        return { anuncios: available ? [panelListing(id, { vendas: id === ids[0] ? 0 : 50,
+            media_mensal: id === ids[0] ? 0 : 5, rankable: true })] : [] };
     });
     await h.runner.start(); await h.runner.task;
     assert.equal(peak, 8, 'at most eight advertisements are consulted together even when more are pending');
     assert.equal(browsers.length, 8, 'the main browser and seven auxiliary browsers service the entire queue');
-    assert(!attempts.has(ids[0]), 'an advertisement already complete with zero values never enters the detail queue');
+    assert.equal(attempts.get(ids[0]), 1, 'the panel confirms zero values once and leaves the retry queue');
     assert.equal(attempts.get(ids[1]), 2, 'a recovered advertisement leaves all later retry rounds');
     assert.equal(attempts.get(ids[2]), 3, 'only a still missing advertisement reaches the third consultation');
     for (const id of ids.slice(3)) assert.equal(attempts.get(id), 1);
@@ -3566,7 +3674,7 @@ async function parallelDetailsOnlyRetryMissing() {
     assert(browsers.slice(1).every(browser => browser.finishes.includes('completed_partial')));
 }
 
-async function optionalDetailDoesNotDelayMissingDetails() {
+async function completeCardRemainsPendingWithoutPanel() {
     const [enrichmentId, pendingId] = ['MLB1000000461', 'MLB1000000462'];
     const listings = [
         salesListing(enrichmentId, { avant_metrics_version: 3, vendas: 188, media_mensal: 5,
@@ -3585,11 +3693,11 @@ async function optionalDetailDoesNotDelayMissingDetails() {
 
     await h.runner.start(); await h.runner.task;
 
-    assert.equal(attempts.filter(id => id === enrichmentId).length, 1);
+    assert.equal(attempts.filter(id => id === enrichmentId).length, 3);
     assert.equal(attempts.filter(id => id === pendingId).length, 3);
     const published = h.vendors.get('id:111').anuncios.find(item => item.id === enrichmentId);
-    assert.equal(published.rankable, true);
-    assert.equal(published.media_vendas_mensal, 5);
+    assert.equal(published.rankable, false);
+    assert.equal(published.media_vendas_mensal, null);
 }
 
 async function stalledAvantPanelRemainsPendingAndRetryable() {
@@ -3603,10 +3711,10 @@ async function stalledAvantPanelRemainsPendingAndRetryable() {
         const attempt = (attempts.get(id) || 0) + 1;
         attempts.set(id, attempt);
         if (id === recoveredId && attempt === 2) {
-            return { reason: 'complete', anuncios: [salesListing(id, { avant_metrics_version: 3,
+            return { reason: 'complete', anuncios: [panelListing(id, { avant_metrics_version: 3,
                 avant_detail_observed: true, vendas: 188, media_mensal: 5, rankable: true })] };
         }
-        return { reason: 'timeout', avantPanelLoading: true, anuncios: [salesListing(id, { avant_metrics_version: 3 })] };
+        return { reason: 'timeout', avantPanelLoading: true, anuncios: [panelListing(id, { avant_metrics_version: 3 })] };
     });
     h.runner.collector.AVANT_METRICS_VERSION = 3;
 
@@ -3632,10 +3740,10 @@ async function parallelDetailsPauseKeepsOutOfOrderAttempts() {
         firstCalls.push(id);
         await options.browser.navigate(options.url);
         if (id === ids[1]) return { anuncios: [] };
-        if (id === ids[2]) return { anuncios: [salesListing(id, { vendas: 20, media_mensal: 2, rankable: true })] };
+        if (id === ids[2]) return { anuncios: [panelListing(id, { vendas: 20, media_mensal: 2, rankable: true })] };
         // Deliberately ignore abort to prove late callbacks cannot mutate state.
         await new Promise(resolve => releases.push(resolve));
-        const late = { anuncios: [salesListing(id, { vendas: 999, media_mensal: 99, rankable: true })] };
+        const late = { anuncios: [panelListing(id, { vendas: 999, media_mensal: 99, rankable: true })] };
         options.onPartial(late);
         return late;
     });
@@ -3655,7 +3763,7 @@ async function parallelDetailsPauseKeepsOutOfOrderAttempts() {
     restarted.restoreCheckpoint(paused); parallelDetailBrowsers(restarted);
     withDetailCollector(restarted, async options => {
         resumedCalls.push(options.expectedItem.id);
-        return { anuncios: [salesListing(options.expectedItem.id, { vendas: 30, media_mensal: 3, rankable: true })] };
+        return { anuncios: [panelListing(options.expectedItem.id, { vendas: 30, media_mensal: 3, rankable: true })] };
     });
     await restarted.runner.resume('run-1'); await restarted.runner.task;
     assert(!resumedCalls.includes(ids[1]), 'an unsuccessful detail already attempted in this round is not repeated on resume');
@@ -3703,7 +3811,7 @@ async function parallelDetailTimeoutOnlyStopsItsBrowser() {
         await options.browser.navigate(options.url);
         if (options.expectedItem.id === ids[0]) return waitForDetailAbort(options.signal);
         await detailDelay(1);
-        return { anuncios: [salesListing(options.expectedItem.id, { vendas: 60, media_mensal: 6, rankable: true })] };
+        return { anuncios: [panelListing(options.expectedItem.id, { vendas: 60, media_mensal: 6, rankable: true })] };
     });
     await h.runner.start(); await h.runner.task;
     assert.equal(calls.length, 6, 'a timed-out consultation does not prevent the remaining advertisements');
@@ -3716,7 +3824,7 @@ async function parallelDetailTimeoutOnlyStopsItsBrowser() {
 
 
 function unprovedCatalogListing(id, metrics = {}) {
-    return salesListing(id, { url: `${base}/fixture/p/MLB9999999?wid=${id}`, catalogo: true,
+    return salesListing(id, { url: `${base}/fixture/p/MLB9999999?wid=${id}`, catalogo: true, avant_metrics_version: 3,
         vendas: 100, media_mensal: 5, data_criacao: '01/01/2020', vendas_rotulo: 'vendidos',
         dataCriacaoFonte: 'avantpro_dom_estruturado', status: 'catalogo_sem_evidencia_vendedor',
         ...metrics });
@@ -3739,7 +3847,7 @@ async function catalogDetailsAreConsultedOnceWithoutInventingRank() {
     assert.deepEqual(delays, [], 'terminal catalog evidence does not schedule automatic backoff rounds');
     const publication = h.vendors.get('id:111');
     assert.equal(publication.anuncios.length, 48);
-    assert(publication.anuncios.every(item => item.vendas === 100 && item.media_mensal === 5), 'visible catalog metrics remain preserved');
+    assert(publication.anuncios.every(item => item.vendas == null && item.media_mensal == null), 'catalog aggregates cannot be attributed to the seller');
     assert(publication.anuncios.every(item => item.rankable === false && item.rank === null), 'aggregate catalog metrics cannot become seller rankings');
     assert.equal(h.saved().status, 'completed_partial');
     assert(h.events.some(event => /consultados: 48 de 48 nesta tentativa; validados: 0; pendentes: 48; sem reconsulta automatica: 48/.test(event.job.progress.detail)),
@@ -3760,15 +3868,15 @@ async function mixedDetailsOnlyRetryTransientFailures() {
         calls.push(id); attempts.set(id, (attempts.get(id) || 0) + 1);
         await options.browser.navigate(options.url);
         if (id === ids[0]) return { anuncios: [unprovedCatalogListing(id)], reason: 'avant_data_incomplete' };
-        if (id === ids[1]) return { anuncios: [salesListing(id, { seller_id: '222', seller_perfil_url: `${base}/perfil/222`,
+        if (id === ids[1]) return { anuncios: [panelListing(id, { seller_id: '222', seller_perfil_url: `${base}/perfil/222`,
             seller_confirmed: true, vendas: 999, media_mensal: 999, rankable: true, status: 'analisado' })], reason: 'complete' };
         if (id === ids[2]) return { anuncios: [], reason: 'no_listings_detected' };
         if (id === ids[5]) return { anuncios: [unprovedCatalogListing(id, { vendas_rotulo: 'vendas do anuncio', avant_seller_id: '111',
-            rankable: true, status: 'analisado' })], reason: 'complete' };
-        return { anuncios: [salesListing(id, { vendas: 20, media_mensal: 2, rankable: true, status: 'analisado' })], reason: 'complete' };
+            avant_detail_observed: true, rankable: true, status: 'analisado' })], reason: 'complete' };
+        return { anuncios: [panelListing(id, { vendas: 20, media_mensal: 2, rankable: true, status: 'analisado' })], reason: 'complete' };
     });
     await h.runner.start(); await h.runner.task;
-    assert.deepEqual(ids.map(id => attempts.get(id) || 0), [1, 1, 3, 1, 0, 1],
+    assert.deepEqual(ids.map(id => attempts.get(id) || 0), [1, 1, 3, 1, 1, 1],
         'catalog and conflicting sellers stop after one final detail; only the empty response retries three times');
     assert.deepEqual(delays, [5000, 15000]);
     const ads = new Map(h.vendors.get('id:111').anuncios.map(item => [item.id, item]));
@@ -3809,7 +3917,7 @@ async function missingAvantEvidenceRemainsRetryable() {
         withDetailCollector(h, async () => ++attempts === 1
             ? { anuncios: [unprovedCatalogListing(id, variant.metrics)], reason: 'avant_data_incomplete', incomplete: true }
             : { anuncios: [unprovedCatalogListing(id, { vendas_rotulo: 'vendas do anuncio', avant_seller_id: '111',
-                rankable: true, status: 'analisado' })], reason: 'complete' });
+                avant_detail_observed: true, rankable: true, status: 'analisado' })], reason: 'complete' });
         await h.runner.start(); await h.runner.task;
         assert.equal(attempts, 2, `${variant.name} cannot permanently reject a detail before Avant evidence is available`);
         assert.deepEqual(delays, [5000]);
@@ -3893,7 +4001,7 @@ async function terminalDetailDecisionsSurviveRestartPublicationAndNewGeneration(
     restarted.restoreCheckpoint(h.saved());
     withDetailCollector(restarted, async options => {
         resumedCalls.push(options.expectedItem.id);
-        return { anuncios: [salesListing(options.expectedItem.id, { vendas: 20, media_mensal: 2, rankable: true, status: 'analisado' })], reason: 'complete' };
+        return { anuncios: [panelListing(options.expectedItem.id, { vendas: 20, media_mensal: 2, rankable: true, status: 'analisado' })], reason: 'complete' };
     });
     await restarted.runner.resume('run-1'); await restarted.runner.task;
     assert.deepEqual(resumedCalls, [interruptedId], 'restart does not consult a catalog whose final detail was already rejected in this generation');
@@ -3937,10 +4045,12 @@ async function newGenerationReopensInterruptedExhaustedCollection() {
     };
     withDetailCollector(h, async options => {
         calls.push(options.expectedItem.id);
+        if (options.expectedItem.id === completeId) return { anuncios: [panelListing(completeId,
+            { vendas: 0, media_mensal: 0, rankable: true })], reason: 'complete' };
         return { anuncios: [unprovedCatalogListing(options.expectedItem.id)], reason: 'avant_data_incomplete' };
     });
     await h.runner.start(); await h.runner.task;
-    assert.deepEqual(calls, [blockedId]);
+    assert.deepEqual(calls, [completeId, blockedId]);
     assert.equal(h.vendors.size, 0, 'failed publication retains an unpublished seller collection');
     assert.equal(h.saved().status, 'completed_partial');
     const exhausted = h.saved();
@@ -3949,7 +4059,7 @@ async function newGenerationReopensInterruptedExhaustedCollection() {
     exhausted.checkpoint.sellerCollection.detailRound = 2;
     h.restoreCheckpoint(exhausted);
     await h.runner.recoverIncomplete('run-1', h.saved().revision); await h.runner.task;
-    assert.deepEqual(calls, [blockedId, blockedId], 'manual generation resets an old exhausted cursor while keeping completed advertisements excluded');
+    assert.deepEqual(calls, [completeId, blockedId, blockedId], 'manual generation resets an old exhausted cursor while keeping completed advertisements excluded');
     const publication = h.vendors.get('id:111');
     assert(publication, 'the recovered unpublished seller can now publish its preserved collection');
     assert.equal(publication.anuncios.length, listing.length);
@@ -3963,7 +4073,7 @@ async function oldSellerBlocksRecheckOnlyPendingDirectOffers() {
     const oldAds = [
         salesListing(ids[0]), salesListing(ids[1]), unprovedCatalogListing(ids[2]),
         salesListing(ids[3], { avant_seller_id: '222' }), salesListing(ids[4], { url: salesListing(ids[0]).url }),
-        salesListing(ids[5], { vendas: 99, media_mensal: 3, rankable: true }), salesListing(ids[6])
+        panelListing(ids[5], { vendas: 99, media_mensal: 3, rankable: true }), salesListing(ids[6])
     ];
     const h = harness(avantFlowPages());
     historicResearch(h, [owner], new Map([[sellerKey, oldAds]]));
@@ -3981,11 +4091,11 @@ async function oldSellerBlocksRecheckOnlyPendingDirectOffers() {
     const calls = [];
     withDetailCollector(h, async ({ expectedItem: { id } }) => {
         calls.push(id);
-        return { anuncios: [salesListing(id, { vendas: 31, media_mensal: 2, rankable: id === ids[0],
+        return { anuncios: [panelListing(id, { vendas: 31, media_mensal: 2, rankable: id === ids[0],
             seller_confirmed: id === ids[0], status: id === ids[0] ? 'analisado' : 'vendedor_nao_confirmado' })] };
     });
     await h.runner.resume(saved.id); await h.runner.task;
-    assert.deepEqual(calls, ids.slice(0, 2), 'revisit only eligible old decisions for an already visited seller');
+    assert.deepEqual(calls, [ids[0], ids[1], ids[6]], 'reopen eligible legacy decisions and the pending ad without prior individual proof');
     const ads = h.vendors.get(sellerKey).anuncios;
     assert.equal(ads.find(ad => ad.id === ids[0]).rankable, true);
     assert.equal(ads.find(ad => ad.id === ids[1]).rankable, false);
@@ -4025,7 +4135,7 @@ async function partialAndTimedOutCatalogEvidenceCanStillRecover() {
                 return partial;
             }
             return { anuncios: [unprovedCatalogListing(id, { vendas_rotulo: 'vendas do anuncio', avant_seller_id: '111',
-                rankable: true, status: 'analisado' })], reason: 'complete' };
+                avant_detail_observed: true, rankable: true, status: 'analisado' })], reason: 'complete' };
         });
         await h.runner.start(); await h.runner.task;
         assert.equal(attempts.length, 2, `${mode} cannot establish a permanent catalog rejection`);
@@ -4038,7 +4148,7 @@ async function partialAndTimedOutCatalogEvidenceCanStillRecover() {
     let loginAttempts = 0;
     withDetailCollector(login, async () => ++loginAttempts === 1
         ? { authRequired: true, reason: 'avant_login_required', anuncios: [unprovedCatalogListing(id)] }
-        : { reason: 'complete', anuncios: [salesListing(id, { vendas: 10, media_mensal: 1, rankable: true })] });
+        : { reason: 'complete', anuncios: [panelListing(id, { vendas: 10, media_mensal: 1, rankable: true })] });
     await login.runner.start(); await login.runner.task;
     assert.equal(login.saved().status, 'waiting_login');
     await login.runner.resume('run-1'); await login.runner.task;
@@ -4085,7 +4195,7 @@ async function manualChromeOpenPausesWithoutLosingScope() {
     await newGenerationReopensInterruptedExhaustedCollection();
     await partialAndTimedOutCatalogEvidenceCanStillRecover();
     await parallelDetailsOnlyRetryMissing();
-    await optionalDetailDoesNotDelayMissingDetails();
+    await completeCardRemainsPendingWithoutPanel();
     await stalledAvantPanelRemainsPendingAndRetryable();
     await parallelDetailsPauseKeepsOutOfOrderAttempts();
     await parallelDetailsLoginUsesBlockedBrowser();
@@ -4121,6 +4231,7 @@ async function manualChromeOpenPausesWithoutLosingScope() {
     await mlChallengesNeverTriggerAvantLogin();
     await automaticAvantAbortAndOwnership();
     await automaticAvantLoginForSellerNames();
+    await individualPanelsVerifyEveryCompleteCard();
     await automaticMissingDetailsRetryUntilComplete();
     await automaticMissingDetailsKeepEvidenceAndStopAtLimit();
     await automaticMissingDetailsPauseDuringBackoff();

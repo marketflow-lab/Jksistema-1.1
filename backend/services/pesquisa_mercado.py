@@ -17,6 +17,7 @@ import uuid
 import unicodedata
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import lru_cache
 from itertools import chain
 from pathlib import Path
 from typing import Any
@@ -37,9 +38,7 @@ MAX_PUBLICATION_BYTES = 64 * 1024 * 1024
 COUNTER_KEYS = ("categories", "pages", "sellers", "ads", "pending")
 AVANT_DISPLAY_FIELDS = ("vendas_exibicao", "vendas_rotulo", "vendas_limite_inferior",
                         "dataCriacaoFonte", "media_vendas_mensal_exibicao", "media_mensal_rotulo")
-LEGACY_AVANT_METRICS = ("rankable=1 AND (json_type(payload,'$.avant_metrics_version') IS NOT 'integer' "
-                        "OR json_extract(payload,'$.avant_metrics_version')<3)")
-JOB_LEGACY_METRICS = f"EXISTS(SELECT 1 FROM pm_ads WHERE job_id=pm_jobs.id AND {LEGACY_AVANT_METRICS}) AS legacy_avant"
+JOB_LEGACY_METRICS = "EXISTS(SELECT 1 FROM pm_ad_detail_reviews WHERE job_id=pm_jobs.id) AS legacy_avant"
 JOB_SUMMARY_FIELDS = f"id,status,revision,counters,created_at,updated_at,scope_key,scope_name,scope_url,{JOB_LEGACY_METRICS}"
 DIAGNOSTIC_REASONS = {
     "legacy_unknown": "Motivo anterior desconhecido.",
@@ -341,11 +340,32 @@ def _publication_seller(key: str, seller: dict, anuncios: list[dict]) -> dict:
     return normalized
 
 
+def _avant_source(value) -> bool:
+    source = _text(value, 100).lower()
+    return source in {"avant", "avant_pro", "avant-pro"} or source.startswith("avantpro")
+
+
+def _complete_panel_metrics(ad: dict) -> bool:
+    if (type(ad.get("avant_metrics_version")) is not int or ad["avant_metrics_version"] != 3
+            or not _text(ad.get("data_criacao"), 80) or not _avant_source(ad.get("dataCriacaoFonte"))
+            or _number(ad.get("media_vendas_mensal")) is None
+            or not _avant_source(ad.get("media_mensal_fonte") or ad.get("media_vendas_mensal_fonte"))):
+        return False
+    if ad.get("vendas") is None:
+        return bool(re.match(r"^\+\s*\d", _text(ad.get("vendas_limite_inferior"), 160)))
+    return _number(ad["vendas"]) is not None and _avant_source(ad.get("vendasFonte"))
+
+
 def _normalize_ad(raw: dict, seller: dict, original_index: int) -> tuple[str, dict]:
     item_id = _text(raw.get("id") or raw.get("mlb"), 100).upper().replace("-", "")
-    url = _ml_url(raw.get("url") or raw.get("permalink") or raw.get("link"))
+    raw_url = raw.get("url") or raw.get("permalink") or raw.get("link")
+    url = _ml_url(raw_url)
     parts = urlsplit(url)
-    query = parse_qs(parts.query)
+    query = {}
+    fragment = urlsplit(_text(raw_url, 4000)).fragment if url else ""
+    for source in (parts.query, fragment):
+        for field, values in parse_qs(source, keep_blank_values=True).items():
+            query.setdefault(field.casefold(), []).extend(values)
     catalog_match = re.search(r"/p/(MLB\d+)(?:/|$)", parts.path, re.I)
     if catalog_match and item_id == catalog_match.group(1).upper():
         item_id = ""
@@ -375,22 +395,46 @@ def _normalize_ad(raw: dict, seller: dict, original_index: int) -> tuple[str, di
         seller, raw.get("seller_id") or raw.get("vendedor_id") or raw.get("sellerId"),
         raw.get("seller_perfil_url") or raw.get("vendedorPerfilUrl"),
     )
-    catalog = bool(raw.get("catalogo") or raw.get("catalog_listing") or raw.get("vendas_agregadas_catalogo"))
+    catalog = bool(catalog_match or raw.get("catalogo") or raw.get("catalog_listing") or raw.get("vendas_agregadas_catalogo"))
     catalog_identified = _matches_identity(
         seller, raw.get("avant_seller_id"), raw.get("avant_seller_perfil_url"),
     )
     avant_identity_present = bool(_text(raw.get("avant_seller_id"), 80) or _text(raw.get("avant_seller_perfil_url"), 4000))
     avant_identity_matches = not avant_identity_present or catalog_identified
-    sales_avant = source in {"avant", "avant_pro", "avant-pro"} or source.startswith("avantpro")
-    monthly_avant = monthly_source in {"avant", "avant_pro", "avant-pro"} or monthly_source.startswith("avantpro")
+    sales_avant = _avant_source(source)
+    monthly_avant = _avant_source(monthly_source)
     avant = sales_avant or monthly_avant
+    current_panel = type(raw.get("avant_metrics_version")) is int and raw["avant_metrics_version"] == 3
+    url_ids = [*query.get("wid", []), *query.get("item_id", [])]
+    url_sellers = [*query.get("seller_id", []), *query.get("cust_id", [])]
+    for filters in query.get("pdp_filters", []):
+        for field in re.split(r"[|,;]", filters):
+            name, _, value = field.partition(":")
+            if name.casefold() == "item_id":
+                url_ids.append(value)
+            elif name.casefold() == "seller_id":
+                url_sellers.append(value)
+    direct = re.search(r"(?:^|/)MLB-(\d+)(?:-|/|$)", parts.path, re.I)
+    if direct:
+        url_ids.append("MLB" + direct.group(1))
+    product = catalog_match or re.search(r"/up/(MLBU?\d+)(?:/|$)", parts.path, re.I)
+    detail_matches = bool(item_id and (direct or product) and not (product and product.group(1).upper() == item_id)
+                          and all(value.upper().replace("-", "") == item_id for value in url_ids))
+    seller_matches = (belongs and raw.get("seller_confirmed") is not False
+                      and all(_matches_identity(seller, value, "") for value in url_sellers))
+    catalog_proof = not catalog or (catalog_identified and re.search(r"an[úu]ncio|item", _text(raw.get("vendas_rotulo")), re.I))
+    detail_observed = bool(raw.get("avant_detail_observed") is True and detail_matches and seller_matches and avant_identity_matches and catalog_proof)
+    dated = _text(raw.get("data_criacao"), 80)
+    detail_ready = detail_observed and _complete_panel_metrics(raw)
     reasons = []
-    if not belongs:
+    if not seller_matches:
         reasons.append("Identidade do vendedor do anuncio nao confirmada.")
     elif not avant_identity_matches:
         reasons.append("Identidade do vendedor nas metricas do Avant Pro divergente.")
-    elif catalog and not catalog_identified:
+    elif not catalog_proof:
         reasons.append("Vendas de catalogo sem identificacao especifica do vendedor.")
+    if not detail_ready:
+        reasons.append("Aguardando confirmacao das metricas do Avant Pro na pagina do proprio anuncio.")
     if not avant:
         reasons.append("Metricas do Avant Pro indisponiveis.")
     else:
@@ -403,7 +447,7 @@ def _normalize_ad(raw: dict, seller: dict, original_index: int) -> tuple[str, di
     # Both metrics must be present; a monthly-only observation remains pending.
     # Keep the seller/catalog checks independent from missing metrics so the UI
     # explains every blocking condition rather than masking partial collection.
-    rankable = bool(belongs and avant_identity_matches and (not catalog or catalog_identified) and sales_avant and sales is not None and monthly is not None and raw.get("rankable") is not False)
+    rankable = not reasons and raw.get("rankable") is not False
     observed_reason = _text(raw.get("erro"), 600)
     if not rankable and observed_reason and observed_reason not in " ".join(reasons):
         reasons.append(observed_reason)
@@ -415,7 +459,7 @@ def _normalize_ad(raw: dict, seller: dict, original_index: int) -> tuple[str, di
         "imagem": _ml_url(raw.get("imagem"), image=True), "preco": _number(raw.get("preco")),
         "vendedor": seller["nome"], "seller_key": seller["key"],
         "categoria": _text(raw.get("categoria") or seller.get("categoria"), 400),
-        "vendas": sales, "vendasFonte": source, "data_criacao": _text(raw.get("data_criacao"), 80),
+        "vendas": sales, "vendasFonte": source, "data_criacao": dated,
         "media_mensal_fonte": monthly_source,
         "media_vendas_mensal": monthly, "rankable": rankable,
         "status": "ranked" if rankable else "pending", "erro": "" if rankable else reason,
@@ -431,11 +475,10 @@ def _normalize_ad(raw: dict, seller: dict, original_index: int) -> tuple[str, di
     estimated = _number(raw.get("vendas_estimadas"))
     if estimated is not None:
         ad["vendas_estimadas"] = estimated
-    detail_observed = raw.get("avant_detail_observed") is True
     panel_evidence = (detail_observed or estimated is not None or ad.get("vendas_exibicao")
                       or ad.get("vendas_limite_inferior") or ad.get("media_vendas_mensal_exibicao")
                       or ad["data_criacao"] and ad.get("dataCriacaoFonte", "").lower().startswith("avant"))
-    if (type(raw.get("avant_metrics_version")) is int and raw["avant_metrics_version"] == 3
+    if (current_panel
             and monthly_source != "calculado_vendas_dias_avantpro" and (not rankable or monthly_avant) and panel_evidence):
         ad["avant_metrics_version"] = 3
         if detail_observed:
@@ -450,9 +493,9 @@ def _ranking_key(ad: dict) -> str:
     ], separators=(",", ":"))
 
 
-def _ranking_compare(left: str, right: str) -> int:
+def _ranking_compare(left: str, right: str, decode=json.loads) -> int:
     """Mirror the Favoritos comparator, including its monthly tolerance."""
-    a, b = json.loads(left), json.loads(right)
+    a, b = decode(left), decode(right)
     if a[0] != b[0]:
         return -1 if a[0] > b[0] else 1
     monthly_a, monthly_b = (a[1] if a[1] is not None else -1), (b[1] if b[1] is not None else -1)
@@ -499,7 +542,8 @@ class PesquisaMercadoStore:
         path = self._path(tenant)
         conn = sqlite3.connect(str(path), timeout=15, isolation_level=None)
         conn.row_factory = sqlite3.Row
-        conn.create_collation("PM_RANKING", _ranking_compare)
+        decode_rank = lru_cache(maxsize=8192)(json.loads)
+        conn.create_collation("PM_RANKING", lambda left, right: _ranking_compare(left, right, decode_rank))
         conn.create_function("PM_VALID_NAME", 1, lambda value: bool(_seller_name(value)), deterministic=True)
         conn.create_function("PM_FOLD", 1, lambda value: str(value or "").casefold(), deterministic=True)
         conn.execute("PRAGMA foreign_keys=ON")
@@ -547,8 +591,6 @@ class PesquisaMercadoStore:
                     conn.execute("ALTER TABLE pm_ads ADD COLUMN ranking_key TEXT NOT NULL DEFAULT ''")
                     for row in conn.execute("SELECT job_id,seller_key,ad_key,payload FROM pm_ads").fetchall():
                         conn.execute("UPDATE pm_ads SET ranking_key=? WHERE job_id=? AND seller_key=? AND ad_key=?", (_ranking_key(json.loads(row["payload"])), row["job_id"], row["seller_key"], row["ad_key"]))
-                conn.execute("CREATE INDEX IF NOT EXISTS pm_ads_shared_ranking ON pm_ads(job_id,ranking_key COLLATE PM_RANKING)")
-                conn.execute(f"CREATE INDEX IF NOT EXISTS pm_ads_legacy_avant ON pm_ads(job_id,rankable) WHERE {LEGACY_AVANT_METRICS}")
                 try:
                     self._migrate_history(conn)
                 except Exception:
@@ -591,10 +633,51 @@ class PesquisaMercadoStore:
             conn.execute("CREATE INDEX IF NOT EXISTS pm_jobs_history ON pm_jobs(tenant,username,created_at DESC,id DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS pm_jobs_scope ON pm_jobs(tenant,username,scope_key,created_at DESC,id DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS pm_sellers_identity ON pm_sellers(seller_identity,observed_at DESC,publication_sequence DESC)")
+            ranking_index = conn.execute("PRAGMA index_xinfo(pm_ads_shared_ranking)").fetchall()
+            if any(str(column["coll"]).upper() == "PM_RANKING" for column in ranking_index):
+                conn.execute("DROP INDEX pm_ads_shared_ranking")
+            # The displayed monthly tolerance is pairwise: it cannot order a
+            # persistent B-tree when three nearly equal values form a cycle.
+            conn.execute("CREATE INDEX IF NOT EXISTS pm_ads_shared_ranking ON pm_ads(job_id,rankable DESC,collection_order)")
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pm_ad_detail_reviews'").fetchone():
+                PesquisaMercadoStore._migrate_detail_reviews(conn)
             conn.commit()
         except Exception:
             conn.rollback()
             raise
+
+    @staticmethod
+    def _migrate_detail_reviews(conn):
+        conn.execute("""CREATE TABLE pm_ad_detail_reviews (
+            job_id TEXT NOT NULL, seller_key TEXT NOT NULL, ad_key TEXT NOT NULL,
+            PRIMARY KEY(job_id,seller_key,ad_key),
+            FOREIGN KEY(job_id,seller_key,ad_key) REFERENCES pm_ads ON DELETE CASCADE)""")
+        conn.execute("DROP INDEX IF EXISTS pm_ads_legacy_avant")
+        # Materialize one saved seller page before changing its ranking index.
+        for saved in conn.execute("SELECT job_id,seller_key,payload FROM pm_sellers"):
+            owner = (saved["job_id"], saved["seller_key"])
+            seller = json.loads(saved["payload"])
+            rows = conn.execute("SELECT ad_key,payload FROM pm_ads WHERE job_id=? AND seller_key=? AND rankable=1", owner).fetchall()
+            for row in rows:
+                ad = json.loads(row["payload"])
+                _, checked = _normalize_ad(ad, seller, 0)
+                if checked["rankable"]:
+                    continue
+                ad.update(rankable=False, status="pending", erro=checked["erro"])
+                key = (*owner, row["ad_key"])
+                conn.execute("UPDATE pm_ads SET payload=?,rankable=0,ranking_key=? WHERE job_id=? AND seller_key=? AND ad_key=?",
+                             (_json(ad, 30000), _ranking_key(ad), *key))
+                conn.execute("INSERT INTO pm_ad_detail_reviews VALUES(?,?,?)", key)
+        conn.execute("""UPDATE pm_sellers SET digest='' WHERE (job_id,seller_key) IN
+            (SELECT job_id,seller_key FROM pm_ad_detail_reviews)""")
+        for row in conn.execute("SELECT id,tenant,username,counters,checkpoint FROM pm_jobs WHERE id IN (SELECT job_id FROM pm_ad_detail_reviews)"):
+            counters, checkpoint = json.loads(row["counters"]), json.loads(row["checkpoint"])
+            counters["pending"] = PesquisaMercadoStore._pending(conn, row["id"])
+            checkpoint["salesRecoveryPending"] = True
+            checkpoint.pop("salesRecoverySellerKeys", None)
+            conn.execute("UPDATE pm_jobs SET counters=?,checkpoint=?,revision=revision+1 WHERE id=?",
+                         (_json(counters, 1024), _json(checkpoint, MAX_CHECKPOINT_BYTES), row["id"]))
+            PesquisaMercadoStore._bump_owner_revision(conn, row["tenant"], row["username"])
 
     @staticmethod
     def _bump_owner_revision(conn, tenant: str, user: str):
@@ -980,6 +1063,7 @@ class PesquisaMercadoStore:
             previous = conn.execute("SELECT digest,payload FROM pm_sellers WHERE job_id=? AND seller_key=?", (job_id, key)).fetchone()
             if previous is not None and previous["digest"] == digest:
                 return self._public(row)
+            same_identity = False
             if previous is not None:
                 previous_seller = json.loads(previous["payload"])
                 same_identity = _matches_identity(previous_seller, normalized_seller["id"], normalized_seller["perfilUrl"])
@@ -990,7 +1074,24 @@ class PesquisaMercadoStore:
                             normalized_seller[field] = previous_seller[field]
                     for ad in unique_ads.values():
                         ad["vendedor"] = normalized_seller["nome"]
-            orders = {item["ad_key"]: item["collection_order"] for item in conn.execute("SELECT ad_key,collection_order FROM pm_ads WHERE job_id=? AND seller_key=?", (job_id, key))}
+            orders = {}
+            kept_verified = False
+            pending_reviews = {item[0] for item in conn.execute("SELECT ad_key FROM pm_ad_detail_reviews WHERE job_id=? AND seller_key=?", (job_id, key))}
+            for item in conn.execute("SELECT ad_key,collection_order,rankable,payload FROM pm_ads WHERE job_id=? AND seller_key=?", (job_id, key)):
+                ad_key = item["ad_key"]
+                orders[ad_key] = item["collection_order"]
+                if item["rankable"] and ad_key in unique_ads and not unique_ads[ad_key]["rankable"] and same_identity:
+                    retained = json.loads(item["payload"])
+                    retained.pop("ordem_coleta", None)
+                    retained.pop("posicao_original", None)
+                    retained["vendedor"] = normalized_seller["nome"]
+                    unique_ads[ad_key] = retained
+                    kept_verified = True
+            if kept_verified:
+                publication = _json({"seller": normalized_seller, "anuncios": list(unique_ads.values())}, MAX_PUBLICATION_BYTES)
+                digest = hashlib.sha256(publication.encode("utf-8")).hexdigest()
+                if previous["digest"] == digest:
+                    return self._public(row)
             next_order = row["next_order"]
             conn.execute("UPDATE pm_sequences SET value=value+1 WHERE name='publication'")
             sequence = conn.execute("SELECT value FROM pm_sequences WHERE name='publication'").fetchone()[0]
@@ -1007,6 +1108,8 @@ class PesquisaMercadoStore:
                 ad["posicao_original"] = ad["posicao"]
                 search = _ad_search(ad)
                 conn.execute("INSERT INTO pm_ads VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (job_id, key, ad_key, _json(ad, 30000), ad["categoria"], search, int(ad["rankable"]), ad["media_vendas_mensal"], ad["vendas"], ad["posicao"], order, _ranking_key(ad)))
+                if ad_key in pending_reviews and not (ad.get("avant_detail_observed") and _complete_panel_metrics(ad)):
+                    conn.execute("INSERT INTO pm_ad_detail_reviews VALUES(?,?,?)", (job_id, key, ad_key))
             ads_count = conn.execute("SELECT COUNT(*) FROM pm_ads WHERE job_id=?", (job_id,)).fetchone()[0]
             counters = json.loads(row["counters"])
             counters.update(ads=ads_count, pending=self._pending(conn, job_id), sellers=conn.execute("SELECT COUNT(*) FROM pm_sellers WHERE job_id=?", (job_id,)).fetchone()[0])
@@ -1245,7 +1348,13 @@ class PesquisaMercadoStore:
         with self._connection(tenant) as conn:
             job = self._job(conn, job_id, tenant, user)
             total = conn.execute("SELECT COUNT(*) FROM pm_ads WHERE " + where, args).fetchone()[0]
-            rows = conn.execute("SELECT payload,(SELECT s.payload FROM pm_sellers s WHERE s.job_id=pm_ads.job_id AND s.seller_key=pm_ads.seller_key) AS seller_payload FROM pm_ads WHERE " + where + " ORDER BY ranking_key COLLATE PM_RANKING LIMIT ? OFFSET ?", (*args, limit, offset)).fetchall()
+            # Number the whole filtered set so the sort is independent of page size.
+            rows = conn.execute("""WITH numbered AS (SELECT rowid AS ad_row,
+                ROW_NUMBER() OVER (ORDER BY rankable DESC,ranking_key COLLATE PM_RANKING,seller_key,ad_key) AS n
+                FROM pm_ads WHERE """ + where + """)
+                SELECT a.payload,s.payload AS seller_payload FROM numbered
+                JOIN pm_ads a ON a.rowid=numbered.ad_row JOIN pm_sellers s USING(job_id,seller_key)
+                WHERE n>? AND n<=? ORDER BY n""", (*args, offset, offset + limit)).fetchall()
             items = []
             for index, row in enumerate(rows):
                 ad = json.loads(row["payload"])

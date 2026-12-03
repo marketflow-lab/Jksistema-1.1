@@ -240,7 +240,8 @@
             if (signature !== lastSignature) { lastSignature = signature; stableSince = now(); quiet = 0; }
             else quiet += 1;
             reachedBottom = !!snapshot.atBottom;
-            if (opts.onProgress) await opts.onProgress({ phase: 'coletando_primeira_pagina', total: items.size, com_dados_avant: list.filter(item => item.rankable).length, atBottom: reachedBottom });
+            if (opts.onProgress) await opts.onProgress({ phase: 'coletando_primeira_pagina', total: items.size,
+                com_dados_avant: opts.listOffersOnly ? 0 : list.filter(item => item.rankable).length, atBottom: reachedBottom });
             // Materialize every card before spending the bounded job time waiting
             // for individual Avant clicks. Already visible Avant data is kept above.
             if (!materialized) {
@@ -254,6 +255,7 @@
                     continue;
                 }
                 materialized = true;
+                if (opts.listOffersOnly && !opts.detail) return finish(list.length || international.size || empty ? 'complete' : 'no_listings_detected');
                 missingSince = now();
                 stableSince = now();
                 quiet = 0;

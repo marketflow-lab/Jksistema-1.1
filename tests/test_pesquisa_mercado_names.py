@@ -26,6 +26,7 @@ def seller(name="123", **extras):
 def ad(number=1, **extras):
     return {"id": f"MLB{number}", "url": f"https://produto.mercadolivre.com.br/MLB-{number}-produto-_JM",
             "titulo": f"Produto {number}", "vendas": 100, "vendasFonte": "avantpro_anuncio",
+            "avant_metrics_version": 3, "avant_detail_observed": True, "dataCriacaoFonte": "avantpro_painel", "media_mensal_fonte": "avantpro_painel",
             "media_vendas_mensal": 10, "seller_id": "123", "data_criacao": "2026-01-01", **extras}
 
 
@@ -69,7 +70,7 @@ def test_avant_name_requires_consistent_seller_identity_and_preserves_brand(stor
 @pytest.mark.parametrize("extras", [
     {"seller_id": "999"}, {"avant_seller_id": "999"},
     {"seller_perfil_url": "https://lista.mercadolivre.com.br/_CustId_999"},
-    {"vendasFonte": "pagina_anuncio"}, {"seller_confirmed": False},
+    {"vendasFonte": "pagina_anuncio", "media_mensal_fonte": ""}, {"seller_confirmed": False},
 ])
 def test_unconfirmed_or_non_avant_ad_cannot_supply_store_name(store, extras):
     job = store.start("cliente-a", "alice")

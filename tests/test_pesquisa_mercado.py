@@ -38,6 +38,8 @@ def ad(number=1, monthly=10, sales=100, position=1, owner="123", **overrides):
         "id": f"MLB{number}", "url": f"https://produto.mercadolivre.com.br/MLB-{number}-produto-_JM",
         "titulo": f"Produto {number}", "preco": 99, "imagem": "https://http2.mlstatic.com/D_NQ_NP.webp",
         "vendas": sales, "vendasFonte": "avantpro_anuncio", "data_criacao": "2026-01-01",
+        "avant_metrics_version": 3, "avant_detail_observed": True, "dataCriacaoFonte": "avantpro_painel",
+        "media_vendas_mensal_fonte": "avantpro_painel", "vendas_rotulo": "vendas do anuncio",
         "media_vendas_mensal": monthly, "posicao": position, "seller_id": owner,
         **overrides,
     }
@@ -536,7 +538,7 @@ def test_recovery_diagnostic_is_compact_closed_and_owner_scoped(client, store):
     assert response.status_code == 200
     body = response.json()
     assert set(body) == {"scopePath", "incompleteCategories", "incompleteCategoriesTotal", "salesRecoveryPending", "legacyAvantMetricsPending", "recovery"}
-    assert body["legacyAvantMetricsPending"] is True
+    assert body["legacyAvantMetricsPending"] is False
     assert body["incompleteCategoriesTotal"] == 1
     assert body["salesRecoveryPending"] is False
     assert body["scopePath"] == [job["checkpoint"]["scope"]["category"]]
@@ -622,19 +624,30 @@ def test_diagnostic_exposes_metrics_only_pending_and_allows_another_recovery(cli
 
 
 @pytest.mark.parametrize("status", ["completed", "cancelled"])
-def test_legacy_avant_recovery_preserves_history_until_publication(client, store, status):
+def test_legacy_avant_recovery_preserves_history_until_publication(client, store, status, monkeypatch):
     job = store.start("cliente-a", "alice")
     job_id = job["id"]
     old = ad(1, monthly=3043.75, media_mensal_fonte="calculado_vendas_dias_avantpro")
     # Previously stored direct metrics also lack the panel labels needed to tell
     # a true estimate from a bound. They must be eligible even at unrelated dates.
-    other = ad(2, monthly=17, sales=41, media_mensal_fonte="avantpro_painel")
-    old = {**old, "avant_metrics_version": 3, "avant_detail_observed": True}
-    original = publish(store, job, [old, other])
-    assert original["legacyAvantMetricsPending"] is True
-    closed = store.checkpoint(job_id, "cliente-a", "alice", status=status, checkpoint={"salesRecoverySellerKeys": ["id:123"]})
+    other = ad(2, monthly=17, sales=41, media_mensal_fonte="avantpro_painel", avant_detail_observed=False)
+    publish(store, job, [old, other])
+    store.checkpoint(job_id, "cliente-a", "alice", status=status, checkpoint={"salesRecoverySellerKeys": ["id:123"]})
+    # Seed the archived database as the old collector left it, then open it twice.
+    with store._connection("cliente-a", write=True) as conn:
+        conn.execute("DROP TABLE pm_ad_detail_reviews")
+        conn.execute("""UPDATE pm_ads SET rankable=1,payload=json_set(payload,'$.rankable',json('true'),'$.status','ranked','$.erro','')
+                        WHERE job_id=?""", (job_id,))
+    store = PesquisaMercadoStore(store.info_root)
+    monkeypatch.setattr(pesquisa_mercado, "_STORE", store)
+    closed = store.get(job_id, "cliente-a", "alice")
+    assert closed["legacyAvantMetricsPending"] and closed["counters"]["pending"] == 2
+    assert store.diagnostic(job_id, "cliente-a", "alice")["legacyAvantMetricsPending"]
+    assert PesquisaMercadoStore(store.info_root).get(job_id, "cliente-a", "alice") == closed
     before = store.ranking(job_id, "cliente-a", "alice")["items"]
-    assert "avant_metrics_version" not in before[0] and "avant_detail_observed" not in before[0]
+    assert all(not row["rankable"] and row["rank"] is None for row in before)
+    assert {(r["id"], r["vendas"], r["media_vendas_mensal"], r["ordem_coleta"]) for r in before} == {
+        ("MLB1", 100, 3043.75, 1), ("MLB2", 41, 17, 2)}
     assert store.get(job_id, "cliente-a", "alice") == closed == store.latest("cliente-a", "alice")
     assert store.history("cliente-a", "alice")["items"][0]["legacyAvantMetricsPending"]
     assert store.job_summary(job_id, "cliente-a", "alice")["legacyAvantMetricsPending"]
@@ -662,10 +675,10 @@ def test_legacy_avant_recovery_preserves_history_until_publication(client, store
         return store.publish(job_id, "id:123", "cliente-a", "alice", seller(), ads, generation=reopened["generation"])
 
     assert republish([fresh, other])["legacyAvantMetricsPending"] is True
-    # A definitive new pending observation no longer counts as ranked legacy.
+    # Seeing part of a panel still leaves its missing metrics recoverable.
     updated = republish([fresh, ad(2, monthly=None, sales=None, rankable=False, avant_metrics_version=3,
                                   avant_detail_observed=True)])
-    assert updated["legacyAvantMetricsPending"] is False and updated["counters"]["pending"] == 1
+    assert updated["legacyAvantMetricsPending"] and updated["counters"]["pending"] == 1
     headers = {"Authorization": "Bearer cliente-a:alice"}
     prefix = "/api/pesquisa-mercado/consolidado"
     projection = client.get(prefix + "/origens", params={"ad_key": "id:MLB1", "seller_key": "id:123"}, headers=headers)
@@ -675,6 +688,14 @@ def test_legacy_avant_recovery_preserves_history_until_publication(client, store
     assert pending["avant_detail_observed"] is True and pending["avant_metrics_version"] == 3
     for record in (ranked, projection.json()["items"][0], consolidated.json()["items"][0]):
         assert all(record[name] == value for name, value in details.items())
+    closed_partial = store.checkpoint(job_id, "cliente-a", "alice", status="completed", generation=reopened["generation"])
+    reopened = store.recover_incomplete(job_id, "cliente-a", "alice", expected_revision=closed_partial["revision"])
+    # The complete panel can show just a lower bound; never turn it into exact sales.
+    bound = ad(2, monthly=0, sales=None, vendasFonte="", vendas_limite_inferior="+100", rankable=False)
+    completed_read = republish([fresh, bound])
+    assert not completed_read["legacyAvantMetricsPending"] and completed_read["counters"]["pending"] == 1
+    proved_range = store.ranking(job_id, "cliente-a", "alice")["items"][1]
+    assert proved_range["vendas"] is None and proved_range["vendas_limite_inferior"] == "+100"
     assert not store.diagnostic(job_id, "cliente-a", "alice")["legacyAvantMetricsPending"]
     # A stale checkpoint flag cannot reopen a completed, current-format publication.
     closed = store.checkpoint(job_id, "cliente-a", "alice", status="completed", generation=reopened["generation"])
@@ -773,11 +794,11 @@ def test_avant_provenance_and_seller_specific_catalog_metrics(store):
         ad(9, monthly=0, sales=0, data_criacao=""), ad(10, rankable=False),
     ])
     rows = {row["id"]: row for row in store.ranking(job["id"], "cliente-a", "alice")["items"]}
-    assert {key for key, row in rows.items() if row["rankable"]} == {"MLB1", "MLB6", "MLB9"}
+    assert {key for key, row in rows.items() if row["rankable"]} == {"MLB1", "MLB6"}
     assert "vendedor" in rows["MLB2"]["erro"].lower()
     assert "catalogo" in rows["MLB5"]["erro"].lower()
     assert "Avant" in rows["MLB4"]["erro"]
-    assert rows["MLB9"]["rank"] is not None
+    assert rows["MLB9"]["rank"] is None and rows["MLB9"]["vendas"] == 0
 
 
 def test_direct_monthly_avant_average_waits_for_total_sales(store):
@@ -813,7 +834,7 @@ def test_complete_metrics_require_avant_total_source_and_preserve_monthly_alias(
     rows = {row["id"]: row for row in store.ranking(job["id"], "cliente-a", "alice")["items"]}
     assert rows["MLB1"]["rankable"] is False
     assert "Fonte da quantidade" in rows["MLB1"]["erro"]
-    assert rows["MLB2"]["rankable"] is True
+    assert rows["MLB2"]["rankable"] is False
     assert rows["MLB2"]["vendas"] == rows["MLB2"]["media_vendas_mensal"] == 0
     assert rows["MLB2"]["media_mensal_fonte"] == "calculado_vendas_dias_avantpro"
 
@@ -828,6 +849,51 @@ def test_partial_observation_becomes_ranked_after_missing_total_is_collected(sto
     assert row["rankable"] is True
     assert row["vendas"] == 100
     assert row["media_vendas_mensal"] == 10
+
+
+def test_individual_offer_proof_is_required_and_survives_stale_republication(store):
+    job = store.start("cliente-a", "alice")
+    cards = [
+        ad(1, sales=0, monthly=0, avant_detail_observed=False),
+        ad(2, dataCriacaoFonte="mercadolivre"),
+        ad(3, url="https://produto.mercadolivre.com.br/MLB-4-outro-_JM"),
+        ad(4, catalogo=True, avant_seller_id="123", vendas_rotulo="vendas do produto"),
+        ad(5, url="https://www.mercadolivre.com.br/produto/p/MLB99?wid=MLB5#pdp_filters=seller_id:999",
+           avant_seller_id="123"),
+        ad(6, url="https://produto.mercadolivre.com.br/MLB-6-produto#item_id=MLB7"),
+    ]
+    pending = publish(store, job, cards)
+    assert pending["counters"]["pending"] == len(cards)
+    rows = store.ranking(job["id"], "cliente-a", "alice")["items"]
+    assert all(not row.get("avant_detail_observed") for row in rows if row["id"] in {"MLB3", "MLB4", "MLB5", "MLB6"})
+    verified = publish(store, job, [ad(1, sales=0, monthly=0), *cards[1:]])
+    assert verified["counters"]["pending"] == len(cards) - 1
+    assert publish(store, job, cards) == verified
+    first = store.ranking(job["id"], "cliente-a", "alice")["items"][0]
+    assert first["rank"] == 1 and first["id"] == "MLB1" and first["avant_detail_observed"]
+
+
+def test_near_equal_monthly_sales_keep_sqlite_index_valid_after_migration_and_republication(store):
+    job = store.start("cliente-a", "alice")
+    ads = [ad(i + 1, monthly=1 + (i % 3) * 0.00006, sales=300 - 50 * (i % 3)) for i in range(180)]
+    publish(store, job, ads)
+    with store._connection("cliente-a", write=True) as conn:
+        conn.execute("DROP TABLE pm_ad_detail_reviews")
+        conn.execute("DROP INDEX pm_ads_shared_ranking")
+        conn.execute("CREATE INDEX pm_ads_shared_ranking ON pm_ads(job_id,ranking_key COLLATE PM_RANKING)")
+        conn.execute("UPDATE pm_ads SET payload=json_remove(payload,'$.avant_detail_observed') WHERE collection_order%2=0")
+    migrated = PesquisaMercadoStore(store.info_root)
+    assert migrated.get(job["id"], "cliente-a", "alice")["counters"]["pending"] == 90
+    def page(offset, size):
+        return [row["id"] for row in migrated.ranking(job["id"], "cliente-a", "alice", offset=offset, limit=size)["items"]]
+
+    for snapshot in (None, list(reversed(ads)), ads[::3]):
+        if snapshot:
+            publish(migrated, job, snapshot)
+        with migrated._connection("cliente-a") as conn:
+            assert [r[0] for r in conn.execute("PRAGMA integrity_check")] == ["ok"]
+            assert all(r["coll"] != "PM_RANKING" for r in conn.execute("PRAGMA index_xinfo(pm_ads_shared_ranking)"))
+        assert page(0, 19) + page(19, 19) + page(38, 22) == page(0, 60)
 
 
 @pytest.mark.parametrize("monthly", [None, 10])
