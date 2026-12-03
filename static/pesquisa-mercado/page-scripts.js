@@ -578,24 +578,34 @@
             '[class*="description"], [data-testid*="description"]'].join(', ');
         const productMain = isProduct(url) ? document.querySelector('main') : null;
         const currentCatalogId = catalogId(url);
+        const userProductId = value => {
+            const address = absolute(value);
+            return address && (new URL(address).pathname.match(/\/up\/(MLBU\d+)(?:\/|$)/i)?.[1] || '').toUpperCase();
+        };
+        const currentUpId = userProductId(url);
         const catalogAddress = currentCatalogId ? catalogOfferFromAddress(url, currentCatalogId) : null;
+        const selectedAddress = catalogAddress || (currentUpId && new URL(url).searchParams.has('wid')
+            ? catalogOfferFromAddress(url, currentUpId) : null);
         const sellerNode = node => {
             if (node.closest(sellerExcluded) || productMain && !visibleAuthControl(node)) return false;
-            if (!catalogAddress?.id || !node.href) return true;
+            if (!selectedAddress?.id || !node.href) return true;
             const href = absolute(node.getAttribute('href'));
-            return !!href && new URL(href).searchParams.getAll('item_id').every(id => offerId(id) === catalogAddress.id);
+            return !!href && new URL(href).searchParams.getAll('item_id').every(id => offerId(id) === selectedAddress.id);
         };
-        // The native report identifies the selected catalog offer and its seller together.
+        // The native report identifies the selected offer and its seller together.
         // A brand's official_store_id or an unrelated product's report cannot identify this account.
         const reportedSellers = new Set();
-        if (productMain && catalogAddress?.id && nodes('.ui-pdp-title', productMain).some(sellerNode)) {
+        if (productMain && selectedAddress?.id && nodes('.ui-pdp-title', productMain).some(sellerNode)) {
             for (const anchor of nodes('a[href*="/ajuda/contact-router"]', productMain).filter(sellerNode)) {
-                if (!/^denunciar(?: (?:este |o )?anuncio)?$/.test(norm(anchor.innerText || anchor.getAttribute('aria-label')))) continue;
+                const label = norm(anchor.innerText || anchor.getAttribute('aria-label'));
+                const nativeWindowHint = label === 'denunciar vai abrir em uma nova janela'
+                    && anchor.matches('a.ui-vpp-denounce__action') && anchor.closest('.ui-vpp-denounce');
+                if (!nativeWindowHint && !/^denunciar(?: (?:este |o )?anuncio)?$/.test(label)) continue;
                 const target = new URL(anchor.href);
                 if (target.origin !== 'https://www.mercadolivre.com.br' || target.username || target.password
                     || target.pathname !== '/ajuda/contact-router' || target.searchParams.getAll('originTrack').join() !== 'denounce') continue;
                 const items = target.searchParams.getAll('item_id'), sellers = target.searchParams.getAll('seller_id');
-                if (items.length === 1 && offerId(items[0]) === catalogAddress.id && sellers.length === 1 && /^[1-9]\d*$/.test(sellers[0])) {
+                if (items.length === 1 && offerId(items[0]) === selectedAddress.id && sellers.length === 1 && /^[1-9]\d*$/.test(sellers[0])) {
                     reportedSellers.add(sellers[0]);
                 }
             }
@@ -649,7 +659,7 @@
         let buyBoxConflict = false;
         if (reportedSellers.size) {
             for (const box of nodes('.ui-pdp-buybox[data-item-id]', productMain).filter(sellerNode)) {
-                if (offerId(box.dataset.itemId) !== catalogAddress.id) buyBoxConflict = true;
+                if (offerId(box.dataset.itemId) !== selectedAddress.id) buyBoxConflict = true;
                 if (box.dataset.sellerId) nativeSellerIds.add(box.dataset.sellerId);
             }
         }
@@ -657,7 +667,7 @@
             if (ref.id) nativeSellerIds.add(ref.id);
             if (reportedSellers.size && ref.claimedId) nativeSellerIds.add(ref.claimedId);
         }
-        const headerConflict = !!catalogAddress?.conflict || !!currentIdentity.conflict || buyBoxConflict
+        const headerConflict = !!selectedAddress?.conflict || !!currentIdentity.conflict || buyBoxConflict
             || nativeHeaders.some(ref => ref.conflict)
             || nativeSellerIds.size > 1
             || new Set([...merchantIdentities, primaryIdentity].map(ref => ref.perfilUrl).filter(p => p && p.includes('/pagina/'))).size > 1
@@ -742,6 +752,7 @@
         const expectedSellerId = clean(options && options.seller && (options.seller.id || options.seller.sellerId || options.seller.seller_id));
         const scopedSellerId = sellerId || expectedSellerId;
         const nativeSellerMismatch = reportedSeller && expectedId && currentItemId === expectedId && !avantDetailIdentityConflict
+            && (!currentUpId || userProductId(expectedItem.url) === currentUpId)
             && document.readyState === 'complete' && /^[1-9]\d*$/.test(expectedSellerId) && reportedSeller !== expectedSellerId;
         const nativeBadgeBelongs = (node, owner, itemId, seller) => {
             if (node.closest(excludedOfferArea) || !visibleAuthControl(node)) return false;
@@ -819,7 +830,6 @@
                 || (!id && profiles[0]) || '';
             return { id, perfilUrl: profile, conflict };
         };
-        const currentUpId = (url.match(/\/up\/(MLBU\d+)/i) || [])[1] || '';
         const panelDeclaresOffer = root => ['data-item-id', 'data-mlb']
             .some(field => offerId(root?.getAttribute(field)) === currentItemId);
         const rootMatchesDocument = root => {

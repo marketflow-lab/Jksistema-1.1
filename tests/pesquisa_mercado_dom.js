@@ -287,8 +287,9 @@ async function testSelectedCatalogSeller(page) {
     const different = { id: other, perfilUrl: profile(other) };
     const header = href => '<a class="ui-pdp-seller__link" href="' + href + '">WICCAL</a>';
     const brand = header('/loja/wiccal?official_store_id=246422&amp;item_id=' + itemId);
-    const report = (id = selected, item = itemId, suffix = '') => '<a href="/ajuda/contact-router?originTrack=denounce&amp;item_id='
-        + item + '&amp;seller_id=' + id + suffix + '">Denunciar</a>';
+    const report = (id = selected, item = itemId, suffix = '') => '<div class="ui-vpp-denounce">'
+        + '<a class="ui-pdp-media__action ui-vpp-denounce__action" href="/ajuda/contact-router?originTrack=denounce&amp;item_id='
+        + item + '&amp;seller_id=' + id + suffix + '">Denunciar<br><span>Vai abrir em uma nova janela</span></a></div>';
     const otherRow = '<section class="ui-pdp-table__row">' + header(profile(other)) + report(other) + '</section>';
     const panel = pdpRoot({ total: null, estimated: '10.500', extra: avantSellerLinks(
         'https://www.mercadolivre.com.br/perfil/ALSULMULTILOJA', profile(selected)) });
@@ -310,7 +311,7 @@ async function testSelectedCatalogSeller(page) {
     for (const unrelated of [otherRow, '<div class="recommendations">' + report() + '</div>',
         '<div class="avantpro-panel">' + report() + '</div>', '<div hidden>' + report() + '</div>',
         report(selected, 'MLB1234567890'), report(selected, itemId, '&amp;seller_id=' + other),
-        report().replace('originTrack=denounce', 'originTrack=other')]) {
+        report().replace('originTrack=denounce', 'originTrack=other'), report().replace('ui-vpp-denounce__action', 'external-action')]) {
         await display(unrelated);
         const observed = await page.evaluate(scripts.discoveryScript());
         assert.deepEqual([observed.sellerId, observed.perfilUrl], ['', '']);
@@ -329,6 +330,23 @@ async function testSelectedCatalogSeller(page) {
         const result = await detail(different);
         assert.equal(result[field], true);
         assert.equal(result.avantDetailSellerMismatch, undefined, 'aguardar o estado do painel da própria oferta');
+    }
+
+    const mercur = 'MLB4907957365', userProduct = 'https://www.mercadolivre.com.br/mercur/up/MLBU4333048875';
+    const expectedItem = { id: mercur, url: userProduct + '?wid=' + mercur };
+    await page.goto(expectedItem.url);
+    await display(report(selected, mercur) + panel);
+    const userOffer = await page.evaluate(scripts.discoveryScript());
+    assert.deepEqual([userOffer.sellerId, userOffer.perfilUrl], [selected, profile(selected)]);
+    const ad = (await page.evaluate(scripts.snapshotScript({ seller: account, expectedItem, detail: true }))).anuncios.find(row => row.id === mercur);
+    assert.equal(ad.catalogo, false, 'o link Denunciar identifica a conta e não define a natureza das vendas');
+    assert.equal(ad.rankable, true, 'a estimativa no painel individual de UP continua elegível');
+    for (const address of [userProduct, userProduct + '?wid=MLB9999999999', expectedItem.url + '&item_id=MLB9999999999']) {
+        await page.goto(address);
+        await display(report(selected, mercur));
+        assert.equal((await page.evaluate(scripts.discoveryScript())).sellerId, '');
+        const result = await page.evaluate(scripts.snapshotScript({ seller: different, expectedItem, detail: true }));
+        assert.equal(result.avantDetailSellerMismatch, undefined);
     }
 }
 
