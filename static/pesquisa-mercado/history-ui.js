@@ -376,7 +376,7 @@
             const base = `/jobs/${encodeURIComponent(jobId)}`;
             const [result, diagnostic, sellers, categories] = await Promise.all([
                 request(`${base}/resumo`, {}, 'history-detail'), requestDiagnostic(base),
-                request(`${base}/vendedores`, {}, 'history-detail'), request(`${base}/categorias`, {}, 'history-detail')]);
+                request(`${base}/vendedores?include_collecting=true`, {}, 'history-detail'), request(`${base}/categorias`, {}, 'history-detail')]);
             if (state.history !== h || h.detailGeneration !== generation || state.disposed) return;
             h.detail = { ...result.job, marketplaceAccess: diagnostic.marketplaceAccess, diagnosticUnavailable: diagnostic.unavailable === true, scopePath: diagnostic.scopePath, incompleteCount: diagnostic.incompleteCategoriesTotal, salesRecoveryPending: diagnostic.salesRecoveryPending === true, legacyAvantMetricsPending: diagnostic.legacyAvantMetricsPending ?? result.job.legacyAvantMetricsPending, checkpoint: { incompleteCategories: diagnostic.incompleteCategories, recovery: diagnostic.recovery } };
             h.detailSellers = sellers.items || []; h.detailCategories = categories.items || []; h.detailSeller = h.detailSellers.length ? h.detailSellers[0].seller_key : '';
@@ -394,7 +394,7 @@
             const base = `/jobs/${encodeURIComponent(h.detailId)}`;
             const [result, diagnostic, sellers, categories] = await Promise.all([
                 request(`${base}/resumo`, {}, 'history-detail'), requestDiagnostic(base),
-                request(`${base}/vendedores`, {}, 'history-detail'), request(`${base}/categorias`, {}, 'history-detail')
+                request(`${base}/vendedores?include_collecting=true`, {}, 'history-detail'), request(`${base}/categorias`, {}, 'history-detail')
             ]);
             if (state.history !== h || h.detailGeneration !== generation || state.disposed) return;
             h.detail = { ...result.job, marketplaceAccess: diagnostic.marketplaceAccess, diagnosticUnavailable: diagnostic.unavailable === true, scopePath: diagnostic.scopePath, incompleteCount: diagnostic.incompleteCategoriesTotal, salesRecoveryPending: diagnostic.salesRecoveryPending === true, legacyAvantMetricsPending: diagnostic.legacyAvantMetricsPending ?? result.job.legacyAvantMetricsPending, checkpoint: { incompleteCategories: diagnostic.incompleteCategories, recovery: diagnostic.recovery } };

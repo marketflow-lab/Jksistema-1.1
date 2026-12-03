@@ -737,6 +737,100 @@ def test_seller_lookup_recovers_publication_before_cursor_checkpoint(store):
     assert restarted.get(job["id"], "cliente-a", "alice")["checkpoint"].get("seenSellerKeys", []) == []
 
 
+def test_individual_details_survive_interruption_and_full_inventory_replacement(store):
+    job = store.start("cliente-a", "alice")
+    owner = (job["id"], "cliente-a", "alice")
+
+    def individual(number):
+        return store.publish(job["id"], "id:123", "cliente-a", "alice", seller(), [ad(number)], individual=True)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(individual, [9, 10, 9]))
+    persisted = PesquisaMercadoStore(store.info_root)
+    saved = persisted.get(*owner)
+    assert saved["counters"] == {**job["counters"], "ads": 2}
+    assert individual(9)["revision"] == saved["revision"]
+    assert persisted.discovery(job["id"], "MLB9", "cliente-a", "alice") == {"seen": False, "individual_ranked": True}
+    assert persisted.sellers(*owner, seller_key="id:123")["items"] == []
+    assert [(row["status"], row["ads"]) for row in persisted.sellers(*owner, include_collecting=True)["items"]] == [("collecting", 2)]
+    partials = persisted.ranking(*owner)["items"]
+    assert {item["id"] for item in partials if item["rankable"]} == {"MLB9", "MLB10"}
+    orders = {item["id"]: item["ordem_coleta"] for item in partials}
+    store.checkpoint(*owner, status="paused")
+    store.checkpoint(*owner, status="running")
+    # MLB9 was found on the category; it never appears in this seller's inventory page.
+    publish(store, job, [ad(10, monthly=None), ad(11)])
+    completed = publish(store, job, [ad(12)])
+    assert completed["counters"] == {**job["counters"], "ads": 3, "sellers": 1}
+    assert {item["id"]: item["ordem_coleta"] for item in persisted.ranking(*owner)["items"] if item["rankable"]} == {
+        **orders, "MLB12": 4,
+    }
+    assert individual(13)["counters"]["sellers"] == 1
+    assert persisted.sellers(*owner)["items"][0]["ads"] == 4
+    assert persisted.discovery(job["id"], "MLB12", "cliente-a", "alice") == {"seen": False}
+    assert persisted.discovery(job["id"], ad(9)["url"], "cliente-a", "alice") == {"seen": False}
+
+
+def test_individual_publication_rejects_unverified_metrics_and_isolates_confirmed_foreign_seller(store):
+    job = store.start("cliente-a", "alice")
+    owner = (job["id"], "cliente-a", "alice")
+    params = (job["id"], "id:123", "cliente-a", "alice", seller())
+    for invalid in ([ad(9), ad(10)], [ad(avant_detail_observed=False)], [ad(owner="999")], [ad(monthly=None)]):
+        with pytest.raises(HTTPException) as rejected:
+            store.publish(*params, invalid, individual=True)
+        assert rejected.value.status_code == 422
+    with pytest.raises(HTTPException) as stale:
+        store.publish(*params, [ad()], generation=2, individual=True)
+    assert stale.value.status_code == 409
+    assert store.get(*owner) == job
+    store.publish(*params, [ad()], individual=True)
+    publish(store, job, [ad(2, owner="456")], number="456")
+    for code in ["BR", "ZZ", "?", None]:
+        update = store.checkpoint(*owner, checkpoint={"confirmedInternationalSellerCountries": {"123": code}})
+        assert update["counters"]["ads"] == 2
+    update = store.checkpoint(*owner, checkpoint={"confirmedInternationalSellerCountries": {"123": "CN"}})
+    assert update["counters"] == {**job["counters"], "ads": 1, "sellers": 1}
+    assert [item["id"] for item in store.ranking(*owner)["items"]] == ["MLB2"]
+    with pytest.raises(HTTPException) as rejected:
+        store.publish(*params, [ad()], individual=True)
+    assert rejected.value.status_code == 409
+    assert store.get(*owner)["revision"] == update["revision"]
+
+
+def test_confirmed_foreign_seller_cleanup_is_atomic_without_legacy_cascades(store):
+    db = store._path("cliente-a")
+    with sqlite3.connect(db) as conn:
+        conn.executescript("""
+            CREATE TABLE pm_ads(job_id TEXT NOT NULL, seller_key TEXT NOT NULL, ad_key TEXT NOT NULL,
+                payload TEXT NOT NULL, category TEXT NOT NULL, search_text TEXT NOT NULL, rankable INTEGER NOT NULL,
+                monthly REAL, sales REAL, original_position INTEGER NOT NULL, collection_order INTEGER NOT NULL,
+                ranking_key TEXT NOT NULL, PRIMARY KEY(job_id,seller_key,ad_key));
+            CREATE TABLE pm_ad_detail_reviews(job_id TEXT NOT NULL,seller_key TEXT NOT NULL,ad_key TEXT NOT NULL,
+                PRIMARY KEY(job_id,seller_key,ad_key));
+        """)
+    job = store.start("cliente-a", "alice")
+    owner = (job["id"], "cliente-a", "alice")
+    store.publish(job["id"], "id:123", "cliente-a", "alice", seller(), [ad()], individual=True)
+    revision = publish(store, job, [ad(2, owner="456")], number="456")["revision"]
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO pm_ad_detail_reviews VALUES(?,?,?)", (job["id"], "id:123", "id:MLB1"))
+        conn.execute("""CREATE TRIGGER interrupt_cleanup BEFORE DELETE ON pm_sellers
+            BEGIN SELECT RAISE(ABORT,'interrupted cleanup'); END""")
+    confirmed = {"confirmedInternationalSellerCountries": {"123": "CN"}}
+    with pytest.raises(HTTPException) as interrupted:
+        store.checkpoint(*owner, checkpoint=confirmed)
+    assert interrupted.value.status_code == 503
+    assert store.get(*owner)["revision"] == revision
+    with sqlite3.connect(db) as conn:
+        for table in ("pm_ads", "pm_ad_detail_reviews", "pm_sellers"):
+            assert conn.execute(f"SELECT count(*) FROM {table} WHERE seller_key='id:123'").fetchone()[0] == 1
+        conn.execute("DROP TRIGGER interrupt_cleanup")
+    final = store.checkpoint(*owner, checkpoint=confirmed)
+    assert final["counters"] == {**job["counters"], "ads": 1, "sellers": 1}
+    assert not final["legacyAvantMetricsPending"]
+    assert [row["id"] for row in store.ranking(*owner)["items"]] == ["MLB2"]
+
+
 def test_seller_lookup_is_exact_and_supports_profile_keys(store):
     job = store.start("cliente-a", "alice")
     publish(store, job, [ad()])

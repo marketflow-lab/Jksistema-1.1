@@ -48,6 +48,7 @@ class PesquisaMercadoSellerRequest(BaseModel):
     seller: dict[str, Any]
     anuncios: list[dict[str, Any]]
     generation: int | None = Field(default=None, ge=0, le=2**53 - 1, strict=True)
+    individual: bool = Field(default=False, strict=True)
 
 
 class PesquisaMercadoNameUpdate(BaseModel):

@@ -345,6 +345,20 @@ def _avant_source(value) -> bool:
     return source in {"avant", "avant_pro", "avant-pro"} or source.startswith("avantpro")
 
 
+@lru_cache(maxsize=1)
+def _country_codes() -> frozenset[str]:
+    return frozenset(json.loads(Path(__file__).with_name("fornecedor_paises.json").read_text(encoding="utf-8")))
+
+
+def _international_seller_ids(checkpoint: dict) -> set[str]:
+    countries = checkpoint.get("confirmedInternationalSellerCountries")
+    if not isinstance(countries, dict):
+        return set()
+    return {seller_id for seller_id, country in countries.items()
+            if re.fullmatch(r"[1-9][0-9]*", seller_id) and isinstance(country, str)
+            and country != "BR" and country in _country_codes()}
+
+
 def _complete_panel_metrics(ad: dict) -> bool:
     if (type(ad.get("avant_metrics_version")) is not int or ad["avant_metrics_version"] != 3
             or not _text(ad.get("data_criacao"), 80) or not _avant_source(ad.get("dataCriacaoFonte"))
@@ -617,9 +631,21 @@ class PesquisaMercadoStore:
                         name = _text(row["scope_name"], 400)
                         conn.execute("UPDATE pm_jobs SET scope_key=?,scope_name=?,scope_url=?,scope_search=? WHERE id=?", (_text(row["scope_key"], 500), name, _ml_url(row["scope_url"]), name.casefold(), row["id"]))
             seller_columns = {row[1] for row in conn.execute("PRAGMA table_info(pm_sellers)")}
-            for name, definition in (("observed_at", "TEXT"), ("publication_sequence", "INTEGER NOT NULL DEFAULT 0"), ("seller_identity", "TEXT NOT NULL DEFAULT ''")):
+            for name, definition in (("observed_at", "TEXT"), ("publication_sequence", "INTEGER NOT NULL DEFAULT 0"), ("seller_identity", "TEXT NOT NULL DEFAULT ''"), ("collection_complete", "INTEGER NOT NULL DEFAULT 1")):
                 if name not in seller_columns:
                     conn.execute(f"ALTER TABLE pm_sellers ADD COLUMN {name} {definition}")
+            ad_columns = {column[1] for column in conn.execute("PRAGMA table_info(pm_ads)")}
+            if "published_individually" not in ad_columns:
+                conn.execute("ALTER TABLE pm_ads ADD COLUMN published_individually INTEGER NOT NULL DEFAULT 0")
+            conn.execute("""CREATE INDEX IF NOT EXISTS pm_ads_individual_ranking ON pm_ads(job_id,ad_key)
+                WHERE published_individually=1 AND rankable=1""")
+            if "observed_at" not in ad_columns:
+                conn.execute("ALTER TABLE pm_ads ADD COLUMN observed_at TEXT")
+                conn.execute("ALTER TABLE pm_ads ADD COLUMN publication_sequence INTEGER NOT NULL DEFAULT 0")
+                # Historic batches shared one observation time, including NULL for undated legacy rows.
+                conn.execute("""UPDATE pm_ads SET (observed_at,publication_sequence)=(
+                    SELECT s.observed_at,s.publication_sequence FROM pm_sellers s
+                    WHERE s.job_id=pm_ads.job_id AND s.seller_key=pm_ads.seller_key)""")
             if "seller_identity" not in seller_columns:
                 cursor = conn.execute("SELECT job_id,seller_key,payload FROM pm_sellers")
                 while rows := cursor.fetchmany(100):
@@ -814,6 +840,13 @@ class PesquisaMercadoStore:
         failures = conn.execute("SELECT COUNT(*) FROM pm_discovery WHERE job_id=? AND status='failed'", (job_id,)).fetchone()[0]
         return ads + failures
 
+    def _publication_counts(self, conn, job_id):
+        return {
+            "ads": conn.execute("SELECT COUNT(*) FROM pm_ads WHERE job_id=?", (job_id,)).fetchone()[0],
+            "pending": self._pending(conn, job_id),
+            "sellers": conn.execute("SELECT COUNT(*) FROM pm_sellers WHERE job_id=? AND collection_complete=1", (job_id,)).fetchone()[0],
+        }
+
     def start(self, client_id: str, username: str, category: dict | None = None) -> dict:
         tenant, user = self._owner(client_id, username)
         normalized_category = normalize_scope_category(category) if category is not None else None
@@ -1004,6 +1037,17 @@ class PesquisaMercadoStore:
             if discovery is not None:
                 conn.execute("INSERT INTO pm_discovery(job_id,seed_key,category_key,status,item_id,url) VALUES(?,?,?,?,?,?) ON CONFLICT(job_id,seed_key) DO UPDATE SET category_key=excluded.category_key,status=excluded.status,item_id=excluded.item_id,url=excluded.url", discovery)
                 next_counters["pending"] = self._pending(conn, job_id)
+            if checkpoint is not None and (foreign_ids := _international_seller_ids(checkpoint)):
+                # A detail can establish the seller's country after earlier offers were saved.
+                sellers = conn.execute("""SELECT seller_key FROM pm_sellers WHERE job_id=?
+                    AND seller_identity IN (SELECT 'id:' || value FROM json_each(?))""",
+                                       (job_id, json.dumps(sorted(foreign_ids)))).fetchall()
+                if sellers:
+                    args = (job_id, json.dumps([item["seller_key"] for item in sellers]))
+                    # Legacy tables need explicit child deletion in the same transaction.
+                    for table in ("pm_ad_detail_reviews", "pm_ads", "pm_sellers"):
+                        conn.execute(f"DELETE FROM {table} WHERE job_id=? AND seller_key IN (SELECT value FROM json_each(?))", args)
+                    next_counters.update(self._publication_counts(conn, job_id))
             conn.execute("UPDATE pm_jobs SET status=?,checkpoint=?,counters=?,message=?,revision=revision+1,updated_at=? WHERE id=?", (next_status, next_checkpoint, _json(next_counters, 1024), next_message, _now(), job_id))
             self._bump_owner_revision(conn, tenant, user)
             return self._public(self._job(conn, job_id, tenant, user))
@@ -1025,6 +1069,9 @@ class PesquisaMercadoStore:
             result = {"seen": row is not None}
             if include_status:
                 result["status"] = row["status"] if row else None
+            if re.fullmatch(r"MLB[0-9]+", key) and conn.execute("""SELECT 1 FROM pm_ads WHERE job_id=? AND ad_key=?
+                    AND published_individually=1 AND rankable=1 LIMIT 1""", (job_id, "id:" + key)).fetchone():
+                result["individual_ranked"] = True
             return result
 
     def failed_seeds(self, job_id: str, client_id: str, username: str, *, category_key: str, offset=0, limit=100, after_key="") -> dict:
@@ -1043,15 +1090,21 @@ class PesquisaMercadoStore:
             rows = conn.execute("SELECT seed_key AS key,item_id AS id,url,category_key FROM pm_discovery WHERE job_id=? AND category_key=? AND status='failed' AND seed_key>? ORDER BY seed_key LIMIT ? OFFSET ?", (*args, after_key, limit, offset)).fetchall()
             return {"items": [dict(seed) for seed in rows], "total": total, "generation": row["generation"]}
 
-    def publish(self, job_id: str, seller_key: str, client_id: str, username: str, seller: dict, anuncios: list[dict], *, generation=None) -> dict:
+    def publish(self, job_id: str, seller_key: str, client_id: str, username: str, seller: dict, anuncios: list[dict], *, generation=None, individual: bool = False) -> dict:
         tenant, user = self._owner(client_id, username)
         key = _text(seller_key, 500)
         if not key or key != str(seller_key) or str(seller.get("key") or key) != key:
             raise HTTPException(422, "Identificador de vendedor invalido.")
+        if individual and len(anuncios) != 1:
+            raise HTTPException(422, "A publicacao individual exige um unico anuncio.")
         normalized_seller = _publication_seller(key, seller, anuncios)
+        if individual and key.startswith("id:") and not _matches_identity(normalized_seller, key[3:], ""):
+            raise HTTPException(422, "A identidade do vendedor diverge da chave do anuncio individual.")
         unique_ads: dict[str, dict] = {}
         for index, raw in enumerate(anuncios):
             ad_key, ad = _normalize_ad(raw, normalized_seller, index)
+            if individual and (not ad["rankable"] or not ad.get("avant_detail_observed")):
+                raise HTTPException(422, "O anuncio individual exige metricas confirmadas no proprio anuncio.")
             unique_ads.setdefault(ad_key, ad)
         publication = _json({"seller": normalized_seller, "anuncios": list(unique_ads.values())}, MAX_PUBLICATION_BYTES)
         digest = hashlib.sha256(publication.encode("utf-8")).hexdigest()
@@ -1060,13 +1113,19 @@ class PesquisaMercadoStore:
             self._check_generation(row, generation)
             if row["status"] not in ACTIVE_STATUSES:
                 raise HTTPException(409, "Pesquisa encerrada. Coleta tardia descartada.")
-            previous = conn.execute("SELECT digest,payload FROM pm_sellers WHERE job_id=? AND seller_key=?", (job_id, key)).fetchone()
-            if previous is not None and previous["digest"] == digest:
+            identity = _consolidated_seller_identity(normalized_seller, job_id, key)
+            if identity.startswith("id:") and identity[3:] in _international_seller_ids(json.loads(row["checkpoint"])):
+                raise HTTPException(409, "Vendedor internacional confirmado nesta pesquisa.")
+            previous = conn.execute("SELECT digest,payload,collection_complete FROM pm_sellers WHERE job_id=? AND seller_key=?", (job_id, key)).fetchone()
+            if not individual and previous is not None and previous["collection_complete"] and previous["digest"] == digest:
                 return self._public(row)
             same_identity = False
             if previous is not None:
                 previous_seller = json.loads(previous["payload"])
                 same_identity = _matches_identity(previous_seller, normalized_seller["id"], normalized_seller["perfilUrl"])
+                if not same_identity and (individual or not previous["collection_complete"] or conn.execute(
+                        "SELECT 1 FROM pm_ads WHERE job_id=? AND seller_key=? AND published_individually=1 LIMIT 1", (job_id, key)).fetchone()):
+                    raise HTTPException(409, "A publicacao individual pertence a outro vendedor.")
                 # A late/stale collector must not erase a previously verified name.
                 if same_identity and _seller_name(previous_seller.get("nome")) and (not _seller_name(normalized_seller["nome"]) or previous_seller.get("name_updated_at") or (previous_seller.get("seller_name_kind") == "store_brand" and normalized_seller["seller_name_kind"] == "seller")):
                     for field in ("nome", "seller_name_kind", "seller_name_source", "name_updated_at"):
@@ -1077,9 +1136,20 @@ class PesquisaMercadoStore:
             orders = {}
             kept_verified = False
             pending_reviews = {item[0] for item in conn.execute("SELECT ad_key FROM pm_ad_detail_reviews WHERE job_id=? AND seller_key=?", (job_id, key))}
-            for item in conn.execute("SELECT ad_key,collection_order,rankable,payload FROM pm_ads WHERE job_id=? AND seller_key=?", (job_id, key)):
+            query = "SELECT ad_key,collection_order,rankable,payload,published_individually FROM pm_ads WHERE job_id=? AND seller_key=?"
+            params = (job_id, key)
+            if individual:
+                query += " AND ad_key=?"
+                params = (*params, next(iter(unique_ads)))
+            for item in conn.execute(query, params):
                 ad_key = item["ad_key"]
                 orders[ad_key] = item["collection_order"]
+                if individual and item["published_individually"]:
+                    saved = json.loads(item["payload"])
+                    saved.pop("ordem_coleta", None)
+                    saved.pop("posicao_original", None)
+                    if saved == unique_ads[ad_key] and previous_seller == normalized_seller:
+                        return self._public(row)
                 if item["rankable"] and ad_key in unique_ads and not unique_ads[ad_key]["rankable"] and same_identity:
                     retained = json.loads(item["payload"])
                     retained.pop("ordem_coleta", None)
@@ -1090,15 +1160,19 @@ class PesquisaMercadoStore:
             if kept_verified:
                 publication = _json({"seller": normalized_seller, "anuncios": list(unique_ads.values())}, MAX_PUBLICATION_BYTES)
                 digest = hashlib.sha256(publication.encode("utf-8")).hexdigest()
-                if previous["digest"] == digest:
+                if previous["collection_complete"] and previous["digest"] == digest:
                     return self._public(row)
             next_order = row["next_order"]
             conn.execute("UPDATE pm_sequences SET value=value+1 WHERE name='publication'")
             sequence = conn.execute("SELECT value FROM pm_sequences WHERE name='publication'").fetchone()[0]
             observed_at = _now()
-            identity = _consolidated_seller_identity(normalized_seller, job_id, key)
-            conn.execute("INSERT INTO pm_sellers(job_id,seller_key,payload,digest,observed_at,publication_sequence,seller_identity) VALUES(?,?,?,?,?,?,?) ON CONFLICT(job_id,seller_key) DO UPDATE SET payload=excluded.payload,digest=excluded.digest,observed_at=excluded.observed_at,publication_sequence=excluded.publication_sequence,seller_identity=excluded.seller_identity", (job_id, key, _json(normalized_seller, 10000), digest, observed_at, sequence, identity))
-            conn.execute("DELETE FROM pm_ads WHERE job_id=? AND seller_key=?", (job_id, key))
+            conn.execute("""INSERT INTO pm_sellers(job_id,seller_key,payload,digest,observed_at,publication_sequence,seller_identity,collection_complete)
+                VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(job_id,seller_key) DO UPDATE SET payload=excluded.payload,digest=excluded.digest,
+                observed_at=excluded.observed_at,publication_sequence=excluded.publication_sequence,seller_identity=excluded.seller_identity,
+                collection_complete=MAX(pm_sellers.collection_complete,excluded.collection_complete)""",
+                         (job_id, key, _json(normalized_seller, 10000), "" if individual else digest, observed_at, sequence, identity, int(not individual)))
+            if not individual:
+                conn.execute("DELETE FROM pm_ads WHERE job_id=? AND seller_key=? AND published_individually=0", (job_id, key))
             for ad_key, ad in unique_ads.items():
                 order = orders.get(ad_key)
                 if order is None:
@@ -1107,12 +1181,19 @@ class PesquisaMercadoStore:
                 ad["ordem_coleta"] = order
                 ad["posicao_original"] = ad["posicao"]
                 search = _ad_search(ad)
-                conn.execute("INSERT INTO pm_ads VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (job_id, key, ad_key, _json(ad, 30000), ad["categoria"], search, int(ad["rankable"]), ad["media_vendas_mensal"], ad["vendas"], ad["posicao"], order, _ranking_key(ad)))
+                conn.execute("""INSERT INTO pm_ads(job_id,seller_key,ad_key,payload,category,search_text,rankable,monthly,sales,original_position,collection_order,ranking_key,published_individually,observed_at,publication_sequence)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job_id,seller_key,ad_key) DO UPDATE SET
+                    payload=excluded.payload,category=excluded.category,search_text=excluded.search_text,rankable=excluded.rankable,
+                    monthly=excluded.monthly,sales=excluded.sales,original_position=excluded.original_position,ranking_key=excluded.ranking_key,
+                    published_individually=MAX(pm_ads.published_individually,excluded.published_individually),
+                    observed_at=excluded.observed_at,publication_sequence=excluded.publication_sequence""",
+                             (job_id, key, ad_key, _json(ad, 30000), ad["categoria"], search, int(ad["rankable"]), ad["media_vendas_mensal"], ad["vendas"], ad["posicao"], order, _ranking_key(ad), int(individual), observed_at, sequence))
                 if ad_key in pending_reviews and not (ad.get("avant_detail_observed") and _complete_panel_metrics(ad)):
-                    conn.execute("INSERT INTO pm_ad_detail_reviews VALUES(?,?,?)", (job_id, key, ad_key))
-            ads_count = conn.execute("SELECT COUNT(*) FROM pm_ads WHERE job_id=?", (job_id,)).fetchone()[0]
+                    conn.execute("INSERT OR IGNORE INTO pm_ad_detail_reviews VALUES(?,?,?)", (job_id, key, ad_key))
+                elif ad_key in pending_reviews:
+                    conn.execute("DELETE FROM pm_ad_detail_reviews WHERE job_id=? AND seller_key=? AND ad_key=?", (job_id, key, ad_key))
             counters = json.loads(row["counters"])
-            counters.update(ads=ads_count, pending=self._pending(conn, job_id), sellers=conn.execute("SELECT COUNT(*) FROM pm_sellers WHERE job_id=?", (job_id,)).fetchone()[0])
+            counters.update(self._publication_counts(conn, job_id))
             conn.execute("UPDATE pm_jobs SET counters=?,next_order=?,revision=revision+1,updated_at=? WHERE id=?", (_json(counters, 1024), next_order, _now(), job_id))
             self._bump_owner_revision(conn, tenant, user)
             return self._public(self._job(conn, job_id, tenant, user))
@@ -1231,13 +1312,13 @@ class PesquisaMercadoStore:
                 WHERE PM_VALID_NAME(json_extract(s.payload,'$.nome'))
             ), latest_names AS (SELECT seller_identity,nome FROM name_candidates WHERE name_number=1),
             candidates AS (
-                SELECT a.*,s.seller_identity,s.observed_at,s.publication_sequence,
+                SELECT a.*,s.seller_identity,
                     COALESCE(n.nome,'Nome pendente — vendedor ' || NULLIF(json_extract(s.payload,'$.id'),''),'Nome pendente — vendedor sem ID') AS seller_display_name,
                     j.created_at AS research_created_at,j.status AS research_status,
                     j.scope_key,j.scope_name,j.scope_url,
-                    COALESCE(s.observed_at,j.created_at) AS effective_observed_at,
+                    COALESCE(a.observed_at,j.created_at) AS effective_observed_at,
                     ROW_NUMBER() OVER (PARTITION BY j.id,s.seller_identity,a.ad_key
-                        ORDER BY COALESCE(s.observed_at,j.created_at) DESC,s.publication_sequence DESC,a.seller_key DESC) AS within_research_number
+                        ORDER BY COALESCE(a.observed_at,j.created_at) DESC,a.publication_sequence DESC,a.seller_key DESC) AS within_research_number
                 FROM eligible_jobs j JOIN pm_ads a ON a.job_id=j.id
                     JOIN pm_sellers s ON s.job_id=a.job_id AND s.seller_key=a.seller_key
                     LEFT JOIN latest_names n ON n.seller_identity=s.seller_identity
@@ -1364,22 +1445,24 @@ class PesquisaMercadoStore:
                 items.append(ad)
             return {"items": items, "total": total, "revision": job["revision"]}
 
-    def sellers(self, job_id: str, client_id: str, username: str, *, seller_key: str = "") -> dict:
+    def sellers(self, job_id: str, client_id: str, username: str, *, seller_key: str = "", include_collecting: bool = False) -> dict:
         tenant, user = self._owner(client_id, username)
         where = "s.job_id=?"
+        if not include_collecting:
+            where += " AND s.collection_complete=1"
         args = [job_id]
         if seller_key:
             where += " AND s.seller_key=?"
             args.append(seller_key)
         with self._connection(tenant) as conn:
             self._job(conn, job_id, tenant, user)
-            rows = conn.execute("SELECT s.seller_key,s.payload,COUNT(a.ad_key) AS ads,COALESCE(SUM(CASE WHEN a.rankable=0 THEN 1 ELSE 0 END),0) AS pending FROM pm_sellers s LEFT JOIN pm_ads a ON a.job_id=s.job_id AND a.seller_key=s.seller_key WHERE " + where + " GROUP BY s.seller_key,s.payload ORDER BY s.rowid", args).fetchall()
+            rows = conn.execute("SELECT s.seller_key,s.payload,s.collection_complete,COUNT(a.ad_key) AS ads,COALESCE(SUM(CASE WHEN a.rankable=0 THEN 1 ELSE 0 END),0) AS pending FROM pm_sellers s LEFT JOIN pm_ads a ON a.job_id=s.job_id AND a.seller_key=s.seller_key WHERE " + where + " GROUP BY s.seller_key,s.payload ORDER BY s.rowid", args).fetchall()
             items = []
             for row in rows:
                 seller = json.loads(row["payload"])
                 seller["name_pending"] = not bool(_seller_name(seller.get("nome")))
                 seller["nome"] = _seller_name(seller.get("nome")) or _pending_seller_name(seller)
-                items.append({**seller, "seller_key": row["seller_key"], "vendedor": seller["nome"], "ads": row["ads"], "pending": row["pending"], "status": "completed"})
+                items.append({**seller, "seller_key": row["seller_key"], "vendedor": seller["nome"], "ads": row["ads"], "pending": row["pending"], "status": "completed" if row["collection_complete"] else "collecting"})
             return {"items": items}
 
     def categories(self, job_id: str, client_id: str, username: str) -> dict:

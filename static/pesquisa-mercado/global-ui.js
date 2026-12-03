@@ -1089,7 +1089,7 @@
         const jobId = state.activeJob.id;
         const generation = state.generation;
         const base = `/jobs/${encodeURIComponent(jobId)}`;
-        const [sellers, categories] = await Promise.all([request(`${base}/vendedores`), request(`${base}/categorias`)]);
+        const [sellers, categories] = await Promise.all([request(`${base}/vendedores?include_collecting=true`), request(`${base}/categorias`)]);
         if (state.disposed || generation !== state.generation || !state.activeJob || jobId !== state.activeJob.id) { refreshRequested = true; return; }
         state.sellers = Array.isArray(sellers.items) ? sellers.items : [];
         if (state.seller && !state.sellers.some(seller => seller.seller_key === state.seller)) state.seller = '';

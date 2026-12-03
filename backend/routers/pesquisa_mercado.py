@@ -99,15 +99,15 @@ def create_pesquisa_mercado_router() -> APIRouter:
 
     @router.put("/jobs/{job_id}/vendedores/{seller_key:path}")
     def publish(job_id: str, seller_key: str, req: PesquisaMercadoSellerRequest, request: Request, client_id: str = Depends(favoritos_endpoints.get_tenant_id)):
-        return {"job": get_pesquisa_mercado_store().publish(job_id, seller_key, client_id, _username(request), req.seller, req.anuncios, generation=req.generation)}
+        return {"job": get_pesquisa_mercado_store().publish(job_id, seller_key, client_id, _username(request), req.seller, req.anuncios, generation=req.generation, individual=req.individual)}
 
     @router.get("/jobs/{job_id}/ranking")
     def ranking(job_id: str, request: Request, offset: int = Query(default=0, ge=0, le=2**53 - 1), limit: int = Query(default=100, ge=1, le=100), q: str = Query(default="", max_length=200), category: str = Query(default="", max_length=400), seller_key: str = Query(default="", max_length=500), client_id: str = Depends(favoritos_endpoints.get_tenant_id)):
         return get_pesquisa_mercado_store().ranking(job_id, client_id, _username(request), offset=offset, limit=limit, q=q, category=category, seller_key=seller_key)
 
     @router.get("/jobs/{job_id}/vendedores")
-    def sellers(job_id: str, request: Request, seller_key: str = Query(default="", max_length=500), client_id: str = Depends(favoritos_endpoints.get_tenant_id)):
-        return get_pesquisa_mercado_store().sellers(job_id, client_id, _username(request), seller_key=seller_key)
+    def sellers(job_id: str, request: Request, seller_key: str = Query(default="", max_length=500), include_collecting: bool = False, client_id: str = Depends(favoritos_endpoints.get_tenant_id)):
+        return get_pesquisa_mercado_store().sellers(job_id, client_id, _username(request), seller_key=seller_key, include_collecting=include_collecting)
 
     @router.get("/jobs/{job_id}/categorias")
     def categories(job_id: str, request: Request, client_id: str = Depends(favoritos_endpoints.get_tenant_id)):

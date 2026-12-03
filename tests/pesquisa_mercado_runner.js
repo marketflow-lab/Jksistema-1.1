@@ -8,6 +8,7 @@ const base = 'https://www.mercadolivre.com.br';
 function harness(pages, collect, options = {}) {
     let saved = { id: 'run-1', status: 'running', revision: 0, checkpoint: {}, counters: { categories: 0, pages: 0, sellers: 0, ads: 0, pending: 0 } };
     const vendors = new Map();
+    const individualAds = new Map();
     const discovery = new Map();
     const calls = [];
     const visited = [];
@@ -17,8 +18,9 @@ function harness(pages, collect, options = {}) {
     const api = async (method, path, body) => {
         calls.push({ method, path, body: body && copy(body) });
         if (method === 'GET' && path.includes('/descoberta?')) {
-            const query = new URL(path, base).searchParams, seed = discovery.get(query.get('seed_key'));
-            return { seen: !!seed, ...(query.has('include_status') ? { status: seed?.status || null } : {}) };
+            const query = new URL(path, base).searchParams, key = query.get('seed_key'), seed = discovery.get(key);
+            return { seen: !!seed, individual_ranked: [...individualAds.values()].some(ads => ads.get(key)?.rankable),
+                ...(query.has('include_status') ? { status: seed?.status || null } : {}) };
         }
         if (method === 'GET' && path.includes('/failed-seeds?')) {
             const query = new URL(path, base).searchParams;
@@ -58,13 +60,27 @@ function harness(pages, collect, options = {}) {
                 return { job: copy(saved) };
             }
             if (body.checkpoint.discoveredSeed) discovery.set(body.checkpoint.discoveredSeed.key, copy(body.checkpoint.discoveredSeed));
-            saved = { ...saved, ...copy(body), revision: saved.revision + 1 };
+            saved = { ...saved, ...copy(body), counters: { ...saved.counters, categories: body.counters.categories,
+                pages: body.counters.pages }, revision: saved.revision + 1 };
         }
         if (method === 'PUT') {
             if (saved.generation) assert.equal(body.generation, saved.generation);
-            vendors.set(body.seller.key, copy(body));
+            const key = body.seller.key;
+            if (!individualAds.has(key)) individualAds.set(key, new Map());
+            const individual = individualAds.get(key);
+            if (body.individual) {
+                assert.equal(body.anuncios.length, 1);
+                individual.set(body.anuncios[0].id, copy(body.anuncios[0]));
+            }
+            if (!body.individual || vendors.has(key)) {
+                const batch = body.individual ? vendors.get(key) : copy(body);
+                const merged = new Map(batch.anuncios.map(item => [item.id || item.url, item]));
+                for (const [id, item] of individual) if (body.individual || !merged.get(id)?.rankable) merged.set(id, copy(item));
+                vendors.set(key, { ...batch, anuncios: [...merged.values()] });
+            }
             saved.counters.sellers = vendors.size;
-            saved.counters.ads = [...vendors.values()].reduce((n, value) => n + value.anuncios.length, 0);
+            saved.counters.ads = [...new Set([...individualAds.keys(), ...vendors.keys()])].reduce((n, key) =>
+                n + (vendors.get(key)?.anuncios.length ?? individualAds.get(key).size), 0);
             saved.revision += 1;
         }
         return { job: copy(saved) };
@@ -107,7 +123,7 @@ function harness(pages, collect, options = {}) {
         // Existing cases isolate one collection round; retry cases use production defaults explicitly.
         detailRetryDelaysMs: [], ...options
     });
-    return { runner, vendors, visited, events, calls, discovery, saved: () => copy(saved), stopped: () => stopped,
+    return { runner, vendors, individualAds, visited, events, calls, discovery, saved: () => copy(saved), stopped: () => stopped,
         restoreCheckpoint(job) { saved = copy(job); discovery.clear(); } };
 }
 
@@ -460,7 +476,7 @@ async function pauseDuringPublication() {
     const api = h.runner.api;
     h.runner.api = async (method, path, body) => {
         const result = await api(method, path, body);
-        if (method === 'PUT') { entered(); await delayedResponse; }
+        if (method === 'PUT' && !body.individual) { entered(); await delayedResponse; }
         return result;
     };
     await h.runner.start();
@@ -1554,7 +1570,7 @@ async function automaticAvantDocumentReloadRecovery() {
         let interruptedCheckpoint;
         const api = h.runner.api;
         h.runner.api = async (...args) => {
-            if (args[0] === 'PUT') publications += 1;
+            if (args[0] === 'PUT' && !args[2].individual) publications += 1;
             return api(...args);
         };
         const mainFrame = {};
@@ -1654,7 +1670,7 @@ async function automaticAvantRecoveryDuringCollection() {
     });
     const api = h.runner.api;
     h.runner.api = async (...args) => {
-        if (args[0] === 'PUT') publications += 1;
+        if (args[0] === 'PUT' && !args[2].individual) publications += 1;
         return api(...args);
     };
     h.runner.browser.ensureAvantSession = async ({ force }) => {
@@ -2090,8 +2106,10 @@ const waitForDetailAbort = signal => new Promise((_resolve, reject) => {
     else signal.addEventListener('abort', abort, { once: true });
 });
 async function beginObservedDetail(options) {
-    await options.onNavigationStart();
-    await options.browser.navigate(options.url, options.signal);
+    if (options.url) {
+        await options.onNavigationStart();
+        await options.browser.navigate(options.url, options.signal);
+    }
     await options.onNavigationComplete();
 }
 
@@ -2341,6 +2359,8 @@ async function pauseAndResumeSalesDetails() {
     assert.equal(saved.checkpoint.page.index, 0, 'seller seed stays pending until complete publication');
     assert.equal(saved.checkpoint.sellerCollection.index, 1, 'resume cursor points at interrupted detail');
     assert.equal(saved.checkpoint.sellerCollection.result.anuncios[0].media_mensal, 5, 'confirmed first detail persists before pause');
+    assert.equal(h.individualAds.get('id:111').get('MLB1000000001').media_vendas_mensal, 5);
+    assert.equal(saved.counters.ads, 1, 'the ranking includes the first detail during the seller pause');
     assert.equal(h.vendors.size, 0, 'interrupted seller is not marked as published');
     await h.runner.resume('run-1'); await h.runner.task;
     assert.equal(firstPageCalls, 1, 'resume reuses the saved seller card collection');
@@ -2382,7 +2402,7 @@ function historicResearch(h, sellers, listings) {
             const items = listings.get(key) || [];
             return { items: copy(items.slice(offset, offset + 100)), total: items.length, revision: 1 };
         }
-        if (method === 'PUT' && path.includes('/vendedores/')) {
+        if (method === 'PUT' && !body.individual && path.includes('/vendedores/')) {
             listings.set(body.seller.key, copy(body.anuncios));
             const seller = sellers.find(item => item.seller_key === body.seller.key);
             if (seller) seller.pending = body.anuncios.filter(item => item.rankable !== true).length;
@@ -2783,7 +2803,7 @@ async function refrigerationRecoveryContinuesAfterMissingDepartmentFilters() {
     const filters = category('MLB271905', 'Filtros'), leaves = [gaskets, covers, filters];
     const refrigerationUrl = 'https://lista.mercadolivre.com.br/eletrodomesticos/refrigeracao/';
     const scopeUrl = refrigerationUrl + 'pecas-acessorios/', gasketUrl = scopeUrl + 'borrachas/', coverUrl = scopeUrl + 'capas-freezers/';
-    const coverSeed = { id: 'MLB1000000301', url: base + '/product-freezer-cover' };
+    const coverSeed = salesListing('MLB1000000301');
     const carouselSeed = { id: 'MLB1000000302', url: base + '/product-carousel' };
     const listing = (node, url, anuncios) => ({ readyState: 'complete', categoryDocumentIdentity: true,
         effectiveCategoryId: node.key, categoryContext: { key: node.key, baseUrl: url }, anuncios, empty: !anuncios.length });
@@ -2817,7 +2837,7 @@ async function refrigerationRecoveryContinuesAfterMissingDepartmentFilters() {
     assert.deepEqual(first.checkpoint.incompleteCategories.map(item => item.key), [gaskets.key, filters.key]);
     assert.equal(first.counters.pages, 1);
     assert.equal(first.counters.sellers, 1);
-    assert.equal(first.counters.ads, 1);
+    assert.equal(first.counters.ads, 2, 'both the category offer and the separate store listing survive publication');
     assert(!h.visited.includes(carouselSeed.url));
     assert.equal(h.visited.filter(url => url === department.url).length, 1, 'two leaves share the same missing link to Refrigeração in this attempt');
 
@@ -2835,7 +2855,46 @@ async function refrigerationRecoveryContinuesAfterMissingDepartmentFilters() {
     assert.equal(last.counters.pages, 3);
     assert.equal(h.visited.filter(url => url === department.url).length, 2);
     assert.equal(h.visited.filter(url => url === coverUrl).length, 1, 'the previously completed sibling and its seller are preserved');
-    assert.equal(last.counters.ads, 1);
+    assert.equal(last.counters.ads, 2);
+}
+
+async function savedCategoryRanksEachOfferBeforeTheStoreAndContinuesToBatteries() {
+    const feeders = { key: 'MLB457205', nome: 'Alimentadores', url: base + '/alimentadores' };
+    const batteries = { key: 'MLB442384', nome: 'Baterias', url: base + '/baterias' };
+    const owner = seller('111');
+    const first = salesListing('MLB3910510671', { vendas: 999 });
+    const second = salesListing('MLB6848853182');
+    const storeItem = salesListing('MLB6716353192');
+    const battery = salesListing('MLB1000000385');
+    const pages = { [first.url]: owner, [second.url]: owner, [battery.url]: owner,
+        [batteries.url]: { anuncios: [battery] }, [owner.perfilUrl]: owner, [owner.allAdsUrl]: owner };
+    const h = harness(pages, async () => {
+        assert.deepEqual([...h.individualAds.get('id:111').keys()], [first.id, second.id],
+            'both category offers are already in the ranking when the store inventory begins');
+        return { anuncios: [storeItem], reason: 'complete' };
+    });
+    h.restoreCheckpoint({ ...h.saved(), status: 'waiting_login', checkpoint: {
+        categories: [feeders, batteries], categoryIndex: 0, currentCategory: feeders,
+        discoveryInitialized: true, page: { url: feeders.url, index: 1, anuncios: [first, second], hasNext: false }
+    } });
+    const api = h.runner.api;
+    let offline = true;
+    h.runner.api = async (method, path, body) => {
+        if (offline && body?.individual && body.anuncios[0].id === second.id) throw new Error('offline');
+        return api(method, path, body);
+    };
+    await h.runner.resume('run-1'); await h.runner.task;
+    assert.equal(h.saved().status, 'paused');
+    assert.equal(h.saved().counters.sellers, 0);
+    assert.equal(h.individualAds.get('id:111').get(first.id).vendas, 40, 'publish the detail, never the 999 on the card');
+    assert.equal(h.saved().checkpoint.page.categoryOffers.length, 1, 'a rejected write does not advance the offer cursor');
+    offline = false;
+    await h.runner.resume('run-1'); await h.runner.task;
+    assert.equal(h.saved().status, 'completed');
+    assert.equal(h.visited.filter(url => url === first.url).length, 1, 'the previous confirmed offer is not reopened');
+    assert.equal(h.individualAds.get('id:111').get(battery.id).categoria, batteries.nome);
+    assert.equal(h.saved().counters.ads, 4);
+    assert.equal(h.saved().counters.sellers, 1);
 }
 
 async function agriculturalRecoveryContinuesAfterDepartmentMismatch() {
@@ -2845,7 +2904,7 @@ async function agriculturalRecoveryContinuesAfterDepartmentMismatch() {
     const feeders = category('MLB457205', 'Alimentadores'), batteries = category('MLB442384', 'Baterias');
     const batteryListing = 'https://lista.mercadolivre.com.br/agro/pecas-maquinaria-agricola/baterias/';
     const wrongSeed = { id: 'MLB1000000303', url: base + '/produto-fora-da-categoria' };
-    const rightSeed = { id: 'MLB1000000304', url: base + '/produto-da-bateria' };
+    const rightSeed = salesListing('MLB1000000304');
     const pages = {
         [base + '/']: { readyState: 'complete' },
         [agro.url]: { readyState: 'complete', categoryDocumentIdentity: true, effectiveCategoryId: 'MLB5726', anuncios: [wrongSeed] },
@@ -2876,7 +2935,7 @@ async function agriculturalRecoveryContinuesAfterDepartmentMismatch() {
     assert(!h.visited.includes(wrongSeed.url));
     assert(h.visited.includes(rightSeed.url));
     assert.equal(counters.pages, 1);
-    assert.equal(counters.ads, 1);
+    assert.equal(counters.ads, 2);
 }
 
 async function lateCategoryFiltersAndSharedFailure() {
@@ -4078,7 +4137,7 @@ async function newGenerationReopensInterruptedExhaustedCollection() {
     const api = h.runner.api, calls = [];
     let failPublication = true;
     h.runner.api = async (method, path, body) => {
-        if (method === 'PUT' && path.includes('/vendedores/') && failPublication) {
+        if (method === 'PUT' && !body.individual && path.includes('/vendedores/') && failPublication) {
             failPublication = false;
             throw new Error('Fixture publication temporarily unavailable');
         }
@@ -4217,6 +4276,7 @@ async function manualChromeOpenPausesWithoutLosingScope() {
 }
 
 (async () => {
+    await savedCategoryRanksEachOfferBeforeTheStoreAndContinuesToBatteries();
     await internationalSeedsDoNotExcludeUnprovenSellers();
     await confirmedForeignCountryRequiresTheSameSellerAtEachStep();
     await confirmedForeignSellerInDetailStopsOnlyItsOwnWork();
