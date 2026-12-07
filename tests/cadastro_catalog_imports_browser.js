@@ -39,8 +39,8 @@ function contentType(filePath) {
   let productLoadRequests = 0;
   let appliedRemotely = false;
   let applyPollStep = 0;
-  const retryRequests = [], photoApplyRequests = [];
-  let retryMode = 'success', releaseRetry;
+  const retryRequests = [], photoApplyRequests = [], photoOnlyRequests = [];
+  let retryMode = 'success', releaseRetry, photoLookupWithoutCandidates = false;
   const confirmedPreview = (jobId, source, storeId) => ({
     job_id: jobId, source, store_id: storeId, status: 'ready', can_apply: true,
     coverage_complete: false, sku_coverage_complete: false, partial_application: true,
@@ -124,6 +124,29 @@ function contentType(filePath) {
         const [, storeId, source] = previewMatch;
         assert.strictEqual(request.method(), 'POST');
         assert.deepStrictEqual(request.postDataJSON(), {});
+        if (url.searchParams.get('somente_fotos') === 'true') {
+          photoOnlyRequests.push({ source, storeId });
+          if (photoLookupWithoutCandidates) {
+            return json(route, {
+              job_id: 'job-photo-empty', source, store_id: storeId, status: 'ready',
+              somente_fotos: true, coverage_complete: true, can_apply: false,
+              summary: { encontrados: 102, aplicaveis: 0, fotos_planejadas: 0,
+                fotos_substituir: 0, fotos_sem_candidato: 94, fotos_bloqueadas: 8 },
+              photo_results: Array.from({ length: 102 }, (_, index) => {
+                const status = index < 94 ? 'missing_candidate' : 'blocked';
+                let reason = index < 90 ? 'photo_no_candidate_with_existing' : '';
+                if (status === 'blocked') reason = 'sku_identity_not_confirmed';
+                return { sku: 'RESULT-' + (index + 1), status, reason };
+              }),
+            }, 202);
+          }
+          return json(route, {
+            job_id: 'job-photo-only', source, store_id: storeId, status: 'ready',
+            somente_fotos: true, coverage_complete: true, can_apply: true,
+            summary: { encontrados: 2, aplicaveis: 2, fotos_planejadas: 2, fotos_substituir: 1 },
+            photo_results: [{ sku: 'PHOTO-001', status: 'ready', reason: '' }, { sku: 'PHOTO-002', status: 'replace', reason: '' }],
+          }, 202);
+        }
         previewRequests.push({ source, storeId });
         if (previewMode === 'ml-confirmed-fields') {
           await json(route, confirmedPreview('job-ml-confirmed', source, storeId)); return;
@@ -233,6 +256,16 @@ function contentType(filePath) {
           progress: { stage: 'queued', current: 0, total: 0, percent: null, message: 'Detalhando User Products <img src=x onerror="window.catalogInjected=true">' },
         }, 202);
         return;
+      }
+      if (url.pathname === '/api/cadastro/lojas/store-a/importacoes/job-photo-only/aplicar') {
+        assert.strictEqual(request.method(), 'POST');
+        assert.deepStrictEqual(request.postDataJSON(), {});
+        photoOnlyRequests.push({ apply: true });
+        return json(route, {
+          job_id: 'job-photo-only', source: 'mercadolivre', store_id: 'store-a', status: 'applied', somente_fotos: true,
+          summary: { encontrados: 2, aplicaveis: 2, fotos_planejadas: 2, fotos_substituir: 1 },
+          apply_result: { fotos_planejadas: 2, fotos_salvas: 2, fotos_ignoradas: 0 },
+        });
       }
       if (url.pathname === '/api/cadastro/lojas/store-a/importacoes/job-ml-confirmed/retentar-fotos') {
         assert.strictEqual(request.method(), 'POST'); assert.deepStrictEqual(request.postDataJSON(), {});
@@ -354,6 +387,7 @@ function contentType(filePath) {
 
     await page.goto('http://jk.local/cadastro.html', { waitUntil: 'load' });
     await page.waitForFunction(() => window.JKCadastro && !window.JKCadastro.runtime.state.carregandoProdutos);
+    assert.strictEqual(await page.locator('#btnBuscarFotosMercadoLivre').isDisabled(), true);
     assert.strictEqual(await page.locator('#btnImportarBling').isDisabled(), true, 'Todas as lojas deve bloquear Bling');
     assert.strictEqual(await page.locator('#btnImportarMercadoLivre').isDisabled(), true, 'Todas as lojas deve bloquear Mercado Livre');
 
@@ -743,7 +777,42 @@ function contentType(filePath) {
     assert.doesNotMatch(await page.locator('#importacaoCatalogoStatus').textContent(), /cadastro já está atualizado|photo_sku_binding_changed|photo_already_saved/);
     assert.strictEqual(await retry.isHidden(), true);
     await page.locator('#btnFecharImportacaoCatalogo').click();
-    console.log('cadastro catalog imports: confirmed/legacy SKU fields, readable ignored reasons, independent photo results and safe new photo preview retry passed');
+    const photoLookup = page.getByRole('button', { name: 'Buscar fotos no Mercado Livre', exact: true });
+    photoLookupWithoutCandidates = true;
+    await photoLookup.click();
+    const photoResults = page.locator('#importacaoCatalogoFotos');
+    await photoResults.waitFor({ state: 'visible' });
+    assert.strictEqual(await photoResults.locator('tbody tr').count(), 102);
+    assert.match(await photoResults.textContent(), /RESULT-1Sem capa válida\. Foto atual mantida/);
+    assert.match(await photoResults.textContent(), /RESULT-91Sem capa válida no anúncio/);
+    assert.match(await photoResults.textContent(), /RESULT-102Identificação do SKU não confirmada/);
+    assert.strictEqual(await page.locator('#importacaoCatalogoInalterados').textContent(), '0');
+    assert.strictEqual(await page.locator('#importacaoCatalogoConflitosTotal').textContent(), '94');
+    assert.strictEqual(await page.locator('#importacaoCatalogoIgnorados').textContent(), '8');
+    assert.strictEqual(await page.locator('#btnAplicarImportacaoCatalogo').isDisabled(), true);
+    await page.locator('#btnFecharImportacaoCatalogo').click();
+    await page.locator('#btnImportarMercadoLivre').click();
+    await photoResults.waitFor({ state: 'hidden' });
+    assert.strictEqual(await page.locator('#importacaoCatalogoInalterados').evaluate(node => node.previousElementSibling.textContent), 'Sem alterações');
+    await page.locator('#btnFecharImportacaoCatalogo').click();
+
+    photoLookupWithoutCandidates = false;
+    photoOnlyRequests.length = 0;
+    await photoLookup.click();
+    const savePhotos = page.getByRole('button', { name: 'Salvar e substituir fotos', exact: true });
+    await page.waitForFunction(() => !document.querySelector('#btnAplicarImportacaoCatalogo').disabled);
+    assert.strictEqual(await page.locator('#importacaoCatalogoTitulo').textContent(), 'Buscar fotos no Mercado Livre');
+    assert.strictEqual(await page.locator('#btnImportarMercadoLivre').isDisabled(), true);
+    assert.match(await photoResults.textContent(), /PHOTO-001Adicionar foto/);
+    assert.match(await photoResults.textContent(), /PHOTO-002Substituir foto atual/);
+    assert.strictEqual(await photoResults.locator('tbody tr').count(), 2);
+    assert.strictEqual(await page.locator('#importacaoCatalogoPreencher').textContent(), '1');
+    assert.strictEqual(await page.locator('#importacaoCatalogoInalterados').textContent(), '1');
+    assert.deepStrictEqual(photoOnlyRequests, [{ source: 'mercadolivre', storeId: 'store-a' }]);
+    await savePhotos.click();
+    await page.waitForFunction(() => /2 fotos salvas/i.test(document.querySelector('#importacaoCatalogoStatus').textContent));
+    assert.deepStrictEqual(photoOnlyRequests.at(-1), { apply: true });
+    console.log('cadastro catalog imports: confirmed/legacy SKU fields, separate photo lookup, independent photo results and safe retries passed');
 
     productsPayload = [{
       sku: '<img src=x onerror="window.selectorInjected=true">',

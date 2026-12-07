@@ -83,7 +83,7 @@
         [elements.btnSyncNcm, elements.btnEditarCadastro, elements.btnIncluirCadastro,
             elements.btnImportarColunas, elements.btnAtualizarCustosImpostos]
             .forEach(button => { button.disabled = somenteLeitura || importacaoCatalogoOcupada; });
-        [elements.btnImportarBling, elements.btnImportarMercadoLivre]
+        [elements.btnImportarBling, elements.btnImportarMercadoLivre, elements.btnBuscarFotosMercadoLivre]
             .forEach(button => { button.disabled = somenteLeitura || importacaoCatalogoAtiva || importacaoCatalogoOcupada; });
         if (!somenteLeitura && !importacaoCatalogoOcupada && global.NCM_SYNC && typeof global.NCM_SYNC.isRunning === 'function') {
             elements.btnSyncNcm.disabled = global.NCM_SYNC.isRunning();

@@ -31,6 +31,9 @@
             ignorados: Math.max(numeroResumo(payload && payload.ignored_total), numeroResumo(summary.ignorados ?? summary.ignored), ignored),
             aplicaveis: summary.aplicaveis == null && summary.applicable == null ? numeroResumo(summary.novos ?? summary.new) + numeroResumo(summary.preencher ?? summary.campos_preencher) : numeroResumo(summary.aplicaveis ?? summary.applicable),
             fotosPlanejadas: numeroResumo(summary.fotos_planejadas ?? summary.planned_photos),
+            fotosSubstituir: numeroResumo(summary.fotos_substituir),
+            fotosSemCandidato: numeroResumo(summary.fotos_sem_candidato),
+            fotosBloqueadas: numeroResumo(summary.fotos_bloqueadas),
         };
     }
     function progressoPayload(payload, status) {
@@ -64,6 +67,9 @@
         sku_excluido: 'SKU excluído do cadastro',
         photo_sku_binding_changed: 'Vínculo do SKU mudou; consulte o catálogo novamente',
         photo_already_saved: 'A foto deste SKU já foi salva',
+        photo_sku_conflict: 'Informações conflitantes sobre o SKU',
+        photo_no_candidate_with_existing: 'Sem capa válida. Foto atual mantida.',
+        photo_search_unverified: 'A consulta não confirmou a origem do anúncio',
     });
     function motivoIgnorado(reason) {
         return IGNORED_REASONS[String(reason || '').trim().toLowerCase()] || 'Não foi possível importar este item com segurança';
@@ -138,13 +144,17 @@
         if (stage === 'saving') return 'Fotos processadas. Salvando as informações no Cadastro...';
         return mensagemProgresso(payload) || 'Preparando informações e fotos para salvar no Cadastro...';
     }
-    function resultadoFotosAplicadas(applyResult) {
+    function resultadoFotosAplicadas(applyResult, somenteFotos) {
         const keys = ['fotos_planejadas', 'fotos_salvas', 'fotos_ignoradas'];
         if (!applyResult || !keys.some(key => Object.prototype.hasOwnProperty.call(applyResult, key))) return '';
         const salvas = numeroResumo(applyResult.fotos_salvas);
         const ignoradas = numeroResumo(applyResult.fotos_ignoradas);
         const planejadas = Math.max(numeroResumo(applyResult.fotos_planejadas), salvas + ignoradas);
         if (planejadas === 0) return 'Fotos do Mercado Livre: nenhuma foto nova precisava ser baixada.';
+        if (somenteFotos) {
+            const pendentes = ignoradas ? ` ${plural(ignoradas, 'foto não pôde ser salva', 'fotos não puderam ser salvas')}.` : '';
+            return `${plural(salvas, 'foto salva', 'fotos salvas')}.${pendentes}`;
+        }
         return `Fotos do Mercado Livre: ${salvas} de ${planejadas} foram baixadas e salvas; ${plural(ignoradas, 'não pôde ser baixada e salva', 'não puderam ser baixadas e salvas')}.`;
     }
     function resultadoCamposAplicados(result) {
@@ -165,10 +175,80 @@
         return ` Fotos pendentes: ${labels.join('; ')}.${remaining ? ` Outros ${remaining} SKUs constam no resultado.` : ''}`;
     }
 
+    function renderResumoCatalogo(elements, summary, somenteFotos) {
+        const fotosAdicionar = Math.max(0, summary.fotosPlanejadas - summary.fotosSubstituir);
+        const cards = [
+            [elements.importacaoCatalogoNovos, 'SKUs encontrados', summary.encontrados || summary.novos + summary.preencher + summary.inalterados],
+            [elements.importacaoCatalogoPreencher, 'Cadastros a atualizar', summary.aplicaveis, 'Fotos a adicionar', fotosAdicionar],
+            [elements.importacaoCatalogoInalterados, 'Sem alterações', summary.inalterados, 'Fotos a substituir', summary.fotosSubstituir],
+            [elements.importacaoCatalogoConflitosTotal, 'Com diferenças', summary.conflitos, 'Sem capa válida', summary.fotosSemCandidato],
+            [elements.importacaoCatalogoIgnorados, 'Anúncios ignorados', summary.ignorados, 'SKUs a conferir', summary.fotosBloqueadas],
+        ];
+        cards.forEach(([value, label, count, photoLabel, photoCount]) => {
+            value.previousElementSibling.textContent = somenteFotos && photoLabel ? photoLabel : label;
+            value.textContent = String(somenteFotos && photoLabel ? photoCount : count);
+        });
+        let applyLabel = 'Aplicar ao cadastro';
+        if (somenteFotos) {
+            applyLabel = 'Salvar fotos';
+            if (summary.fotosSubstituir) applyLabel = fotosAdicionar ? 'Salvar e substituir fotos' : 'Substituir fotos';
+        }
+        elements.btnAplicarImportacaoCatalogo.textContent = applyLabel;
+    }
+
+    const PHOTO_RESULT_LABELS = Object.freeze({
+        ready: 'Adicionar foto',
+        replace: 'Substituir foto atual',
+        missing_candidate: 'Sem capa válida no anúncio',
+        blocked: 'SKU a conferir',
+    });
+    const PHOTO_RESULT_ORDER = ['replace', 'ready', 'missing_candidate', 'blocked'];
+    const PHOTO_RESULTS_PAGE_SIZE = 200;
+
+    const PHOTO_RESULTS_MARKUP = `
+        <h3 id="importacaoCatalogoFotosTitulo">SKUs encontrados na busca</h3>
+        <div class="table-wrap catalog-import-table-wrap" tabindex="0" role="region" aria-label="Resultados por SKU">
+            <table aria-labelledby="importacaoCatalogoFotosTitulo">
+                <thead><tr><th scope="col">SKU</th><th scope="col">Resultado</th></tr></thead>
+                <tbody></tbody>
+            </table>
+        </div>
+        <button class="btn btn-secondary" type="button" hidden>Mostrar mais SKUs</button>`;
+
+    function renderResultadosFotos(elements, results) {
+        const section = elements.importacaoCatalogoFotos;
+        if (!section.firstElementChild) section.innerHTML = PHOTO_RESULTS_MARKUP;
+        const rows = section.querySelector('tbody');
+        const more = section.querySelector('button');
+        const ordered = [...results].sort((a, b) => PHOTO_RESULT_ORDER.indexOf(a.status) - PHOTO_RESULT_ORDER.indexOf(b.status));
+        rows.replaceChildren();
+        section.hidden = ordered.length === 0;
+        let shown = 0;
+        function appendPage() {
+            const fragment = global.document.createDocumentFragment();
+            for (const item of ordered.slice(shown, shown + PHOTO_RESULTS_PAGE_SIZE)) {
+                const row = global.document.createElement('tr');
+                const sku = row.insertCell();
+                sku.textContent = texto(item.sku, 200);
+                const status = row.insertCell();
+                status.textContent = item.reason
+                    ? motivoIgnorado(item.reason)
+                    : PHOTO_RESULT_LABELS[item.status] || PHOTO_RESULT_LABELS.blocked;
+                fragment.appendChild(row);
+            }
+            rows.appendChild(fragment);
+            shown = rows.rows.length;
+            more.hidden = shown >= ordered.length;
+            more.textContent = `Mostrar mais SKUs (${shown} de ${ordered.length})`;
+        }
+        more.onclick = appendPage;
+        appendPage();
+    }
+
     cadastro.importacoesCatalogosPayload = Object.freeze({
         texto, statusPayload, erroPayload, numeroResumo, resumoPayload, progressoPayload, mensagemProgresso,
         totalWarnings, resumoMotivosIgnorados, mudancaFotoAplicavel, linhasPayload, conflitosPayload,
         detalhesTecnicosConflito, coberturaGeralPayload, plural, progressoDetalhadoAplicacao,
-        resultadoFotosAplicadas, resultadoCamposAplicados, detalhesFotosPendentes,
+        resultadoFotosAplicadas, resultadoCamposAplicados, detalhesFotosPendentes, renderResumoCatalogo, renderResultadosFotos,
     });
 })(window);

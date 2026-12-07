@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Cadastro de Produtos - JK Sistema</title>
-    <link rel="stylesheet" href="/cadastro/styles/main.css?v=20261009-ml-skus-confirmados">
+    <link rel="stylesheet" href="/cadastro/styles/main.css?v=20261203-cadastro-resultado-fotos-v1">
     <script src="/auth.js?v=20260909-sync-manual-cadastro-v1"></script>
     <script src="/ncm-sync.js"></script>
 </head>
@@ -63,6 +63,7 @@
                     <button id="btnImportarColunas" class="btn btn-secondary" type="button"><svg class="cadastro-icon" aria-hidden="true" focusable="false"><use href="#cadastro-icon-upload"></use></svg><span>Importar colunas (Excel/CSV)</span></button>
                     <button id="btnImportarBling" class="btn btn-secondary btn-provider btn-provider-bling" type="button" disabled><svg class="cadastro-icon" aria-hidden="true" focusable="false"><use href="#cadastro-icon-bling"></use></svg><span>Trazer da Bling</span></button>
                     <button id="btnImportarMercadoLivre" class="btn btn-secondary btn-provider btn-provider-mercadolivre" type="button" disabled><svg class="cadastro-icon" aria-hidden="true" focusable="false"><use href="#cadastro-icon-handshake"></use></svg><span>Trazer do Mercado Livre</span></button>
+                    <button id="btnBuscarFotosMercadoLivre" class="btn btn-secondary btn-provider btn-provider-mercadolivre" type="button" disabled><svg class="cadastro-icon" aria-hidden="true" focusable="false"><use href="#cadastro-icon-search"></use></svg><span>Buscar fotos no Mercado Livre</span></button>
                     <input id="inputImportarColunas" class="file-input-hidden" type="file" accept=".xlsx,.xls,.csv">
                 </div>
                 <label class="product-search">
@@ -254,6 +255,7 @@
             <div><dt>Com diferenças</dt><dd id="importacaoCatalogoConflitosTotal">0</dd></div>
             <div><dt>Anúncios ignorados</dt><dd id="importacaoCatalogoIgnorados">0</dd></div>
         </dl>
+        <section id="importacaoCatalogoFotos" class="catalog-photo-results" aria-labelledby="importacaoCatalogoFotosTitulo" hidden></section>
         <details id="importacaoCatalogoConflitos" class="catalog-import-conflicts" aria-labelledby="importacaoCatalogoConflitosTitulo" hidden>
             <summary id="importacaoCatalogoConflitosTitulo">Produtos com diferenças — ver quais</summary>
             <ul id="importacaoCatalogoConflitosLista"></ul>
@@ -276,18 +278,18 @@
 <script src="/cadastro/form/00-fotos.js?v=20261111-cadastro-fotos-v1"></script>
 <script src="/cadastro/form/00-core.js?v=20261111-cadastro-fotos-v1"></script>
 <script src="/cadastro/lista-cache.js?v=20261021-cadastro-lista-v1"></script>
-<script src="/cadastro/00-runtime.js?v=20261005-nacionalizador-v1"></script>
+<script src="/cadastro/00-runtime.js?v=20261203-cadastro-resultado-fotos-v1"></script>
 <script src="/cadastro/01-core.js?v=20260901-cadastro-catalog-imports-v1"></script>
 <script src="/cadastro/main/01-produtos.js?v=20260909-cadastro-bulk-v1"></script>
 <script src="/cadastro/main/02-custos-mlb.js?v=20261005-nacionalizador-v1"></script>
 <script src="/cadastro/main/03-produtos-carregamento.js?v=20261021-cadastro-lista-v1"></script>
-<script src="/cadastro/main/03-actions.js?v=20261005-nacionalizador-v1"></script>
+<script src="/cadastro/main/03-actions.js?v=20261203-cadastro-fotos-ml-v1"></script>
 <script src="/cadastro/main/05-fornecedores.js?v=20260828-cadastro-store-scope-v1"></script>
 <script src="/cadastro/main/05-importador-loja.js?v=20260923-importador-loja-v1"></script>
 <script src="/cadastro/main/05-nacionalizadores.js?v=20261005-nacionalizador-v1"></script>
-<script src="/cadastro/main/06-importacoes-payload.js?v=20261111-cadastro-payload-v1"></script>
-<script src="/cadastro/main/06-importacoes-catalogos.js?v=20261111-cadastro-payload-v1"></script>
-<script src="/cadastro/main/04-init.js?v=20261021-cadastro-lista-v1"></script>
+<script src="/cadastro/main/06-importacoes-payload.js?v=20261203-cadastro-resultado-fotos-v1"></script>
+<script src="/cadastro/main/06-importacoes-catalogos.js?v=20261203-cadastro-resultado-fotos-v1"></script>
+<script src="/cadastro/main/04-init.js?v=20261203-cadastro-fotos-ml-v1"></script>
 <script src="/table_columns.js"></script>
 <script src="/ia-sidebar.js"></script>
 </body>

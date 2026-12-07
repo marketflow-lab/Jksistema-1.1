@@ -279,14 +279,18 @@ def test_collects_every_scroll_page_and_groups_duplicate_sku(monkeypatch: pytest
     assert progress[-1]["stage"] == "complete"
 
 
+@pytest.mark.parametrize("somente_fotos", [False, True])
 def test_duplicate_sku_uses_trusted_photo_from_another_listing(
     monkeypatch: pytest.MonkeyPatch,
+    somente_fotos: bool,
 ) -> None:
     details = {
         "MLB100": _base_item("MLB100", status="active"),
         "MLB200": _base_item("MLB200", status="paused"),
     }
     details["MLB100"]["pictures"] = []
+    details["MLB200"]["user_product_id"] = "MLBU200"
+    user_product_calls = []
     expected_photo = details["MLB200"]["pictures"][0]["secure_url"]
 
     def handler(_client_id, _store_name, cfg, _method, url, *, params=None, timeout=None):
@@ -305,12 +309,19 @@ def test_duplicate_sku_uses_trusted_photo_from_another_listing(
                 cfg,
             )
         if url.endswith("/description"):
+            assert not somente_fotos
             return _response({"plain_text": "Descricao"}, cfg)
         raise AssertionError(url)
 
-    _install_transport(monkeypatch, handler)
+    _install_transport(monkeypatch, handler, user_product_calls=user_product_calls)
+    if somente_fotos:
+        monkeypatch.setattr(service, "_fetch_category_names", lambda *args: pytest.fail("Photo lookup queried categories"))
 
-    result = service.coletar_catalogo_mercadolivre("tenant-a", "store-a")
+    result = service.coletar_catalogo_mercadolivre("tenant-a", "store-a", somente_fotos=somente_fotos)
+
+    assert result["sku_coverage_complete"]
+    assert any(url.endswith("/user-products/MLBU200") for url in user_product_calls)
+    assert any(url.endswith("/stock") for url in user_product_calls) is not somente_fotos
 
     assert len(result["items"]) == 1
     assert result["items"][0]["fields"]["mlb_principal"] == "MLB100"
@@ -409,6 +420,42 @@ def test_scroll_reutiliza_o_token_inicial_ate_completar_o_total(monkeypatch: pyt
     assert warnings == []
     assert fetched == 3
     assert requested_scrolls == ["", "scroll-estavel", "scroll-estavel"]
+
+
+def test_scroll_avanca_com_o_cursor_devolvido_em_catalogo_com_mais_de_mil_anuncios(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listing_ids = [f"MLB{number}" for number in range(1, 1137)]
+    batches = [
+        listing_ids[offset:offset + service.ML_PAGE_SIZE]
+        for offset in range(0, len(listing_ids), service.ML_PAGE_SIZE)
+    ]
+    requested_scrolls: list[str] = []
+
+    def fake_request(_client_id, _store_name, cfg, _url, *, params, **_kwargs):
+        assert params["search_type"] == "scan"
+        assert "offset" not in params
+        sent = params.get("scroll_id", "")
+        requested_scrolls.append(sent)
+        page_index = int(sent.removeprefix("scroll-")) if sent else 0
+        payload = {
+            "results": batches[page_index],
+            "scroll_id": f"scroll-{page_index + 1}",
+            "paging": {"total": len(listing_ids)},
+        }
+        return payload, cfg, 200, ""
+
+    monkeypatch.setattr(service, "_request_json", fake_request)
+    ids, _cfg, complete, warnings, fetched = service._list_all_ids(
+        "tenant-a", {"store_id": "store-a", "store_name": "Loja A"},
+        {"access_token": "token"}, "111", None, None,
+    )
+
+    assert complete is True
+    assert ids == listing_ids
+    assert fetched == len(batches)
+    assert requested_scrolls == ["", *[f"scroll-{page}" for page in range(1, len(batches))]]
+    assert warnings == []
 
 
 def test_multiple_listings_omit_unproven_stock_and_sum_distinct_sales(

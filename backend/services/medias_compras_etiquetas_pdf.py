@@ -342,12 +342,25 @@ def _texto_antigo(pdf, texto, esquerda, direita, base, topo, *, fonte="Times-Bol
     bloco.drawOn(pdf, esquerda + 5, (topo + base - altura) / 2)
 
 
+def _desenhar_skus_antigos(pdf, skus, esquerda, direita, base, topo, tamanho, altura_linha):
+    fonte = "Times-Roman"
+    centro = (esquerda + direita) / 2
+    largura = direita - esquerda - 10
+    y = (topo + base + len(skus) * altura_linha) / 2 - tamanho
+    pdf.setFillColor(colors.black)
+    for sku in skus:
+        texto = "SKU " + " ".join(sku.split())
+        _validar_glifos(texto, fonte)
+        largura_texto = stringWidth(texto, fonte, tamanho)
+        pdf.setFont(fonte, tamanho * min(1, largura / largura_texto))
+        pdf.drawCentredString(centro, y, texto)
+        y -= altura_linha
+
+
 def gerar_etiquetas_antigas_pdf(lista, caixas, *, cabecalho, importador, comprador, origem, data):
-    """Render the classic shipping mark, one A4 landscape sheet per carton."""
+    """Render the classic A4 shipping mark with one SKU per line."""
     if not caixas or any(not caixa.get("skus") for caixa in caixas):
         raise HTTPException(400, "Inclua produtos nos volumes para gerar etiquetas.")
-    if len(caixas) > MAX_FOLHAS:
-        raise HTTPException(400, "Limite máximo de 5.000 folhas de etiquetas por Packing List.")
 
     largura_pagina, altura_pagina = landscape(A4)
     # The original form is offset to the right and leaves a larger bottom margin.
@@ -355,6 +368,16 @@ def gerar_etiquetas_antigas_pdf(lista, caixas, *, cabecalho, importador, comprad
     topo, fim_fornecedor, topo_faixa, fim_faixa, fim_caixa, base = (
         altura_pagina - recuo for recuo in (25, 156, 176.5, 197, 263, 467)
     )
+    base_numero_caixa = fim_faixa - 44
+    topo_skus = base_numero_caixa - 6
+    altura_original_skus = topo_skus - fim_caixa
+    margem_inferior = 28
+    altura_maxima_skus = altura_original_skus + base - margem_inferior - 4
+    entrelinhas_sku = 1.15
+    skus_por_folha = math.floor(altura_maxima_skus / (9 * entrelinhas_sku))
+    if sum(math.ceil(len(caixa["skus"]) / skus_por_folha) for caixa in caixas) > MAX_FOLHAS:
+        raise HTTPException(400, "Limite máximo de 5.000 folhas de etiquetas por Packing List.")
+
     divisor = 483
     colunas_faixa = (esquerda, 167.5, 297, 334.5, divisor, 645.5, direita)
     invoice = str(lista.get("numero_invoice") or lista.get("invoice") or "").strip()
@@ -378,29 +401,41 @@ def gerar_etiquetas_antigas_pdf(lista, caixas, *, cabecalho, importador, comprad
     pdf.setTitle(f"Etiquetas externas {invoice} - Modelo antigo".strip())
     pdf.setAuthor("JK Sistema")
     for caixa in caixas:
-        pdf.setLineWidth(.9)
-        pdf.rect(esquerda, base, direita - esquerda, topo - base)
-        for y in (fim_fornecedor, topo_faixa, fim_faixa, fim_caixa):
-            pdf.line(esquerda, y, direita, y)
-        for x in colunas_faixa[1:-1]:
-            pdf.line(x, fim_faixa, x, topo_faixa)
-        pdf.line(divisor, base, divisor, fim_caixa)
+        skus = caixa["skus"]
+        total_folhas = math.ceil(len(skus) / skus_por_folha)
+        altura_linha = min(14 * entrelinhas_sku, altura_maxima_skus / min(len(skus), skus_por_folha))
+        tamanho_sku = altura_linha / entrelinhas_sku
+        for folha, inicio in enumerate(range(0, len(skus), skus_por_folha), 1):
+            skus_folha = skus[inicio:inicio + skus_por_folha]
+            # Move the recipient block down together to keep its full height.
+            ajuste = max(0, len(skus_folha) * altura_linha + 4 - altura_original_skus)
+            base_folha, fim_caixa_folha = base - ajuste, fim_caixa - ajuste
+            pdf.setLineWidth(.9)
+            pdf.rect(esquerda, base_folha, direita - esquerda, topo - base_folha)
+            for y in (fim_fornecedor, topo_faixa, fim_faixa, fim_caixa_folha):
+                pdf.line(esquerda, y, direita, y)
+            for x in colunas_faixa[1:-1]:
+                pdf.line(x, fim_faixa, x, topo_faixa)
+            pdf.line(divisor, base_folha, divisor, fim_caixa_folha)
 
-        _texto_antigo(pdf, nome_fornecedor, esquerda, direita, topo - 24, topo,
-                      fonte=NEGRITO, tamanho=16)
-        _texto_antigo(pdf, contato_fornecedor, esquerda + 108, direita - 108, fim_fornecedor,
-                      topo - 24, fonte=NEGRITO, tamanho=14, entrelinhas=1.44)
-        for indice, campo in enumerate(campos_faixa):
-            fonte = "Times-Bold" if indice in (1, 3) else "Times-Roman"
-            _texto_antigo(pdf, campo, colunas_faixa[indice], colunas_faixa[indice + 1],
-                          fim_faixa, topo_faixa, fonte=fonte, tamanho=11, entrelinhas=1.05)
-        _texto_antigo(pdf, f'{caixa["numero"]}/{len(caixas)}', esquerda, direita,
-                      fim_faixa - 44, fim_faixa - 19, tamanho=22, entrelinhas=1)
-        _texto_antigo(pdf, "SKU " + ", ".join(caixa["skus"]), esquerda, direita,
-                      fim_caixa, fim_faixa - 44, fonte="Times-Roman", tamanho=14, entrelinhas=1)
-        _texto_antigo(pdf, importador, esquerda, divisor, base, fim_caixa, tamanho=11)
-        _texto_antigo(pdf, comprador, divisor, direita, base, fim_caixa)
-        pdf.showPage()
+            _texto_antigo(pdf, nome_fornecedor, esquerda, direita, topo - 24, topo,
+                          fonte=NEGRITO, tamanho=16)
+            _texto_antigo(pdf, contato_fornecedor, esquerda + 108, direita - 108, fim_fornecedor,
+                          topo - 24, fonte=NEGRITO, tamanho=14, entrelinhas=1.44)
+            if total_folhas > 1:
+                _texto_antigo(pdf, f"SHEET {folha} OF {total_folhas}", esquerda, direita,
+                              topo_faixa, fim_fornecedor, tamanho=10, entrelinhas=1)
+            for indice, campo in enumerate(campos_faixa):
+                fonte = "Times-Bold" if indice in (1, 3) else "Times-Roman"
+                _texto_antigo(pdf, campo, colunas_faixa[indice], colunas_faixa[indice + 1],
+                              fim_faixa, topo_faixa, fonte=fonte, tamanho=11, entrelinhas=1.05)
+            _texto_antigo(pdf, f'{caixa["numero"]}/{len(caixas)}', esquerda, direita,
+                          base_numero_caixa, fim_faixa - 19, tamanho=22, entrelinhas=1)
+            _desenhar_skus_antigos(pdf, skus_folha, esquerda, direita,
+                                  fim_caixa_folha, topo_skus, tamanho_sku, altura_linha)
+            _texto_antigo(pdf, importador, esquerda, divisor, base_folha, fim_caixa_folha, tamanho=11)
+            _texto_antigo(pdf, comprador, divisor, direita, base_folha, fim_caixa_folha)
+            pdf.showPage()
     pdf.save()
     return output.getvalue()
 

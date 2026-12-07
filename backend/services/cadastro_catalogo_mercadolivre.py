@@ -817,10 +817,9 @@ def _list_all_ids(
                 client_id, store, cfg, seller_id, progress_callback, cancel_event, deadline
             )
             return fallback_ids, cfg, complete, [*warnings, *fallback_warnings], pages + fallback_pages
-        # Mercado Livre requires the same initial scroll_id on every
-        # subsequent call. Progress is proven by unique listing IDs and total.
-        if not scroll_id:
-            scroll_id = next_scroll
+        # Advance with the returned cursor, even when the first cursor is
+        # still valid and would replay an earlier page.
+        scroll_id = next_scroll
 
     warnings.append("O scroll excedeu o limite seguro de paginas.")
     return ids, cfg, False, warnings, pages
@@ -1172,6 +1171,8 @@ def _fetch_user_products(
     progress_callback: Callable[[dict[str, Any]], Any] | None,
     cancel_event: Any,
     deadline: float | None,
+    *,
+    incluir_estoque: bool = True,
 ) -> tuple[
     dict[str, dict[str, Any]],
     dict[str, dict[str, Any]],
@@ -1192,7 +1193,8 @@ def _fetch_user_products(
             "user_products",
             index,
             len(user_product_ids),
-            "Detalhando User Products e estoques do Mercado Livre.",
+            "Detalhando User Products e estoques do Mercado Livre."
+            if incluir_estoque else "Confirmando SKUs dos User Products do Mercado Livre.",
         )
         detail_payload, cfg, detail_status, _detail_error = _request_json(
             client_id,
@@ -1215,6 +1217,8 @@ def _fetch_user_products(
             continue
         details[user_product_id] = detail
         stats["details"] += 1
+        if not incluir_estoque:
+            continue
 
         stock_payload, cfg, stock_status, _stock_error = _request_json(
             client_id,
@@ -2152,6 +2156,7 @@ def coletar_catalogo_mercadolivre(
     progress_callback: Callable[[dict[str, Any]], Any] | None = None,
     cancel_event: Any = None,
     expected_config_fingerprint: str = "",
+    somente_fotos: bool = False,
 ) -> dict[str, Any]:
     """Collect every confirmed explicit Mercado Livre SKU for one store.
 
@@ -2325,33 +2330,34 @@ def coletar_catalogo_mercadolivre(
             item["variations"] = []
             item["_catalog_identity_reasons"] = ["variation_details_incomplete"]
 
-        description_payload, cfg, status, _error = _request_json(
-            client_id,
-            store["store_name"],
-            cfg,
-            f"{ML_API_BASE}/items/{item_id}/description",
-            timeout=20,
-            cancel_event=cancel_event,
-            deadline=deadline,
-        )
-        if _cancelled(cancel_event):
-            result["coverage_complete"] = False
-            result["sku_coverage_complete"] = False
-            result["cancelled"] = True
-            result["warnings"].append("Coleta do Mercado Livre cancelada durante o detalhamento de descricoes.")
-            break
-        if status == 200 and isinstance(description_payload, dict):
-            description = str(
-                description_payload.get("plain_text") or description_payload.get("text") or ""
-            ).strip()
-            descriptions[item_id] = description[:ML_DESCRIPTION_LIMIT]
-        elif status == 404:
-            result["stats"]["descriptions_absent"] += 1
-            result["warnings"].append(f"O anuncio {item_id} nao possui descricao publicada.")
-        else:
-            result["coverage_complete"] = False
-            result["stats"]["description_failures"] += 1
-            result["warnings"].append(f"A descricao do anuncio {item_id} nao foi detalhada.")
+        if not somente_fotos:
+            description_payload, cfg, status, _error = _request_json(
+                client_id,
+                store["store_name"],
+                cfg,
+                f"{ML_API_BASE}/items/{item_id}/description",
+                timeout=20,
+                cancel_event=cancel_event,
+                deadline=deadline,
+            )
+            if _cancelled(cancel_event):
+                result["coverage_complete"] = False
+                result["sku_coverage_complete"] = False
+                result["cancelled"] = True
+                result["warnings"].append("Coleta do Mercado Livre cancelada durante o detalhamento de descricoes.")
+                break
+            if status == 200 and isinstance(description_payload, dict):
+                description = str(
+                    description_payload.get("plain_text") or description_payload.get("text") or ""
+                ).strip()
+                descriptions[item_id] = description[:ML_DESCRIPTION_LIMIT]
+            elif status == 404:
+                result["stats"]["descriptions_absent"] += 1
+                result["warnings"].append(f"O anuncio {item_id} nao possui descricao publicada.")
+            else:
+                result["coverage_complete"] = False
+                result["stats"]["description_failures"] += 1
+                result["warnings"].append(f"A descricao do anuncio {item_id} nao foi detalhada.")
         verified.append(item)
         _emit_progress(
             progress_callback,
@@ -2382,6 +2388,7 @@ def coletar_catalogo_mercadolivre(
         progress_callback,
         cancel_event,
         deadline,
+        incluir_estoque=not somente_fotos,
     )
     result["stats"]["user_products_complete"] = user_product_stats["details"]
     result["stats"]["user_product_stocks_complete"] = user_product_stats["stocks"]
@@ -2418,21 +2425,23 @@ def coletar_catalogo_mercadolivre(
         result["coverage_complete"] and user_products_complete
     )
     result["warnings"].extend(user_product_warnings)
-    category_ids = _distinct(item.get("category_id") for item in verified)
-    result["stats"]["categories_requested"] = len(category_ids)
-    category_names, cfg, categories_complete, category_warnings = _fetch_category_names(
-        client_id,
-        store,
-        cfg,
-        category_ids,
-        progress_callback,
-        cancel_event,
-        deadline,
-    )
-    result["stats"]["categories_complete"] = len(category_names)
-    result["stats"]["categories_failed"] = len(category_ids) - len(category_names)
-    result["coverage_complete"] = bool(result["coverage_complete"] and categories_complete)
-    result["warnings"].extend(category_warnings)
+    category_names = {}
+    if not somente_fotos:
+        category_ids = _distinct(item.get("category_id") for item in verified)
+        result["stats"]["categories_requested"] = len(category_ids)
+        category_names, cfg, categories_complete, category_warnings = _fetch_category_names(
+            client_id,
+            store,
+            cfg,
+            category_ids,
+            progress_callback,
+            cancel_event,
+            deadline,
+        )
+        result["stats"]["categories_complete"] = len(category_names)
+        result["stats"]["categories_failed"] = len(category_ids) - len(category_names)
+        result["coverage_complete"] = bool(result["coverage_complete"] and categories_complete)
+        result["warnings"].extend(category_warnings)
     if _cancelled(cancel_event):
         result["cancelled"] = True
         result["sku_coverage_complete"] = False

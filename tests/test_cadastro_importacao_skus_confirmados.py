@@ -229,3 +229,110 @@ def test_full_apply_uses_validated_partial_legacy_plan_and_keeps_private_evidenc
     assert saved[0]["mlb_principal"] == "MLB123"
     assert "identity_evidence" not in saved[0]
     assert public["apply_result"]["partial_application"] is True
+
+
+@pytest.mark.parametrize("scope", ["store_file", "legacy_shadow"])
+def test_photo_only_apply_sends_no_marketplace_metadata(monkeypatch, scope):
+    source = provider()
+    other = copy.deepcopy(source["items"][0])
+    other["sku"] = other["identity_evidence"]["sku_normalizado"] = "002"
+    other["identity_evidence"]["listings"][0]["sku_normalizado"] = "002"
+    source["items"].append(other)
+    products = [current(scope, foto="foto-local.jpg")]
+    preview = service._construir_preview("mercadolivre", source, products, somente_fotos=True)
+    assert preview["summary"]["novos"] == 0
+    assert [item["sku"] for item in preview["items"]] == ["001"]
+    assert [change["field"] for change in preview["items"][0]["changes"]] == ["foto"]
+    assert preview["items"][0]["changes"][0]["action"] == "overwrite"
+    assert preview["summary"]["fotos_substituir"] == 1
+    assert preview["photo_results"] == [{"sku": "001", "status": "replace", "reason": ""}]
+    service.CATALOG_IMPORT_JOBS["original"] = job(preview, somente_fotos=True)
+    monkeypatch.setattr(service, "_configuracao_aplicacao_fingerprint", lambda *args: "a" * 64)
+    saved = []
+
+    def save(tenant, store, source, payloads, **kwargs):
+        assert (tenant, store, source) == ("cliente-a", "loja-a", "mercadolivre")
+        saved.extend(payloads)
+        return {"incluidos": 0, "atualizados": 1, "total": 1, "fotos_salvas": 1}
+
+    monkeypatch.setattr(service, "_salvar_payloads_importacao_catalogo", save)
+    public = asyncio.run(service.aplicar_importacao_catalogo("loja-a", "original", request(), "cliente-a"))
+    assert public["somente_fotos"] is True
+    assert len(saved) == 1
+    assert saved[0]["__expected_scope"] == scope
+    assert saved[0]["__catalog_photo_plan"]["candidates"] == source["items"][0]["photo_candidates"]
+    expected = {"sku", "row_version", "__expected_scope", "__catalog_photo_plan"}
+    if scope == "legacy_shadow":
+        expected.add("__legacy_snapshot_hash")
+    assert saved[0].keys() == expected
+
+
+@pytest.mark.parametrize("existing_photo", ["", "foto-existente.jpg"])
+def test_photo_only_retry_uses_confirmed_snapshot_without_importing_mlb(monkeypatch, existing_photo):
+    products = [current(mlb_ids="", foto=existing_photo)]
+    preview = service._construir_preview("mercadolivre", provider(), products, somente_fotos=True)
+    pending = {"sku": "001", "photo_plan": preview["apply_rows"][0]["photo_plan"]}
+    original = job(preview, status="applied", somente_fotos=True, pending_photo_plans=[pending])
+    service.CATALOG_IMPORT_JOBS["original"] = original
+    monkeypatch.setattr(service, "_configuracao_aplicacao_fingerprint", lambda *args: "a" * 64)
+    monkeypatch.setattr(service, "_listar_produtos_loja_sync", lambda *args, **kwargs: products)
+
+    retry = asyncio.run(service.retentar_fotos_importacao_catalogo("loja-a", "original", request(), "cliente-a"))
+    assert retry["somente_fotos"] is True
+    assert retry["can_apply"] is True
+    expected_status = "replace" if existing_photo else "ready"
+    assert retry["photo_results"] == [{"sku": "001", "status": expected_status, "reason": ""}]
+    service.CATALOG_IMPORT_JOBS[retry["job_id"]]["status"] = "cancelled"
+    products[0]["row_version"] += 1
+
+    retry = asyncio.run(service.retentar_fotos_importacao_catalogo("loja-a", "original", request(), "cliente-a"))
+    assert retry["can_apply"] is False
+    assert retry["ignored_reason_counts"] == {"photo_sku_binding_changed": 1}
+
+
+@pytest.mark.parametrize("somente_fotos", [False, True])
+def test_running_catalog_job_is_reused_only_in_the_same_mode(monkeypatch, somente_fotos):
+    active = job({}, status="running", somente_fotos=somente_fotos)
+    service.CATALOG_IMPORT_JOBS["original"] = active
+    monkeypatch.setattr(service, "_configuracao_fonte", lambda *args: ({"store_id": "loja-a"}, {}))
+    monkeypatch.setattr(service, "_configuracao_snapshot_fingerprint", lambda *args: "a" * 64)
+    monkeypatch.setattr(service, "_configuracao_aplicacao_snapshot_fingerprint", lambda *args: "a" * 64)
+
+    same = asyncio.run(service.iniciar_preview_importacao_catalogo(
+        "loja-a", "mercadolivre", request(), "cliente-a", somente_fotos=somente_fotos,
+    ))
+    assert same["job_id"] == "original"
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(service.iniciar_preview_importacao_catalogo(
+            "loja-a", "mercadolivre", request(), "cliente-a", somente_fotos=not somente_fotos,
+        ))
+    assert error.value.status_code == 409
+
+
+def test_photo_lookup_lists_every_matching_sku_even_when_no_photo_can_be_saved():
+    source = provider()
+    base_item = source["items"][0]
+    for sku in ("002", "003", "004"):
+        item = copy.deepcopy(base_item)
+        item["sku"] = item["identity_evidence"]["sku_normalizado"] = sku
+        item["identity_evidence"]["listings"][0]["sku_normalizado"] = sku
+        source["items"].append(item)
+    source["items"][0]["photo_candidates"] = []
+    source["items"][1]["photo_candidates"] = []
+    source["items"][2]["identity_confirmed"] = False
+    products = [current(foto="foto-existente.jpg"), current(sku="002"), current(sku="003")]
+
+    preview = service._construir_preview("mercadolivre", source, products, somente_fotos=True)
+    public = service._public_job(job(preview, somente_fotos=True))
+
+    assert public["can_apply"] is False
+    assert public["summary"]["encontrados"] == 3
+    assert public["summary"]["fotos_planejadas"] == 0
+    assert public["summary"]["fotos_substituir"] == 0
+    assert public["summary"]["fotos_sem_candidato"] == 2
+    assert public["summary"]["fotos_bloqueadas"] == 1
+    assert public["photo_results"] == [
+        {"sku": "001", "status": "missing_candidate", "reason": "photo_no_candidate_with_existing"},
+        {"sku": "002", "status": "missing_candidate", "reason": ""},
+        {"sku": "003", "status": "blocked", "reason": "sku_identity_not_confirmed"},
+    ]

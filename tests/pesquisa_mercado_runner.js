@@ -1143,6 +1143,127 @@ async function deniedCategoryListingDistinguishesLoginFromAnAccessDenial() {
     }
 }
 
+async function leafAccessDenialPersistsBeforeOpeningTheNextCategory() {
+    const alias = (key, nome) => ({ key, nome, url: 'https://lista.mercadolivre.com.br/_CatId_' + key });
+    const department = { key: 'MLB5672', nome: 'Acessórios para Veículos', url: base + '/c/acessorios-para-veiculos' };
+    const scope = alias('MLB458077', 'Peças de Ajuste de Queda');
+    const ancestry = [department, alias('MLB22693', 'Peças de Carros e Caminhonetes'), alias('MLB22648', 'Suspensão e Direção'), scope];
+    const groupUrl = 'https://lista.mercadolivre.com.br/acessorios-veiculos/pecas-carros-caminhonetes/suspensao-direcao/pecas-ajuste-queda/';
+    const arms = alias('MLB458079', 'Braços'), bushings = alias('MLB458084', 'Buchas');
+    const armsUrl = groupUrl + 'bracos/*_NoIndex_True', bushingsUrl = groupUrl + 'buchas/*_NoIndex_True';
+    const third = alias('MLB990503', 'Terceira folha da fixture'), thirdUrl = groupUrl + 'terceira/';
+    const offer = salesListing('MLB1000001897');
+    const owner = seller('111');
+    const pending = job => job.checkpoint.incompleteCategories.map(row => [row.key, row.code]);
+    const armsPending = [[arms.key, 'category_access_denied']];
+
+    async function fixture({ savedJob, extraRoutes = [], armsLink, redirectArms = false, didNotCommit = false, inspect = async () => '' } = {}) {
+        const routes = [[arms, armsUrl], [bushings, bushingsUrl], ...extraRoutes];
+        const leaves = routes.map(([leaf]) => leaf);
+        const store = memoryCategoryRoutes();
+        const pages = { [offer.url]: owner, [owner.perfilUrl]: owner, [owner.allAdsUrl]: { atBottom: true } };
+        const pathIds = ancestry.map(node => node.key);
+        if (armsLink) {
+            await store.put(pathIds, groupUrl);
+            pages[groupUrl] = { readyState: 'complete', categoryDocumentIdentity: true, effectiveCategoryId: scope.key,
+                categoryContext: { key: scope.key, baseUrl: groupUrl },
+                categories: [{ key: armsLink === 'id' ? arms.key : 'bracos', nome: arms.nome, url: armsUrl }] };
+        }
+        for (const [leaf, url] of routes) {
+            if (leaf !== arms || !armsLink) await store.put([...pathIds, leaf.key], url);
+            pages[url] = { readyState: 'complete', categoryDocumentIdentity: true, effectiveCategoryId: leaf.key,
+                categoryContext: { key: leaf.key, baseUrl: url.replace(/\*_NoIndex_True$/, '') },
+                ...(leaf === bushings ? { anuncios: [offer] } : { empty: true }) };
+        }
+        const h = harness(pages, async () => ({ anuncios: [offer], reason: 'complete' }), { categoryRouteStore: store });
+        const children = Object.fromEntries(leaves.map(leaf => [leaf.key, []]));
+        h.restoreCheckpoint(savedJob || { ...h.saved(), status: 'paused', checkpoint: {
+            scope: { category: scope }, categories: [scope, ...leaves], categoryIndex: 1, countedCategoryKeys: [scope.key],
+            discoveryInitialized: true, currentCategory: arms, salesCollectionVersion: 2,
+            officialTaxonomy: { updatedAt: '2026-12-02T12:00:00Z', ancestry, children: { ...children, [scope.key]: leaves } }
+        } });
+        const statuses = new Map([[armsUrl, 403]]);
+        const { browser } = h.runner;
+        const getUrl = browser.getURL;
+        browser.getURL = () => redirectArms && getUrl() === armsUrl ? base + '/' : getUrl();
+        browser.getNavigationStatus = () => ({ url: browser.getURL(), statusCode: statuses.get(getUrl()) || 200,
+            didNotCommit: didNotCommit && getUrl() === armsUrl });
+        browser.inspectMercadoLivreAuth = inspect;
+        const navigate = browser.navigate;
+        const entered = [];
+        browser.navigate = async (url, signal) => {
+            entered.push({ url, saved: h.saved() });
+            return navigate(url, signal);
+        };
+        return { h, statuses, entered, resume: async () => { await h.runner.resume('run-1'); await h.runner.task; } };
+    }
+
+    const first = await fixture({ armsLink: 'id', extraRoutes: [[third, thirdUrl]] });
+    first.statuses.set(bushingsUrl, 403);
+    await first.resume();
+    assert.deepEqual(first.h.visited, [groupUrl, armsUrl, bushingsUrl], 'a denied leaf is not revisited before the next independent leaf');
+    const beforeBushings = first.entered.find(entry => entry.url === bushingsUrl).saved;
+    assert.deepEqual(pending(beforeBushings), armsPending);
+    assert.equal(beforeBushings.checkpoint.categoryIndex, 2, 'persist the cursor before the next navigation');
+    for (const job of [first.h.saved(), beforeBushings]) assert.equal(job.counters.pages, 0);
+    const assertPausedAtBushings = job => {
+        assert.equal(job.status, 'paused');
+        assert.deepEqual(pending(job), armsPending);
+        assert.equal(job.checkpoint.currentCategory.key, bushings.key);
+        assert.equal(job.checkpoint.categoryIndex, 2);
+        assert.equal(job.checkpoint.marketplaceAccess.status, 403);
+        assert.equal(job.checkpoint.marketplaceAccess.url, bushingsUrl);
+    };
+    assertPausedAtBushings(first.h.saved());
+
+    const restarted = await fixture({ savedJob: beforeBushings, extraRoutes: [[third, thirdUrl]] });
+    await restarted.h.runner.status('run-1');
+    restarted.statuses.set(bushingsUrl, 403);
+    await restarted.resume();
+    assert.deepEqual(restarted.h.visited, [bushingsUrl], 'a fresh runner preserves the first refusal and starts at the sibling');
+    assertPausedAtBushings(restarted.h.saved());
+    restarted.statuses.delete(bushingsUrl);
+    await restarted.resume();
+    const partial = restarted.h.saved();
+    assert.equal(partial.status, 'completed_partial');
+    assert.deepEqual(pending(partial), armsPending);
+    assert.equal(restarted.h.individualAds.get('id:111').get(offer.id).categoria_key, bushings.key);
+    restarted.statuses.delete(armsUrl);
+    await restarted.h.runner.recoverIncomplete('run-1', partial.revision); await restarted.h.runner.task;
+    assert.equal(restarted.h.saved().status, 'completed');
+    assert.deepEqual(pending(restarted.h.saved()), []);
+    assert.equal(restarted.h.saved().counters.ads, partial.counters.ads, 'recovering Braços preserves the advertisement from Buchas');
+    assert.equal(restarted.h.visited.at(-1), armsUrl);
+
+    const fourth = alias('MLB990504', 'Quarta folha da fixture'), fourthUrl = groupUrl + 'quarta/';
+    const separated = await fixture({ extraRoutes: [[third, thirdUrl], [fourth, fourthUrl]] });
+    separated.statuses.set(thirdUrl, 403);
+    await separated.resume();
+    assert.equal(separated.h.saved().status, 'completed_partial', 'a confirmed accessible leaf clears the consecutive refusal count');
+    assert.deepEqual(pending(separated.h.saved()), [...armsPending, [third.key, 'category_access_denied']]);
+    assert(separated.h.visited.includes(fourthUrl));
+
+    for (const control of [
+        { label: 'Mercado Livre login', inspect: async () => 'ml_login_required', status: 'waiting_login' },
+        { label: 'Mercado Livre verification', inspect: async () => 'ml_verification_required', status: 'waiting_login' },
+        { label: 'failed inspection', inspect: async () => { throw new Error('could not inspect the page'); } },
+        { label: 'redirected to the homepage', redirectArms: true },
+        { label: 'response without a committed document', didNotCommit: true },
+        { label: 'label-only link on a confirmed parent', armsLink: 'label' },
+        { label: 'rate limited', http: 429 }
+    ]) {
+        const blocked = await fixture(control);
+        if (control.http) blocked.statuses.set(armsUrl, control.http);
+        await blocked.resume();
+        const job = blocked.h.saved();
+        assert.equal(job.status, control.status || 'paused', control.label);
+        assert.equal(job.checkpoint.marketplaceAccess.status, control.http || 403, control.label);
+        assert.equal(job.checkpoint.categoryIndex, 1, control.label);
+        assert.deepEqual(pending(job), [], control.label);
+        assert.deepEqual(blocked.h.visited, control.armsLink ? [groupUrl, armsUrl] : [armsUrl], control.label);
+    }
+}
+
 async function resumeHeavyVehicleHeatersFromHomeDenial() {
     const alias = (key, nome) => ({ key, nome, url: 'https://lista.mercadolivre.com.br/_CatId_' + key });
     const root = { ...alias('MLB5672', 'Acessórios para Veículos'), url: base + '/c/acessorios-para-veiculos' };
@@ -4316,6 +4437,7 @@ async function manualChromeOpenPausesWithoutLosingScope() {
     await publishedSkateBrakeListingReachesItsSeller();
     await publishedHuntingPartsListingUsesTheExactCategory();
     await deniedCategoryListingDistinguishesLoginFromAnAccessDenial();
+    await leafAccessDenialPersistsBeforeOpeningTheNextCategory();
     await visibleResumePreservesTheAutomotiveCategoryCursor();
     await resumeHeavyVehicleHeatersFromHomeDenial();
     await recoveredCategoryListingIsRevalidatedBeforeReuse();

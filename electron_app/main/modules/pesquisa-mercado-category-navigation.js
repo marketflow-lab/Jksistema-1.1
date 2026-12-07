@@ -112,6 +112,7 @@ class OfficialCategoryNavigation {
             }
         }
         this.routes = new Map();
+        this.identifiedRoutes = new Map();
         this.links = new Map();
         this.indexRead = null;
         this.unresolvedDepartmentChildren = new Set();
@@ -220,6 +221,12 @@ class OfficialCategoryNavigation {
             && (!page.categoryContext?.baseUrl || exactDirectoryUrl(page.categoryContext.baseUrl, this.departmentUrl));
     }
 
+    saveSelectedRoute(key, selected) {
+        this.routes.set(key, selected.url);
+        if (selected.key === key) this.identifiedRoutes.set(key, selected.url);
+        return selected.url;
+    }
+
     async resolve(key, recordFailure) {
         if (this.routes.has(key)) return this.routes.get(key);
         const parentKey = this.parents.get(key);
@@ -255,8 +262,7 @@ class OfficialCategoryNavigation {
                 throw error;
             }
             if (!selected) throw error;
-            this.routes.set(key, selected.url);
-            return selected.url;
+            return this.saveSelectedRoute(key, selected);
         }
     }
 
@@ -374,8 +380,7 @@ class OfficialCategoryNavigation {
                 else this.links.set(parentKey, links);
             }
         }
-        this.routes.set(key, selected.url);
-        return selected.url;
+        return this.saveSelectedRoute(key, selected);
     }
 }
 

@@ -37,9 +37,9 @@ for (const [id, propriedade] of Object.entries(campos)) {
 for (const snippet of [
     'async function atualizarPosicaoNavioApi(embarque, botao, mostrarMapa = false)',
     "'/api/importacoes/rastreamento/navio?'",
-    'headers: Object.assign({}, obterAuthHeaders())',
+    'var headers = Object.assign({}, obterAuthHeaders());',
     "document.getElementById('embarquePosicaoApi')",
-    'montarPosicaoNavioApiHtml(payload, mostrarMapa)',
+    'montarPosicaoNavioApiHtml(payload, mostrarMapa, embarque, rota)',
     'Abrir coordenadas no mapa',
 ]) {
     assert(html.includes(snippet), `Contrato da API AIS ausente: ${snippet}`);
@@ -62,6 +62,8 @@ const alerts = [];
 const trackingCalls = [];
 const createdElements = [];
 let responderConsultaAis = async () => ({ ok: true, json: async () => ({}) });
+let responderConsultaRotaAis = async () => ({ ok: true, json: async () => ({ rota: null }) });
+let responderProgramacaoYangMing = async () => ({ ok: false });
 function fakeElement() {
     const listeners = {};
     return {
@@ -72,6 +74,8 @@ function fakeElement() {
         offsetHeight: 420,
         style: {},
         setAttribute() {},
+        querySelector() { return null; },
+        remove() {},
         addEventListener(type, callback) { listeners[type] = callback; },
         contains() { return false; },
         getBoundingClientRect() { return { left: 100, top: 80, bottom: 112 }; },
@@ -128,6 +132,10 @@ const makeHelpers = new Function(
         consultarPortaisRastreamentoCarga,
         montarRastreamentoCargaPopoverHtml,
         montarPosicaoNavioApiHtml,
+        mostrarMapaAis,
+        mostrarProgramacaoMapaAis,
+        normalizarRotaEstimadaAis,
+        pontosParaRotaEstimadaAis,
         montarMetaRastreamentoEmbarqueHtml
     };`,
 );
@@ -139,7 +147,11 @@ const helpers = makeHelpers(
     (message) => alerts.push(message),
     fakeWindow,
     fakeDocument,
-    (...args) => responderConsultaAis(...args),
+    (url, ...args) => {
+        if (url.startsWith('/api/importacoes/rastreamento/rota?')) return responderConsultaRotaAis(url, ...args);
+        if (url.startsWith('/api/importacoes/rastreamento/programacao-yang-ming?')) return responderProgramacaoYangMing(url, ...args);
+        return responderConsultaAis(url, ...args);
+    },
     () => ({ Authorization: 'Bearer teste' }),
     (value) => String(value),
 );
@@ -295,7 +307,7 @@ for (const label of ['Booking', 'Navio', 'Viagem', 'IMO', 'MMSI', 'Rota', 'ETD',
 }
 
 const dadosPosicaoAis = {
-    provider: { nome: '<Datalastic>' },
+    provider: { nome: '<Datalastic>', url: 'https://datalastic.com/' },
     navio: { nome: '<CMA CGM IRON>', imo: '9996678', mmsi: '249369000' },
     posicao: {
         latitude: -23.95,
@@ -307,11 +319,240 @@ const dadosPosicaoAis = {
     },
     viagem: { destino: '<SANTOS>', eta_utc: '2026-10-08T08:00:00Z' },
 };
+const dadosComEstimativa = {
+    ...dadosPosicaoAis,
+    posicao_estimada: {
+        provider: { id: 'wingo', nome: 'Wingo Marine' },
+        latitude: -18.3,
+        longitude: 60.7,
+        atualizada_em_utc: '2026-08-26T15:00:00Z',
+        raio_metros: 1234,
+    },
+};
+const rotaEntrePortos = {
+    origem: { nome: 'Porto de origem', latitude: -25, longitude: 170 },
+    destino: { nome: 'Porto de destino', latitude: -23, longitude: -175 },
+    pontos: [
+        { latitude: -25, longitude: 170 },
+        { latitude: -24, longitude: 179 },
+        { latitude: -23, longitude: -175 },
+    ],
+    fonte: 'Roteador marítimo sintético',
+};
+const dadosParaRota = {
+    ...dadosComEstimativa,
+    trajeto: [
+        { latitude: -23.95, longitude: -46.31, atualizada_em_utc: '2026-08-26T13:00:00Z' },
+        { latitude: -23.6, longitude: -46.2, atualizada_em_utc: '2026-08-26T03:00:00Z' },
+        { latitude: -23.7, longitude: -46.1, atualizada_em_utc: '2026-08-26T02:59:59Z' },
+    ],
+};
+const viasDoEmbarque = ['-23.6,-46.2', '-23.95,-46.31', '-18.3,60.7'];
+assert.deepStrictEqual(helpers.pontosParaRotaEstimadaAis({ etd: '26/08/2026' }, dadosParaRota), viasDoEmbarque);
+assert.deepStrictEqual(helpers.pontosParaRotaEstimadaAis({ etd: '2026-08-26' }, dadosParaRota), viasDoEmbarque);
+assert.deepStrictEqual(helpers.pontosParaRotaEstimadaAis({}, dadosParaRota), ['-23.7,-46.1', ...viasDoEmbarque]);
+assert.deepStrictEqual(helpers.pontosParaRotaEstimadaAis({ etd: '31/02/2026' }, dadosParaRota), ['-23.7,-46.1', ...viasDoEmbarque]);
+assert.deepStrictEqual(helpers.pontosParaRotaEstimadaAis({ etd: '2026-08-27' }, dadosParaRota), []);
+assert.deepStrictEqual(helpers.pontosParaRotaEstimadaAis({}, {
+    ...dadosParaRota,
+    trajeto: [
+        { ...dadosParaRota.posicao, atualizada_em_utc: '2026-08-25T23:00:00Z' },
+        ...dadosParaRota.trajeto,
+    ],
+}), ['-23.95,-46.31', '-23.7,-46.1', ...viasDoEmbarque]);
+const viasLimitadas = helpers.pontosParaRotaEstimadaAis({}, {
+    ...dadosParaRota,
+    trajeto: Array.from({ length: 45 }, (_, indice) => ({
+        latitude: indice, longitude: 10,
+        atualizada_em_utc: new Date(Date.UTC(2026, 7, 26, 10, indice)).toISOString(),
+    })),
+});
+assert.deepStrictEqual(viasLimitadas, [
+    ...Array.from({ length: 39 }, (_, indice) => (indice + 6) + ',10'),
+    '-23.95,-46.31', '-18.3,60.7',
+]);
 const posicaoHtml = helpers.montarPosicaoNavioApiHtml(dadosPosicaoAis);
 assert(posicaoHtml.includes('&lt;CMA CGM IRON&gt;'));
 assert(posicaoHtml.includes('&lt;SANTOS&gt;'));
 assert(posicaoHtml.includes('openstreetmap.org'));
 assert(!posicaoHtml.includes('<CMA CGM IRON>'));
+const dadosComFontes = {
+    ...dadosPosicaoAis,
+    fontes_gratuitas: [
+        { nome: '<Shiptrail>', atualizada_em_utc: '2026-08-26T15:00:00Z' },
+        { nome: 'VesselFinder', atualizada_em_utc: null },
+    ],
+};
+const mapaComFontes = helpers.montarPosicaoNavioApiHtml(dadosComFontes, true);
+assert(mapaComFontes.includes('<details class="posicao-api-fontes-consultadas"><summary>Fontes gratuitas consultadas</summary>'));
+assert(mapaComFontes.includes('&lt;Shiptrail&gt;</strong> — 26/08/2026, 12:00 · Brasília'));
+assert(mapaComFontes.includes('VesselFinder</strong> — Sem sinal verificável'));
+assert(!helpers.montarPosicaoNavioApiHtml(dadosComFontes).includes('Fontes gratuitas consultadas'));
+assert(!helpers.montarPosicaoNavioApiHtml(dadosPosicaoAis, true).includes('Fontes gratuitas consultadas'));
+assert(!helpers.montarPosicaoNavioApiHtml(dadosPosicaoAis, true).includes('Posição estimada'));
+assert(!helpers.montarPosicaoNavioApiHtml(dadosComEstimativa).includes('Posição estimada'));
+const posicaoComEstimativaHtml = helpers.montarPosicaoNavioApiHtml(dadosComEstimativa, true);
+assert(posicaoComEstimativaHtml.includes('Última posição AIS confirmada'));
+assert(posicaoComEstimativaHtml.includes('Wingo Marine'));
+assert(posicaoComEstimativaHtml.includes('26/08/2026, 12:00'));
+assert(posicaoComEstimativaHtml.includes('1,234 km'));
+assert(posicaoComEstimativaHtml.includes('mlat=-23.95&mlon=-46.31'));
+assert(posicaoComEstimativaHtml.includes('mlat=-18.3&mlon=60.7'));
+assert(!helpers.montarPosicaoNavioApiHtml({
+    ...dadosComEstimativa,
+    posicao_estimada: { ...dadosComEstimativa.posicao_estimada, atualizada_em_utc: '2026-08-26T13:00:00Z' },
+}, true).includes('Posição estimada'));
+
+async function verificarMarcadorETrilhaAis() {
+    const area = fakeElement();
+    const legenda = fakeElement();
+    const painel = fakeElement();
+    const acoes = fakeElement();
+    const acoesRota = fakeElement();
+    const verRota = fakeElement();
+    const voltarAoSinal = fakeElement();
+    const verArea = fakeElement();
+    const verDuasPosicoes = fakeElement();
+    acoes.querySelector = (seletor) => seletor === '[data-mapa-area-estimada]' ? verArea : verDuasPosicoes;
+    acoesRota.querySelector = (seletor) => seletor === '[data-mapa-enquadrar-rota]' ? verRota : voltarAoSinal;
+    const elementos = {
+        '[data-mapa-ais]': area, '[data-mapa-legenda]': legenda,
+        '[data-mapa-acoes-estimativa]': acoes, '[data-mapa-acoes-rota]': acoesRota,
+    };
+    painel.querySelector = (seletor) => elementos[seletor] || null;
+    let iframe;
+    area.replaceWith = (elemento) => { iframe = elemento; };
+    fakeDocument.head = { append(estilo) { estilo.onerror(); } };
+    await helpers.mostrarMapaAis(painel, dadosComEstimativa, () => true);
+    const url = new URL(iframe.src);
+    assert.strictEqual(url.hostname, 'www.openstreetmap.org');
+    assert.strictEqual(url.searchParams.get('marker'), '-23.95,-46.31');
+    assert.strictEqual(acoes.hidden, true, 'O iframe mantém o ponto confirmado e os links do painel.');
+    await helpers.mostrarMapaAis(painel, dadosPosicaoAis, () => false);
+    assert.strictEqual(iframe.src, url.href, 'Consulta vencida não deve trocar a visualização.');
+
+    const marcadores = [];
+    const rotulosPosicao = [];
+    const circulos = [];
+    const enquadramentos = [];
+    const linhas = [];
+    let limitesDaRota;
+    const limitesDaArea = Symbol('limites da área pelas coordenadas e raio');
+    let eventosDosBlocos;
+    let centro;
+    let trajeto;
+    const mapa = {
+        getSize: () => ({ x: 800, y: 500 }),
+        project: ([latitude, longitude]) => ({ x: longitude, y: latitude }),
+        distance: (a, b) => Math.hypot(a[0] - b[0], (((a[1] - b[1]) % 360 + 540) % 360) - 180),
+        setView(coordenadas) { centro = coordenadas; },
+        fitBounds(limites) { enquadramentos.push(limites); },
+        hasLayer: () => true,
+        remove() {},
+    };
+    fakeWindow.L = {
+        version: '1.9.4',
+        map: () => mapa,
+        latLngBounds(pontos) {
+            const limites = { pontos: [...pontos], extend(ponto) { this.pontos.push(ponto); return this; } };
+            limitesDaRota = limites;
+            return limites;
+        },
+        tileLayer: () => {
+            eventosDosBlocos = {};
+            return { once(evento, handler) { eventosDosBlocos[evento] = handler; }, addTo() {} };
+        },
+        polyline(pontos, estilo) {
+            trajeto = pontos;
+            linhas.push({ pontos, estilo });
+            return { addTo() {} };
+        },
+        circle(coordenadas, { radius }) {
+            circulos.push({ coordenadas, radius });
+            return { addTo: () => ({ getBounds: () => limitesDaArea }) };
+        },
+        circleMarker(coordenadas, estilo) {
+            marcadores.push({ coordenadas, estilo });
+            return { addTo: () => ({ bindTooltip(rotulo) { rotulosPosicao.push(rotulo.textContent); } }) };
+        },
+    };
+    fakeDocument.head.append = (estilo, script) => { estilo.onload(); script.onload(); };
+    await helpers.mostrarMapaAis(painel, {
+        ...dadosPosicaoAis,
+        posicao: { ...dadosPosicaoAis.posicao, latitude: 12.345678, longitude: -179.8 },
+        trajeto: [
+            { latitude: 11, longitude: -175, atualizada_em_utc: '2026-08-26T14:15:00Z' },
+            { latitude: 12, longitude: 179.7, atualizada_em_utc: '2026-08-26T13:00:00Z' },
+            { latitude: 13, longitude: -179, atualizada_em_utc: '2026-08-26T12:00:00Z' },
+            { latitude: 92, longitude: -175, atualizada_em_utc: '2026-08-26T13:15:00Z' },
+        ],
+    }, () => true);
+    assert.deepStrictEqual(centro, [12.345678, -179.8]);
+    assert.deepStrictEqual(trajeto, [[13, -179], [12, -180.3], [12.345678, -179.8]]);
+    assert.deepStrictEqual(marcadores.map(marcador => marcador.coordenadas), trajeto);
+    assert.strictEqual(legenda.hidden, false);
+    assert.strictEqual(circulos.length, 0, 'Só sinais confirmados permanecem na visualização sem estimativa.');
+
+    marcadores.length = 0;
+    const agora = Date.now();
+    await helpers.mostrarMapaAis(painel, {
+        ...dadosComEstimativa,
+        posicao: { ...dadosComEstimativa.posicao, atualizada_em_utc: new Date(agora - 21 * 60000).toISOString() },
+        posicao_estimada: { ...dadosComEstimativa.posicao_estimada, atualizada_em_utc: new Date(agora - 15 * 60000).toISOString() },
+    }, () => true);
+    const pontosConfirmadosEEstimados = [[-23.95, -46.31], [-18.3, 60.7]];
+    assert.deepStrictEqual(enquadramentos[0], pontosConfirmadosEEstimados);
+    assert.deepStrictEqual(circulos, [{ coordenadas: [-18.3, 60.7], radius: 1234 }]);
+    assert.deepStrictEqual(marcadores.map(marcador => marcador.coordenadas), pontosConfirmadosEEstimados.toReversed());
+    assert.notStrictEqual(marcadores[0].estilo.fill, marcadores[1].estilo.fill);
+    assert.strictEqual(rotulosPosicao.at(-2), '<CMA CGM IRON>\nhá 15 minutos');
+    assert.strictEqual(rotulosPosicao.at(-1), '<CMA CGM IRON>\nhá 21 minutos');
+    assert.strictEqual(acoes.hidden, false);
+    verArea.listeners.click();
+    verDuasPosicoes.listeners.click();
+    assert.strictEqual(enquadramentos[1], limitesDaArea);
+    assert.deepStrictEqual(enquadramentos[2], pontosConfirmadosEEstimados);
+    eventosDosBlocos.load();
+    await Promise.resolve();
+    assert.strictEqual(acoes.hidden, true);
+    assert.strictEqual(new URL(iframe.src).searchParams.get('marker'), '-23.95,-46.31');
+
+    const rota = helpers.normalizarRotaEstimadaAis({
+        ...rotaEntrePortos, ancorada_em_ais: true, indice_ultima_posicao: 1,
+    });
+    const posicaoComHistorico = {
+        ...dadosPosicaoAis,
+        posicao: { ...dadosPosicaoAis.posicao, latitude: -24, longitude: 179 },
+        trajeto: [{ latitude: -24.4, longitude: 177, atualizada_em_utc: '2026-08-26T13:00:00Z' }],
+    };
+    linhas.length = marcadores.length = 0;
+    await helpers.mostrarMapaAis(painel, posicaoComHistorico, () => true, rota);
+    assert.strictEqual(enquadramentos.at(-1), limitesDaRota, 'A rota inteira aparece assim que o mapa abre.');
+    assert.deepStrictEqual(marcadores.map(marcador => marcador.coordenadas),
+        [[-25, 170], [-23, 185], [-24.4, 177], [-24, 179]]);
+    assert.deepStrictEqual(linhas.map(linha => linha.estilo.dashArray), [undefined, '6 5', '1 5']);
+    assert.deepStrictEqual(linhas[0].pontos, [[-25, 170], [-24, 179]]);
+    assert.deepStrictEqual(linhas[1].pontos, [[-24, 179], [-23, 185]]);
+    assert.deepStrictEqual(linhas[2].pontos, [[-24.4, 177], [-24, 179]]);
+    assert(legenda.innerHTML.includes('Percorrido (estimado)'));
+    assert(legenda.innerHTML.includes('Restante (estimado)'));
+    assert(legenda.innerHTML.includes('Sinais AIS registrados'));
+    verRota.listeners.click();
+    assert.strictEqual(enquadramentos.at(-1), limitesDaRota);
+    voltarAoSinal.listeners.click();
+    assert.deepStrictEqual(centro, [-24, 179]);
+    eventosDosBlocos.load();
+    await Promise.resolve();
+    assert.strictEqual(acoesRota.hidden, true);
+
+    linhas.length = 0;
+    const quadroAnterior = enquadramentos.length;
+    await helpers.mostrarMapaAis(painel, null, () => true, rota);
+    assert.strictEqual(enquadramentos.length, quadroAnterior + 1);
+    assert.deepStrictEqual(linhas.map(linha => linha.estilo.dashArray), ['6 5']);
+    assert(legenda.innerHTML.includes('Rota estimada entre os portos'));
+    assert(!legenda.innerHTML.includes('Sinais AIS registrados'));
+}
 
 async function verificarConsultaPublicaAis() {
     const painel = fakeElement();
@@ -342,9 +583,20 @@ async function verificarConsultaPublicaAis() {
     assert(painel.textContent.includes('Maritime Optima'));
     assert(!botao.disabled);
 
+    const posicaoNaoVerificada = {
+        ok: false,
+        status: 503,
+        json: async () => ({ detail: { codigo: 'posicao_verificavel_indisponivel' } }),
+    };
+    responderConsultaAis = async (url, options) => {
+        assert.strictEqual(url, '/api/importacoes/rastreamento/navio?imo=9996678&mmsi=249369000&mapa=1&porto_destino=SANTOS');
+        assert.strictEqual(options.headers.Authorization, 'Bearer teste');
+        return posicaoNaoVerificada;
+    };
     await helpers.atualizarPosicaoNavioApi(exemplo, botao, true);
-    assert.deepStrictEqual(consultas[1], { imo: '9996678', mmsi: '', mapa: true });
+    assert.deepStrictEqual(consultas[1], { imo: '9996678', mmsi: '249369000', mapa: true });
     assert(painel.textContent.includes('Mapa AIS aberto no navegador do JK'));
+    assert(painel.textContent.includes('sem confirmação'));
 
     responderConsultaAis = async () => ({
         ok: true,
@@ -353,9 +605,43 @@ async function verificarConsultaPublicaAis() {
     await helpers.atualizarPosicaoNavioApi(exemplo, botao, true);
     assert.strictEqual(consultas.length, 2, 'API disponível não deve abrir navegador');
     assert(painel.innerHTML.includes('Datalastic'));
-    assert(painel.innerHTML.includes('openstreetmap.org/export/embed.html'));
-    assert(painel.innerHTML.includes('marker=-23.95%2C-46.31'));
-    assert(!helpers.montarPosicaoNavioApiHtml({ posicao: { latitude: null, longitude: null } }, true).includes('<iframe'));
+    assert(painel.innerHTML.includes('https://datalastic.com/'));
+    assert(painel.innerHTML.includes('data-mapa-ais'));
+    assert(painel.innerHTML.includes('NINGBO → SANTOS'));
+    assert(painel.innerHTML.includes('O último sinal confirmado tem mais de 24 h.'));
+    assert(painel.innerHTML.includes('https://wingo-marine.com/ship/249369000'));
+    assert(!helpers.montarPosicaoNavioApiHtml({ posicao: { latitude: null, longitude: null } }, true).includes('data-mapa-ais'));
+
+    let sinalRecebido = false;
+    responderConsultaAis = async () => ({
+        ok: true,
+        json: async () => { sinalRecebido = true; return dadosParaRota; },
+    });
+    responderConsultaRotaAis = async (url, options) => {
+        assert(sinalRecebido, 'A consulta da rota usa o resultado da consulta AIS.');
+        const parametros = new URL(url, 'http://jk.test').searchParams;
+        assert.deepStrictEqual(parametros.getAll('via'), viasDoEmbarque);
+        assert.strictEqual(parametros.get('origem'), 'NINGBO');
+        assert.strictEqual(parametros.get('destino'), 'SANTOS');
+        assert.strictEqual(options.headers.Authorization, 'Bearer teste');
+        return { ok: true, json: async () => ({ rota: { ...rotaEntrePortos, ancorada_em_ais: true } }) };
+    };
+    await helpers.atualizarPosicaoNavioApi({ ...exemplo, etd: '26/08/2026' }, botao, true);
+    assert(painel.innerHTML.includes('Traçado passa pelos sinais AIS deste embarque.'));
+
+    responderConsultaRotaAis = async (url, options) => {
+        assert.strictEqual(url, '/api/importacoes/rastreamento/rota?origem=NINGBO&destino=SANTOS');
+        assert.strictEqual(options.headers.Authorization, 'Bearer teste');
+        return { ok: true, json: async () => ({ rota: rotaEntrePortos }) };
+    };
+    responderConsultaAis = async () => posicaoNaoVerificada;
+    const apenasRota = await helpers.atualizarPosicaoNavioApi(exemplo, botao, true);
+    assert(apenasRota.rota);
+    assert(painel.innerHTML.includes('Rota marítima estimada'));
+    assert(painel.innerHTML.includes('Roteador marítimo sintético'));
+    assert(painel.innerHTML.includes('Abrir mapa público do navio'));
+    assert.strictEqual(consultas.length, 2, 'Mostrar a rota preserva a consulta pública como ação do usuário.');
+    responderConsultaRotaAis = async () => ({ ok: true, json: async () => ({ rota: null }) });
 
     responderConsultaAis = async () => ({
         ok: false,
@@ -444,7 +730,71 @@ async function verificarBuscaDoArmador() {
     assert(painel.innerHTML.includes('HMM'));
 }
 
-verificarBuscaDoArmador().then(verificarConsultaPublicaAis).then(() => {
+async function verificarProgramacaoAcimaDoMapa() {
+    const elemento = fakeElement();
+    const painel = { querySelector(seletor) { return seletor === '[data-programacao-ais]' ? elemento : null; } };
+    const navio = { id: 'ym-1', nome_navio: 'YM MOVEMENT', numero_imo: '9660011', porto_origem: 'SHEKOU', porto_destino: 'SANTOS' };
+    const contexto = {};
+    const historico = new Map();
+    fakeWindow.crypto = require('node:crypto').webcrypto;
+    fakeWindow.JKCachePersistente = {
+        contexto: () => contexto,
+        dadosVigentes: (atual, tags) => atual === contexto && tags.includes('importacoes'),
+        atualizar: async (chave, atualizar, opcoes) => {
+            assert.strictEqual(opcoes.contexto, contexto);
+            historico.set(chave, atualizar(historico.get(chave)));
+            return true;
+        },
+        ler: async chave => ({ dados: historico.get(chave) }),
+    };
+    const payload = {
+        comparacao_destino: {
+            status: 'portos_distintos',
+            porto_ais: { nome: 'Rio de Janeiro', codigo: 'BRRIO' },
+            porto_jk: { nome: 'Santos', codigo: 'BRSSZ' },
+        },
+    };
+    let chegada = '2026-12-24T23:00';
+    let consulta = '2026-12-04T11:30:00Z';
+    responderProgramacaoYangMing = async (url, options) => {
+        assert.strictEqual(options.headers.Authorization, 'Bearer teste');
+        const parametros = new URL(url, 'http://jk.test').searchParams;
+        assert.strictEqual(parametros.get('imo'), '9660011');
+        assert.strictEqual(parametros.get('navio'), 'YM MOVEMENT');
+        assert.strictEqual(parametros.get('destino'), 'SANTOS');
+        return { ok: true, json: async () => ({
+            programacao: {
+                fonte: 'Yang Ming',
+                atualizada_em: consulta,
+                proxima_escala: { porto: 'Rio de Janeiro', chegada: '2026-12-23T12:00' },
+                previsao: { porto: 'Santos', codigo: 'BRSSZ', chegada, tipo: 'eta', multiplas_escalas: true },
+            },
+        }) };
+    };
+    const ver = embarque => helpers.mostrarProgramacaoMapaAis(painel, embarque, payload, { Authorization: 'Bearer teste' }, () => true);
+    await ver(navio);
+    assert(elemento.innerHTML.includes('Rio de Janeiro · 23/12/2026 às 12:00'));
+    assert(elemento.innerHTML.includes('24/12/2026 às 23:00 · Santos · primeira escala publicada'));
+    assert(elemento.innerHTML.includes('Sem previsão anterior para comparar'));
+    assert(elemento.innerHTML.includes('Destino diferente do cadastrado.'));
+    chegada = '2026-12-25T23:00';
+    consulta = '2026-12-04T11:35:00Z';
+    await ver(navio);
+    assert(elemento.innerHTML.includes('Adiou 1 dia · anterior 24/12/2026 às 23:00'));
+    await ver(navio);
+    assert(elemento.innerHTML.includes('Última mudança registrada · Adiou 1 dia'));
+    await ver({ ...navio, id: 'ym-2', eta: '24/12/2026' });
+    assert(elemento.innerHTML.includes('Adiou 1 dia · previsão cadastrada em 24/12/2026'));
+    assert.strictEqual(historico.size, 2);
+    responderProgramacaoYangMing = async () => ({ ok: false });
+    await ver(navio);
+    assert(elemento.innerHTML.includes('última consulta em'));
+    assert(elemento.innerHTML.includes('Destino indicado no AIS</span><span class="posicao-api-valor">Rio de Janeiro'));
+    assert(!elemento.innerHTML.includes('23/12/2026 às 12:00'));
+    delete fakeWindow.JKCachePersistente;
+}
+
+verificarBuscaDoArmador().then(verificarMarcadorETrilhaAis).then(verificarConsultaPublicaAis).then(verificarProgramacaoAcimaDoMapa).then(() => {
     console.log('OK: campos, persistencia, consulta AIS e rastreamento da carga validados.');
 }).catch((error) => {
     console.error(error);

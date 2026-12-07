@@ -171,6 +171,30 @@ def test_sem_fotos_trinta_itens_continuam_mesma_caixa_sem_perder_ordem():
             assert encontrados == [item["sku"] for item in itens[inicio:fim]]
 
 
+@pytest.mark.parametrize("quantidade", [4, 24])
+def test_etiqueta_antiga_imprime_um_sku_por_linha_mesmo_com_continuacao(quantidade):
+    skus = ["0001 Sensor", "0002-1 Valve\nType A", "0003 Glass & Cover", "0004 " + "M" * 110]
+    skus.extend(f"{numero:04} Part" for numero in range(5, quantidade + 1))
+    pdf = layout.gerar_etiquetas_antigas_pdf(
+        {"numero_invoice": "SYNTHETIC-2026"}, [{"numero": 1, "skus": skus}],
+        cabecalho="SYNTHETIC SUPPLIER", importador="SYNTHETIC IMPORTER",
+        comprador="SYNTHETIC BUYER", origem="PORTUGAL", data="October 26, 2026",
+    )
+
+    encontrados = []
+    with fitz.open(stream=pdf, filetype="pdf") as documento:
+        assert (len(documento) == 1) == (quantidade == 4)
+        for numero, pagina in enumerate(documento, 1):
+            _geometria(pagina)
+            texto = pagina.get_text().splitlines()
+            assert {"1/1", "SYNTHETIC IMPORTER", "SYNTHETIC BUYER"}.issubset(texto)
+            if len(documento) > 1:
+                assert f"SHEET {numero} OF {len(documento)}" in texto
+            encontrados.extend(linha for linha in texto if linha.startswith("SKU "))
+
+    assert encontrados == ["SKU " + sku.replace("\n", " ") for sku in skus]
+
+
 def test_sem_fotos_nao_decodifica_imagens_mesmo_com_bytes_validos_ou_invalidos(monkeypatch):
     monkeypatch.setattr(layout, "_foto_validada",
                         lambda *_args, **_kwargs: pytest.fail("O modelo sem fotos nao deve decodificar imagens."))

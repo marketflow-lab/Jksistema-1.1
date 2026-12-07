@@ -116,18 +116,29 @@ def test_catalogo_ml_salva_capa_comprimida_e_descricao_na_pasta_da_loja(
         assert max(saved_image.size) <= cadastro_importacao_catalogos.CATALOG_IMPORT_PHOTO_MAX_EDGE_PX
 
 
+@pytest.mark.parametrize("operacao", ["adicionar", "substituir", "falha_na_substituicao"])
 def test_catalogo_ml_parcial_tenta_outro_anuncio_e_salva_no_sku_existente(
     cadastro_runtime,
     monkeypatch,
+    operacao,
 ):
     info_root, _stores = cadastro_runtime
+    produto_inicial = {"sku": "SKU-DUP", "nome": "Produto preservado"}
+    if operacao != "adicionar":
+        foto_anterior = io.BytesIO()
+        Image.new("RGB", (64, 48), color="red").save(foto_anterior, format="JPEG")
+        produto_inicial["__foto_data_url"] = "data:image/jpeg;base64," + base64.b64encode(
+            foto_anterior.getvalue()
+        ).decode("ascii")
+        produto_inicial["__foto_filename"] = "foto-anterior.jpg"
     cadastro_lojas_produtos.salvar_produtos_loja_em_lote(
-        "cliente-a",
-        "store-a",
-        [{"sku": "SKU-DUP", "nome": "Produto preservado"}],
+        "cliente-a", "store-a", [produto_inicial]
     )
     before = cadastro_lojas_produtos._obter_produto_loja_sync(
         "cliente-a", "store-a", "SKU-DUP"
+    )
+    before_bytes = (
+        (info_root / "cliente-a" / before["foto"]).read_bytes() if before.get("foto") else None
     )
     image_buffer = io.BytesIO()
     Image.new("RGB", (80, 60), color=(20, 80, 140)).save(image_buffer, format="PNG")
@@ -138,7 +149,7 @@ def test_catalogo_ml_parcial_tenta_outro_anuncio_e_salva_no_sku_existente(
 
     def download(url, item_id, _deadline):
         attempted.append((url, item_id))
-        if item_id == "MLB111":
+        if item_id == "MLB111" or operacao == "falha_na_substituicao":
             raise ValueError("primeira imagem indisponivel")
         return {"data_url": data_url, "filename": f"{item_id}.png"}
 
@@ -173,11 +184,22 @@ def test_catalogo_ml_parcial_tenta_outro_anuncio_e_salva_no_sku_existente(
         ("https://http2.mlstatic.com/capa-1.png", "MLB111"),
         ("https://http2.mlstatic.com/capa-2.png", "MLB222"),
     ]
-    assert result["fotos_salvas"] == 1
-    assert result["fotos_ignoradas"] == 0
+    after_bytes = (info_root / "cliente-a" / after["foto"]).read_bytes()
     assert after["nome"] == "Produto preservado"
-    assert int(after["row_version"]) == int(before["row_version"]) + 1
-    assert (Path(info_root) / "cliente-a" / after["foto"]).is_file()
+    if operacao == "falha_na_substituicao":
+        assert result["fotos_salvas"] == 0
+        assert result["fotos_ignoradas"] == 1
+        assert after["row_version"] == before["row_version"]
+        assert after_bytes == before_bytes
+    else:
+        assert result["fotos_salvas"] == 1
+        assert result["fotos_ignoradas"] == 0
+        assert int(after["row_version"]) == int(before["row_version"]) + 1
+        assert after_bytes != before_bytes
+        with Image.open(io.BytesIO(after_bytes)) as imagem:
+            assert imagem.size == (80, 60)
+    if operacao != "adicionar":
+        assert after["foto"] == before["foto"]
 
 
 def test_persisted_bling_tax_fields_are_read_as_safe_generic_aliases(cadastro_runtime):

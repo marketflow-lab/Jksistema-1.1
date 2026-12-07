@@ -6,12 +6,12 @@
     const { elements, state } = cadastro.runtime, actions = cadastro.actions, storeTools = global.JKCadastroStore;
     const POLL_INTERVAL_MS = 750, MAX_PREVIEW_ROWS = 500, MAX_CONFLICTS = 50, SOURCES = Object.freeze({ bling: 'Bling', mercadolivre: 'Mercado Livre' });
     const POLLABLE = new Set(['queued', 'pending', 'running', 'collecting', 'applying']), CANCELLABLE = new Set(['queued', 'pending', 'running', 'collecting', 'ready']), TERMINAL_ERRORS = new Set(['error', 'failed', 'stale']);
-    const flow = { applying: false, cancelling: false, retrying: false, retryPhotosPreview: false, jobId: '', lastFocus: null, lastPayload: null, opened: false, requestSeq: 0, source: '', storeId: '' };
+    const flow = { applying: false, cancelling: false, retrying: false, retryPhotosPreview: false, somenteFotos: false, jobId: '', lastFocus: null, lastPayload: null, opened: false, requestSeq: 0, source: '', storeId: '' };
     const {
         texto, statusPayload, erroPayload, numeroResumo, resumoPayload, progressoPayload, mensagemProgresso,
         totalWarnings, resumoMotivosIgnorados, mudancaFotoAplicavel, linhasPayload, conflitosPayload,
         detalhesTecnicosConflito, coberturaGeralPayload, plural, progressoDetalhadoAplicacao,
-        resultadoFotosAplicadas, resultadoCamposAplicados, detalhesFotosPendentes,
+        resultadoFotosAplicadas, resultadoCamposAplicados, detalhesFotosPendentes, renderResumoCatalogo, renderResultadosFotos,
     } = cadastro.importacoesCatalogosPayload;
     function authHeaders(extra) { if (typeof global.obterAuthHeaders !== 'function') throw new Error('Autenticação indisponível.'); return global.obterAuthHeaders(extra); }
     function apiImportacao(storeId, suffix) { return `${storeTools.apiLoja(storeId, 'importacoes')}/${suffix}`; }
@@ -89,6 +89,9 @@
         const parts = [`${plural(summary.aplicaveis, 'cadastro será atualizado', 'cadastros serão atualizados')}`,
             `${plural(summary.conflitos, 'produto tem diferenças que serão mantidas', 'produtos têm diferenças que serão mantidas')}`,
             `${plural(summary.ignorados, 'anúncio ou variação foi ignorado', 'anúncios ou variações foram ignorados')}`];
+        if (flow.somenteFotos) {
+            return summary.fotosPlanejadas ? `${plural(summary.fotosPlanejadas, 'foto encontrada', 'fotos encontradas')} para salvar.${resumoMotivosIgnorados(payload)}` : `Nenhuma foto disponível para salvar.${resumoMotivosIgnorados(payload)}`;
+        }
         if (source === 'mercadolivre' && flow.retryPhotosPreview) {
             return `${summary.fotosPlanejadas > 0 ? `${plural(summary.fotosPlanejadas, 'SKU tem foto pendente prevista', 'SKUs têm fotos pendentes previstas')}; somente essas fotos serão tentadas ao aplicar.` : 'Nenhuma foto está prevista para esta aplicação.'}${resumoMotivosIgnorados(payload)}`;
         }
@@ -112,8 +115,8 @@
         const coverage = coberturaGeralPayload(payload);
         const reviewDetails = detalhesRevisao(payload, summary);
         const busy = sincronizarEstadoFluxo(status);
-        elements.importacaoCatalogoNovos.textContent = String(summary.encontrados || summary.novos + summary.preencher + summary.inalterados); elements.importacaoCatalogoPreencher.textContent = String(summary.aplicaveis); elements.importacaoCatalogoInalterados.textContent = String(summary.inalterados);
-        elements.importacaoCatalogoConflitosTotal.textContent = String(summary.conflitos); elements.importacaoCatalogoIgnorados.textContent = String(summary.ignorados);
+        renderResumoCatalogo(elements, summary, flow.somenteFotos);
+        if (flow.somenteFotos && Array.isArray(payload.photo_results)) renderResultadosFotos(elements, payload.photo_results);
         if (progress === null) {
             const terminalLabel = status === 'cancelled' ? 'Cancelada' : TERMINAL_ERRORS.has(status) ? 'Interrompida' : '';
             if (terminalLabel) { elements.importacaoCatalogoProgress.value = 0; elements.importacaoCatalogoProgressText.textContent = terminalLabel; } else { elements.importacaoCatalogoProgress.removeAttribute('value'); elements.importacaoCatalogoProgressText.textContent = 'Em andamento'; }
@@ -124,9 +127,9 @@
         elements.btnCancelarImportacaoCatalogo.disabled = busy || !flow.jobId || !CANCELLABLE.has(status);
         const applyResult = payload && payload.apply_result && typeof payload.apply_result === 'object' ? payload.apply_result : {};
         const fotosIgnoradas = numeroResumo(applyResult.fotos_ignoradas);
-        const resultadoFotos = resultadoFotosAplicadas(applyResult);
+        const resultadoFotos = resultadoFotosAplicadas(applyResult, flow.somenteFotos);
         if (retryPhotosButton) { retryPhotosButton.hidden = !podeRetentarFotos(payload, status); retryPhotosButton.disabled = busy; }
-        if (status === 'applied' && resultadoFotos) setStatus(`Aplicação concluída. ${resultadoCamposAplicados(applyResult)}${resultadoFotos}${detalhesFotosPendentes(applyResult)}${payload.refresh_failed ? ' A lista não pôde ser atualizada; use Atualizar.' : ''}`, fotosIgnoradas > 0 || payload.refresh_failed ? 'warning' : 'success');
+        if (status === 'applied' && resultadoFotos) setStatus(`Aplicação concluída. ${flow.somenteFotos ? '' : resultadoCamposAplicados(applyResult)}${resultadoFotos}${detalhesFotosPendentes(applyResult)}${payload.refresh_failed ? ' A lista não pôde ser atualizada; use Atualizar.' : ''}`, fotosIgnoradas > 0 || payload.refresh_failed ? 'warning' : 'success');
         else if (status === 'applied' && payload.refresh_failed) setStatus('Importação aplicada com sucesso, mas a lista não pôde ser atualizada. Use Atualizar.', 'warning');
         else if (status === 'applied') setStatus('Importação aplicada com sucesso.', 'success');
         else if (status === 'cancelled') setStatus('Consulta cancelada. Nenhuma nova alteração será aplicada por este trabalho.', 'success');
@@ -137,13 +140,13 @@
         if (status === 'ready' && !podeAplicar(payload, status)) {
             const warnings = totalWarnings(payload);
             const needsReview = summary.conflitos > 0 || summary.ignorados > 0 || warnings > 0;
-            setStatus(needsReview
+            setStatus(flow.somenteFotos ? `Busca concluída. ${reviewDetails}` : needsReview
                 ? `${flow.retryPhotosPreview ? 'Prévia de fotos concluída para revisão. Nenhuma foto pendente pôde ser confirmada para aplicação.' : 'Prévia concluída para revisão. Nenhum produto pode ser preenchido automaticamente.'} ${reviewDetails}`
                 : flow.retryPhotosPreview ? 'Prévia de fotos concluída. Nenhuma foto pendente precisa ser salva.' : 'Prévia concluída. O cadastro já está atualizado com os dados disponíveis desta fonte.', needsReview ? 'warning' : 'success');
         }
     }
     function isCurrent(seq, storeId) { return flow.opened && seq === flow.requestSeq && storeId === flow.storeId && storeId === state.storeIdSelecionado; }
-    function validarEscopo(payload, storeId, source) { if (payload.store_id && String(payload.store_id) !== storeId) throw new Error('A resposta pertence a outra loja.'); if (payload.source && String(payload.source).toLowerCase() !== source) throw new Error('A resposta pertence a outra fonte.'); }
+    function validarEscopo(payload, storeId, source) { if (payload.store_id && String(payload.store_id) !== storeId) throw new Error('A resposta pertence a outra loja.'); if (payload.source && String(payload.source).toLowerCase() !== source) throw new Error('A resposta pertence a outra fonte.'); if ((payload.somente_fotos === true) !== flow.somenteFotos) throw new Error('A resposta pertence a outro modo de importação.'); }
     function esperar(ms) { return new Promise(resolve => global.setTimeout(resolve, ms)); }
     async function pollJob(seq, storeId, source) {
         while (isCurrent(seq, storeId)) {
@@ -176,21 +179,20 @@
     }
     function resetPreview(source, storeId) {
         if (retryPhotosButton) retryPhotosButton.hidden = true;
-        const sourceLabel = SOURCES[source];
         const store = state.lojas.find(item => item.store_id === storeId);
-        elements.importacaoCatalogoTitulo.textContent = source === 'mercadolivre' ? 'Trazer catálogo do Mercado Livre' : `Trazer catálogo da ${sourceLabel}`;
+        elements.importacaoCatalogoTitulo.textContent = flow.somenteFotos ? 'Buscar fotos no Mercado Livre' : source === 'mercadolivre' ? 'Trazer catálogo do Mercado Livre' : 'Trazer catálogo da Bling';
+        elements.importacaoCatalogoDescricao.textContent = flow.somenteFotos ? 'Consulte as capas dos anúncios desta loja e confira quais fotos serão adicionadas ou substituídas antes de salvar.' : 'Revise as diferenças antes de aplicar. Fechar esta janela não cancela uma consulta em andamento.';
         elements.importacaoCatalogoLoja.textContent = String(store && store.nome || storeId);
         elements.importacaoCatalogoProgress.value = 0; elements.importacaoCatalogoProgressText.textContent = '0%';
         elements.importacaoCatalogoConflitos.hidden = true;
         elements.importacaoCatalogoConflitosLista.replaceChildren();
         elements.tBodyImportacaoCatalogo.replaceChildren();
         elements.modalImportacaoCatalogo.querySelectorAll('details').forEach(details => { details.open = false; });
-        [elements.importacaoCatalogoNovos, elements.importacaoCatalogoPreencher,
-            elements.importacaoCatalogoInalterados, elements.importacaoCatalogoConflitosTotal,
-            elements.importacaoCatalogoIgnorados].forEach(item => { item.textContent = '0'; });
+        renderResumoCatalogo(elements, resumoPayload(), flow.somenteFotos);
+        renderResultadosFotos(elements, []);
         elements.btnAplicarImportacaoCatalogo.disabled = true; elements.btnFecharImportacaoCatalogo.disabled = false;
         elements.btnCancelarImportacaoCatalogo.disabled = true; state.importacaoCatalogoAplicando = false; state.importacaoCatalogoCancelando = false;
-        setStatus(source === 'mercadolivre' ? 'Iniciando consulta somente leitura no Mercado Livre...' : `Iniciando consulta somente leitura na ${sourceLabel}...`, 'loading');
+        setStatus(flow.somenteFotos ? 'Buscando fotos nos anúncios da loja...' : source === 'mercadolivre' ? 'Iniciando consulta somente leitura no Mercado Livre...' : 'Iniciando consulta somente leitura na Bling...', 'loading');
     }
     function encerrarFluxo(fecharModal) {
         if (flow.applying || flow.cancelling || flow.retrying || state.importacaoCatalogoAplicando || state.importacaoCatalogoCancelando) return false;
@@ -202,20 +204,20 @@
         flow.lastFocus = null;
         return true;
     }
-    async function abrir(source) {
+    async function abrir(source, somenteFotos = false) {
         const sourceKey = String(source || '').toLowerCase();
         if (!SOURCES[sourceKey] || state.importacaoCatalogoAtiva || state.importacaoCatalogoAplicando || state.importacaoCatalogoCancelando || state.carregandoProdutos) return false;
         const storeId = String(state.storeIdSelecionado || '').trim();
         if (!storeId || !storeTools.lojaExiste(state.lojas, storeId)) return false;
         const seq = ++flow.requestSeq;
-        Object.assign(flow, { applying: false, cancelling: false, retrying: false, retryPhotosPreview: false, jobId: '', lastFocus: global.document.activeElement, lastPayload: null, opened: true, source: sourceKey, storeId });
+        Object.assign(flow, { applying: false, cancelling: false, retrying: false, retryPhotosPreview: false, somenteFotos, jobId: '', lastFocus: global.document.activeElement, lastPayload: null, opened: true, source: sourceKey, storeId });
         state.importacaoCatalogoAtiva = true;
         resetPreview(sourceKey, storeId);
         elements.modalImportacaoCatalogo.hidden = false;
         actions.atualizarEstadoMutacoes();
         elements.btnFecharImportacaoCatalogo.focus();
         try {
-            const payload = await requestJson(apiImportacao(storeId, `${sourceKey}/preview`), {
+            const payload = await requestJson(apiImportacao(storeId, `${sourceKey}/preview${somenteFotos ? '?somente_fotos=true' : ''}`), {
                 method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }), body: '{}',
             });
             if (!isCurrent(seq, storeId)) return false;
@@ -233,7 +235,7 @@
             if (!isCurrent(seq, storeId)) return false;
             state.importacaoCatalogoAtiva = false; state.importacaoCatalogoAplicando = false; state.importacaoCatalogoCancelando = false;
             elements.btnAplicarImportacaoCatalogo.disabled = true;
-            setStatus(`Erro ao consultar catálogo: ${error.message}`, 'error');
+            setStatus(`${somenteFotos ? 'Erro ao buscar fotos' : 'Erro ao consultar catálogo'}: ${error.message}`, 'error');
             actions.atualizarEstadoMutacoes();
             return false;
         }
@@ -259,7 +261,7 @@
         const summary = resumoPayload(payload);
         flow.lastPayload = { ...payload, status: 'applying', can_apply: false,
             progress: { stage: 'applying', current: 0, total: summary.aplicaveis, percent: 0,
-                message: 'Preparando informações e fotos para salvar no Cadastro...' } };
+                message: flow.somenteFotos ? 'Preparando fotos para salvar no Cadastro...' : 'Preparando informações e fotos para salvar no Cadastro...' } };
         renderPayload(flow.lastPayload);
         dialogImportacao().focus();
         let acompanhar = true;
@@ -372,8 +374,9 @@
         }
         if (event.key !== 'Tab') return;
         if (busy) { event.preventDefault(); dialogImportacao().focus(); return; }
-        const focusable = [elements.btnFecharImportacaoCatalogo, elements.btnCancelarImportacaoCatalogo,
-            retryPhotosButton, elements.btnAplicarImportacaoCatalogo].filter(item => item && !item.disabled && !item.hidden);
+        const focusable = [elements.btnFecharImportacaoCatalogo, ...elements.importacaoCatalogoFotos.querySelectorAll('[tabindex="0"], button'),
+            elements.btnCancelarImportacaoCatalogo, retryPhotosButton, elements.btnAplicarImportacaoCatalogo]
+            .filter(item => item && !item.disabled && !item.closest('[hidden]'));
         if (!focusable.length) return;
         const first = focusable[0];
         const last = focusable[focusable.length - 1];

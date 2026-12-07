@@ -929,21 +929,185 @@
 
         .posicao-api-mapa-embutido {
             display: block;
+            box-sizing: border-box;
             width: 100%;
-            height: clamp(280px, 48vh, 480px);
+            height: clamp(360px, 68vh, 720px);
             margin-top: 12px;
             border: 1px solid rgba(96, 224, 184, 0.38);
             border-radius: 8px;
         }
 
+        .posicao-api-mapa-embutido[hidden],
+        .posicao-api-mapa-acoes[hidden],
+        .posicao-api-mapa-camadas [hidden] { display: none; }
+
+        .posicao-api-globo {
+            position: relative;
+            overflow: hidden;
+            background: #061322;
+        }
+
+        .posicao-api-mapa-interativo {
+            isolation: isolate;
+            background: #badcde;
+        }
+
+        .posicao-api-rotulo-mapa {
+            display: block;
+            width: max-content;
+            max-width: min(215px, 52vw);
+            white-space: pre-line;
+            overflow-wrap: anywhere;
+        }
+
+        .posicao-api-mapa-interativo:not(.leaflet-container, [hidden]) {
+            display: grid;
+            place-items: center;
+            color: #102943;
+        }
+
+        .posicao-api-legenda {
+            margin: 8px 0 0;
+            color: var(--muted);
+            font-size: 0.82rem;
+        }
+
+        .posicao-api-legenda span {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            margin-right: 14px;
+        }
+
+        .posicao-api-legenda span::before {
+            content: '';
+            width: 24px;
+            border-top: 3px dashed #64beff;
+        }
+
+        .posicao-api-legenda .legenda-percorrido::before { border-top: 3px solid #37dec5; }
+        .posicao-api-legenda .legenda-restante::before,
+        .posicao-api-legenda .legenda-indefinido::before { border-color: #e2a7ff; }
+        .posicao-api-legenda .legenda-trilhaAis::before { border-top: 3px dotted #79bfff; }
+        .posicao-api-legenda .legenda-ponto::before {
+            width: 9px;
+            height: 9px;
+            border: 1px solid #fff;
+            border-radius: 50%;
+            background: #1262a0;
+        }
+        .posicao-api-legenda .legenda-ponto-estimado::before { border: 2px solid #f7ab41; background: transparent; }
+        .posicao-api-trecho { filter: drop-shadow(0 0 1px #091c2b); }
+
+        .posicao-api-programacao {
+            margin-top: 10px;
+            padding: 8px 10px;
+            border: 1px solid rgba(96, 224, 184, 0.25);
+            border-radius: 8px;
+        }
+
+        .posicao-api-programacao:empty { display: none; }
+
+        .posicao-api-programacao-topo,
+        .posicao-api-programacao-fonte {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: baseline;
+            gap: 4px 12px;
+        }
+
+        .posicao-api-programacao-topo { justify-content: space-between; }
+        .posicao-api-programacao-fonte a { color: #9dffe0; font-weight: 700; }
+
+        .posicao-api-programacao .posicao-api-grid {
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+            margin: 6px 0 0;
+        }
+
+        .posicao-api-programacao .posicao-api-item { padding: 5px 8px; }
+
+        .posicao-api-programacao .posicao-api-sinal-antigo,
+        .posicao-api-programacao > p {
+            margin: 8px 0 0;
+        }
+
+        .posicao-api-rota-estimada {
+            display: flex;
+            align-items: baseline;
+            flex-wrap: wrap;
+            gap: 3px 9px;
+            margin: 10px 0 0;
+        }
+        .posicao-api-rota-estimada .posicao-api-titulo { color: #e1ccff; }
+        .posicao-api-rota-estimada p { margin: 0; }
+
+        .posicao-api-estimativa {
+            margin-top: 10px;
+            padding: 9px 10px 0;
+            border-left: 3px solid #e6a342;
+            border-radius: 6px;
+            background: rgba(109, 62, 24, 0.27);
+        }
+
+        .posicao-api-estimativa .posicao-api-titulo { color: #ffe2b5; }
+        .posicao-api-estimativa .posicao-api-grid { margin-top: 8px; }
+
+        .posicao-api-mapa-acoes:not([hidden]) {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 7px;
+            margin-top: 10px;
+        }
+
+        .posicao-api-mapa-camadas { align-items: center; }
+
+        .posicao-api-mapa-camadas button[aria-pressed="true"] {
+            background: #285b82;
+            border-color: #91bddf;
+        }
+
+        .posicao-api-mapa-camadas [role="status"] {
+            color: var(--muted);
+            font-size: 0.82rem;
+        }
+
+        .posicao-api-sinal-antigo {
+            margin: 10px 0 0;
+            padding: 8px 10px;
+            border-left: 3px solid #e3924a;
+            background: rgba(109, 62, 24, 0.4);
+            color: #ffd8b5;
+            font-size: 0.85rem;
+        }
+
+        .posicao-api-sinal-antigo a { color: inherit; }
+
         .posicao-api-topo {
             display: flex;
-            align-items: center;
-            justify-content: space-between;
+            align-items: flex-start;
             flex-wrap: wrap;
-            gap: 8px;
+            gap: 8px 20px;
             margin-bottom: 10px;
         }
+
+        .posicao-api-identificacao { flex: 1 1 225px; min-width: 0; }
+        .posicao-api-navio {
+            margin: 0;
+            color: #eafff7;
+            font-size: 1.25rem;
+            line-height: 1.25;
+            overflow-wrap: anywhere;
+        }
+
+        .posicao-api-rota-cadastrada {
+            margin: 4px 0 0;
+            color: #a6ffdc;
+            font-size: 0.88rem;
+            overflow-wrap: anywhere;
+        }
+
+        .posicao-api-sinal { display: grid; gap: 3px; flex: 0 1 250px; }
+        .posicao-api-sinal strong { font-size: 0.93rem; }
 
         .posicao-api-titulo {
             color: #a6ffdc;
@@ -955,6 +1119,23 @@
             color: var(--muted);
             font-size: 0.78rem;
         }
+
+        .posicao-api-fonte a { color: #9dffe0; }
+
+        .posicao-api-detalhes {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: flex-start;
+            gap: 7px 16px;
+            margin-top: 10px;
+            color: var(--muted);
+            font-size: 0.82rem;
+        }
+
+        .posicao-api-detalhes details[open] { flex-basis: 100%; }
+        .posicao-api-detalhes summary { cursor: pointer; }
+        .posicao-api-detalhes .posicao-api-grid { margin-top: 6px; }
+        .posicao-api-fontes-consultadas ul { margin: 5px 0 0; padding-left: 20px; line-height: 1.45; }
 
         .posicao-api-grid {
             display: grid;
@@ -4425,10 +4606,18 @@
             return '';
         }
 
-        function criarUrlRastreamentoNavioApi(embarque) {
+        function criarUrlRastreamentoNavioApi(embarque, mostrarMapa = false) {
             var identificador = obterIdentificadorAisEmbarque(embarque);
             if (!identificador) return '';
-            return '/api/importacoes/rastreamento/navio?' + identificador.tipo + '=' + encodeURIComponent(identificador.valor);
+            var parametros = new URLSearchParams({ [identificador.tipo]: identificador.valor });
+            if (mostrarMapa) {
+                var mmsi = textoRastreamentoEmbarque(embarque.numero_mmsi);
+                if (identificador.tipo === 'imo' && /^\d{9}$/.test(mmsi)) parametros.set('mmsi', mmsi);
+                parametros.set('mapa', '1');
+                const destino = textoRastreamentoEmbarque(embarque.porto_destino).slice(0, 100);
+                if (destino) parametros.set('porto_destino', destino);
+            }
+            return '/api/importacoes/rastreamento/navio?' + parametros;
         }
 
         var rastreamentoCargaPopover = null;
@@ -4829,62 +5018,927 @@
             return fallback || 'Não foi possível consultar a posição AIS.';
         }
 
-        function montarPosicaoNavioApiHtml(payload, mostrarMapa = false) {
+        function coordenadasPosicaoAis(posicao) {
+            var latitude = Number(textoRastreamentoEmbarque(posicao?.latitude) || NaN);
+            var longitude = Number(textoRastreamentoEmbarque(posicao?.longitude) || NaN);
+            return Math.abs(latitude) <= 90 && Math.abs(longitude) <= 180 ? [latitude, longitude] : null;
+        }
+
+        function normalizarRotaEstimadaAis(rota) {
+            const origem = coordenadasPosicaoAis(rota?.origem);
+            const destino = coordenadasPosicaoAis(rota?.destino);
+            if (!origem || !destino || !Array.isArray(rota.pontos)) return null;
+            const pontos = rota.pontos.map(coordenadasPosicaoAis);
+            if (pontos.length < 2 || pontos.some(ponto => !ponto)) return null;
+            return {
+                origem: { nome: textoRastreamentoEmbarque(rota.origem.nome), coordenadas: origem },
+                destino: { nome: textoRastreamentoEmbarque(rota.destino.nome), coordenadas: destino },
+                pontos,
+                fonte: textoRastreamentoEmbarque(rota.fonte),
+                ancoradaEmAis: rota.ancorada_em_ais === true,
+                indiceUltimaPosicao: rota.indice_ultima_posicao
+            };
+        }
+
+        const calendarioBrasiliaAis = new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit'
+        });
+
+        function dataCivilCadastradaAis(valor) {
+            const dataCadastrada = textoRastreamentoEmbarque(valor);
+            const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dataCadastrada);
+            const brasileira = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(dataCadastrada);
+            if (!iso && !brasileira) return '';
+            const [ano, mes, dia] = (iso ? iso.slice(1) : brasileira.slice(1).reverse()).map(Number);
+            const data = new Date(Date.UTC(ano, mes - 1, dia));
+            if (data.getUTCFullYear() !== ano || data.getUTCMonth() !== mes - 1 || data.getUTCDate() !== dia) return '';
+            return data.toISOString().slice(0, 10);
+        }
+
+        function pontoAisDaViagem(posicao, partida) {
+            const coordenadas = coordenadasPosicaoAis(posicao);
+            const hora = Date.parse(posicao?.atualizada_em_utc);
+            if (!coordenadas || !Number.isFinite(hora)) return null;
+            if (partida) {
+                const data = Object.fromEntries(calendarioBrasiliaAis.formatToParts(hora).map(parte => [parte.type, parte.value]));
+                if (data.year + '-' + data.month + '-' + data.day < partida) return null;
+            }
+            return { coordenadas, hora };
+        }
+
+        function historicoAisDaViagem(payload, partida) {
+            const horaAtual = Date.parse(payload?.posicao?.atualizada_em_utc);
+            const trajeto = Array.isArray(payload?.trajeto) ? payload.trajeto : [];
+            return trajeto.map(posicao => pontoAisDaViagem(posicao, partida))
+                .filter(ponto => ponto && ponto.hora < horaAtual)
+                .sort((primeiro, segundo) => primeiro.hora - segundo.hora);
+        }
+
+        function pontosParaRotaEstimadaAis(embarque, payload) {
+            const partida = dataCivilCadastradaAis(embarque?.etd);
+            const estimativa = obterEstimativaPosicaoAis(payload);
+            const sinais = historicoAisDaViagem(payload, partida);
+            sinais.push(pontoAisDaViagem(payload?.posicao, partida));
+            if (estimativa) sinais.push(pontoAisDaViagem(payload.posicao_estimada, partida));
+            const pontos = [];
+            for (const sinal of sinais) {
+                if (!sinal) continue;
+                const coordenadas = sinal.coordenadas.join(',');
+                if (pontos.at(-1) !== coordenadas) pontos.push(coordenadas);
+            }
+            return pontos.slice(-41);
+        }
+
+        async function consultarRotaEstimadaAis(embarque, headers, payload) {
+            const origem = textoRastreamentoEmbarque(embarque.porto_origem);
+            const destino = textoRastreamentoEmbarque(embarque.porto_destino);
+            if (!origem || !destino) return null;
+            try {
+                const parametros = new URLSearchParams({ origem, destino });
+                for (const ponto of pontosParaRotaEstimadaAis(embarque, payload)) parametros.append('via', ponto);
+                const resposta = await fetch('/api/importacoes/rastreamento/rota?' + parametros, {
+                    method: 'GET', headers, signal: AbortSignal.timeout(4500)
+                });
+                if (resposta.ok) return normalizarRotaEstimadaAis((await resposta.json())?.rota);
+            } catch (_erro) {
+                // O mapa de posição AIS também funciona quando a consulta da rota falha.
+            }
+            return null;
+        }
+
+        function obterEstimativaPosicaoAis(payload) {
+            const estimativa = payload?.posicao_estimada;
+            const coordenadas = coordenadasPosicaoAis(estimativa);
+            const raio = Number(estimativa?.raio_metros);
+            if (!coordenadas || !Number.isFinite(raio) || raio <= 0
+                || !(Date.parse(estimativa.atualizada_em_utc) > Date.parse(payload.posicao?.atualizada_em_utc))) return null;
+            return { coordenadas, raio, fonte: estimativa.provider?.nome, hora: estimativa.atualizada_em_utc };
+        }
+
+        function urlMapaPosicaoAis([latitude, longitude]) {
+            return 'https://www.openstreetmap.org/?mlat=' + latitude + '&mlon=' + longitude + '#map=6/' + latitude + '/' + longitude;
+        }
+
+        function formatarCoordenadasAis(coordenadas) {
+            return coordenadas?.map(valor => valor.toLocaleString('pt-BR', { maximumFractionDigits: 8 })).join(' / ') || '-';
+        }
+
+        function urlFontePosicaoAis(valor) {
+            try {
+                var url = new URL(valor);
+                if (url.protocol === 'https:' && !url.username && !url.password) return url.href;
+            } catch (_erro) {
+                // Uma fonte sem URL continua identificada pelo nome.
+            }
+            return '';
+        }
+
+        function montarMapaAisHtml(estimativa, rota, temPosicao) {
+            const acoesEstimativa = estimativa
+                ? '<div class="posicao-api-mapa-acoes" data-mapa-acoes-estimativa hidden>' +
+                    '<button type="button" class="btn-embarque-rastrear" data-mapa-area-estimada>Ver área estimada</button>' +
+                    '<button type="button" class="btn-embarque-rastrear" data-mapa-duas-posicoes>Ver as duas posições</button>' +
+                  '</div>'
+                : '';
+            const acoesRota = rota
+                ? '<div class="posicao-api-mapa-acoes" data-mapa-acoes-rota hidden>' +
+                    '<button type="button" class="btn-embarque-rastrear" data-mapa-enquadrar-rota>Ver rota completa</button>' +
+                    (temPosicao && !estimativa ?
+                        '<button type="button" class="btn-embarque-rastrear" data-mapa-voltar-posicao>Voltar à posição AIS</button>' : '') +
+                  '</div>'
+                : '';
+            return '<div class="posicao-api-mapa-embutido posicao-api-mapa-interativo" data-mapa-ais>Carregando mapa…</div>' +
+                '<div class="posicao-api-mapa-embutido posicao-api-globo" data-mapa-globo hidden></div>' +
+                '<div class="posicao-api-mapa-acoes posicao-api-mapa-camadas" data-mapa-acoes-camadas hidden>' +
+                    '<button type="button" class="btn-embarque-rastrear" data-mapa-satelite aria-pressed="false" title="Alternar entre satélite e mapa de ruas">Satélite</button>' +
+                    '<button type="button" class="btn-embarque-rastrear" data-exibir-globo aria-pressed="false">Globo 3D</button>' +
+                    '<span data-mapa-satelite-status role="status"></span><span data-mapa-globo-status role="status"></span>' +
+                '</div>' + acoesEstimativa + acoesRota + '<p class="posicao-api-legenda" data-mapa-legenda hidden></p>';
+        }
+
+        function montarResumoRotaAisHtml(rota, exibirPortos = true) {
+            if (!rota) return '';
+            const origem = rota.origem.nome || 'Origem';
+            const destino = rota.destino.nome || 'Destino';
+            return '<div class="posicao-api-rota-estimada">' +
+                '<span class="posicao-api-titulo">Rota marítima estimada</span>' +
+                (exibirPortos ? '<p>' + escaparHtml(origem) + ' → ' + escaparHtml(destino) + '</p>' : '') +
+                (rota.ancoradaEmAis ? '<p class="posicao-api-fonte">Traçado passa pelos sinais AIS deste embarque.</p>' : '') +
+                (rota.fonte ? '<span class="posicao-api-fonte">Fonte: ' + escaparHtml(rota.fonte) + '</span>' : '') +
+                '</div>';
+        }
+
+        function normalizarHorarioArmadora(valor) {
+            const texto = textoRastreamentoEmbarque(valor);
+            const partes = /^(20\d{2})[-/](\d{2})[-/](\d{2})(?:[ T](\d{2}):(\d{2})(?::\d{2})?(?:\s+([A-Z]{2,5}))?)?$/.exec(texto);
+            if (!partes) return null;
+            const [, ano, mes, dia, hora, minuto, fuso = ''] = partes;
+            const data = new Date(Date.UTC(+ano, +mes - 1, +dia, +(hora || 0), +(minuto || 0)));
+            if (data.toISOString().slice(0, 10) !== [ano, mes, dia].join('-') ||
+                (hora && data.toISOString().slice(11, 16) !== hora + ':' + minuto)) return null;
+            const exibicao = [dia, mes, ano].join('/') + (hora ? ' às ' + hora + ':' + minuto : '') + (fuso ? ' ' + fuso : '');
+            return { inicioDia: Date.UTC(+ano, +mes - 1, +dia), instante: data.getTime(), temHora: !!hora, fuso, exibicao };
+        }
+
+        function diferencaPrevisaoArmadora(previsao, anterior) {
+            const atual = normalizarHorarioArmadora(previsao);
+            const antiga = normalizarHorarioArmadora(anterior);
+            if (!atual || !antiga) return null;
+            if (atual.fuso && antiga.fuso && atual.fuso !== antiga.fuso) return null;
+            if (atual.temHora && antiga.temHora && atual.fuso === antiga.fuso) return atual.instante - antiga.instante;
+            return atual.inicioDia - antiga.inicioDia;
+        }
+
+        function guardarUltimaPrevisaoArmadora(anterior, atual) {
+            if (!anterior || Date.parse(anterior.atualizadaEm) > Date.parse(atual.atualizadaEm)) return anterior || atual;
+            const diferenca = diferencaPrevisaoArmadora(atual.chegada, anterior.chegada);
+            const temMudanca = diferenca != null && diferenca !== 0;
+            return {
+                ...atual,
+                anterior: temMudanca ? anterior.chegada : anterior.anterior,
+                mudouNestaConsulta: temMudanca,
+                comparada: diferenca != null
+            };
+        }
+
+        function descreverMudancaPrevisaoArmadora(previsao, dataDoJk) {
+            if (!previsao.anterior && previsao.comparada) return 'Sem mudança desde a consulta anterior';
+            const anterior = previsao.anterior || dataDoJk;
+            const diferenca = diferencaPrevisaoArmadora(previsao.chegada, anterior);
+            if (diferenca == null) return 'Sem previsão anterior para comparar';
+            if (!diferenca) return previsao.anterior ? 'Sem mudança verificável' : 'Mesma data da previsão cadastrada';
+            const minutos = Math.abs(diferenca) / 60000;
+            const dias = Math.floor(minutos / 1440);
+            const horas = Math.floor((minutos % 1440) / 60);
+            const restantes = minutos % 60;
+            const partes = [
+                dias ? dias + (dias === 1 ? ' dia' : ' dias') : '',
+                horas ? horas + (horas === 1 ? ' hora' : ' horas') : '',
+                restantes ? restantes + ' min' : ''
+            ].filter(Boolean);
+            const historico = previsao.anterior && !previsao.mudouNestaConsulta ? 'Última mudança registrada · ' : '';
+            return historico + (diferenca > 0 ? 'Adiou ' : 'Adiantou ') + partes.join(' e ') +
+                (previsao.anterior ? ' · anterior ' : ' · previsão cadastrada em ') + normalizarHorarioArmadora(anterior).exibicao;
+        }
+
+        function armadorProgramacaoMapaAis(embarque, payload) {
+            const armador = identificarArmadorEmbarque(embarque);
+            const navio = textoRastreamentoEmbarque(payload?.navio?.nome || embarque.nome_navio);
+            return armador || (/^YM\s+[A-Z0-9]/i.test(navio) ? PORTAIS_RASTREAMENTO_CARGA['yang-ming'] : null);
+        }
+
+        function dadosConsultaProgramacao(embarque, payload) {
+            const codigo = armadorProgramacaoMapaAis(embarque, payload)?.codigo;
+            if (codigo === 'cosco' && typeof window.electronAPI?.trackCoscoShipment === 'function') {
+                const ref = obterReferenciaRastreamentoEmbarque(embarque);
+                if (ref) return { codigo, parametros: { type: ref.tipo, reference: ref.valor } };
+            }
+            if (codigo !== 'yang-ming') return null;
+            const imo = imoValidoParaFoto(payload?.navio?.imo) || imoValidoParaFoto(embarque.numero_imo);
+            const navio = textoRastreamentoEmbarque(payload?.navio?.nome || embarque.nome_navio);
+            if (!imo && !navio) return null;
+            const campos = { imo, navio, viagem: embarque.numero_viagem, origem: embarque.porto_origem, destino: embarque.porto_destino };
+            const parametros = Object.fromEntries(Object.entries(campos)
+                .map(([chave, valor]) => [chave, textoRastreamentoEmbarque(valor).slice(0, 100)])
+                .filter(([, valor]) => valor));
+            return { codigo, parametros };
+        }
+
+        async function consultarProgramacaoArmadora(consulta, headers) {
+            try {
+                if (consulta.codigo === 'cosco') {
+                    const retorno = await window.electronAPI.trackCoscoShipment(consulta.parametros);
+                    const chegada = textoRastreamentoEmbarque(retorno?.tracking?.eta);
+                    const porto = textoRastreamentoEmbarque(retorno?.tracking?.destination);
+                    if (!retorno?.success || !normalizarHorarioArmadora(chegada) || !porto) return null;
+                    return {
+                        fonte: 'COSCO Shipping · rastreamento da carga',
+                        atualizada_em: retorno.retrievedAt,
+                        previsao: { porto, chegada, tipo: 'eta' }
+                    };
+                }
+                const resposta = await fetch('/api/importacoes/rastreamento/programacao-yang-ming?' + new URLSearchParams(consulta.parametros), {
+                    method: 'GET', headers, signal: AbortSignal.timeout(8000)
+                });
+                return resposta.ok ? (await resposta.json())?.programacao || null : null;
+            } catch (_) {
+                return null;
+            }
+        }
+
+        async function chaveHistoricoProgramacao(embarque, consulta) {
+            const id = textoRastreamentoEmbarque(embarque.id);
+            if (!id || !window.crypto?.subtle) return '';
+            const referencia = consulta.codigo === 'cosco'
+                ? [consulta.parametros.type, consulta.parametros.reference]
+                : [consulta.parametros.imo || consulta.parametros.navio, embarque.porto_origem];
+            const vinculo = [...referencia, embarque.numero_viagem, embarque.porto_destino]
+                .map(normalizarRastreamentoEmbarque);
+            const dados = JSON.stringify([id, consulta.codigo, vinculo]);
+            const resumo = await window.crypto.subtle.digest('SHA-256', new TextEncoder().encode(dados));
+            return 'importacoes:programacao-armadora:v1:' + [...new Uint8Array(resumo)]
+                .map(byte => byte.toString(16).padStart(2, '0')).join('');
+        }
+
+        function incorporarProgramacaoArmadora(anterior, atual) {
+            if (anterior && Date.parse(anterior.atualizada_em) > Date.parse(atual.atualizada_em)) return anterior;
+            const previsao = atual.previsao;
+            if (!previsao || !normalizarHorarioArmadora(previsao.chegada)) return atual;
+            const antigo = anterior?.previsao;
+            const mesmoPorto = antigo && normalizarRastreamentoEmbarque(antigo.codigo || antigo.porto) ===
+                normalizarRastreamentoEmbarque(previsao.codigo || previsao.porto);
+            return { ...atual, previsao: guardarUltimaPrevisaoArmadora(
+                mesmoPorto && antigo.tipo === previsao.tipo ? antigo : null,
+                { ...previsao, atualizadaEm: atual.atualizada_em }
+            ) };
+        }
+
+        async function mostrarProgramacaoMapaAis(painel, embarque, payload, headers, consultaAtiva) {
+            const elemento = painel.querySelector('[data-programacao-ais]');
+            if (!elemento) return;
+            const comparacao = payload?.comparacao_destino;
+            const armador = armadorProgramacaoMapaAis(embarque, payload);
+            const consulta = dadosConsultaProgramacao(embarque, payload);
+            const persistencia = window.JKCachePersistente;
+            const contexto = persistencia?.contexto();
+            const vigente = () => consultaAtiva() && (!contexto || persistencia.dadosVigentes(contexto, ['importacoes']));
+            elemento.innerHTML = montarProgramacaoMapaAis(embarque, comparacao, null, !!consulta, armador);
+            if (!consulta) return;
+            const [atual, chave] = await Promise.all([
+                consultarProgramacaoArmadora(consulta, headers),
+                contexto ? chaveHistoricoProgramacao(embarque, consulta).catch(() => '') : ''
+            ]);
+            if (!vigente()) return;
+            let resultado = atual;
+            if (chave) {
+                const opcoes = { contexto, tags: ['importacoes'], permitirDesatualizado: true };
+                if (atual?.previsao?.porto && normalizarHorarioArmadora(atual.previsao.chegada) &&
+                    Number.isFinite(Date.parse(atual.atualizada_em))) {
+                    await persistencia.atualizar(chave, anterior => {
+                        resultado = incorporarProgramacaoArmadora(anterior, atual);
+                        return resultado;
+                    }, opcoes);
+                } else if (!atual) {
+                    const salvo = (await persistencia.ler(chave, opcoes))?.dados;
+                    if (salvo) resultado = { ...salvo, proxima_escala: null, emCache: true };
+                }
+            }
+            if (vigente()) elemento.innerHTML = montarProgramacaoMapaAis(embarque, comparacao, resultado, false, armador);
+        }
+
+        function montarProgramacaoMapaAis(embarque, comparacao, programacao, consultando, armador) {
+            const portal = armador?.codigo === 'yang-ming'
+                ? (urlFontePosicaoAis(programacao?.url) || 'https://www.yangming.com/en/ebusiness/schedule/vessel_schedule')
+                : criarUrlRastreamentoCarga(embarque, armador?.codigo);
+            const proxima = programacao?.proxima_escala;
+            const previsao = programacao?.previsao;
+            const destinoAis = textoRastreamentoEmbarque(comparacao?.porto_ais?.nome);
+            const destinoJk = textoRastreamentoEmbarque(comparacao?.porto_jk?.nome);
+            const chegada = normalizarHorarioArmadora(previsao?.chegada);
+            const chegadaEscala = normalizarHorarioArmadora(proxima?.chegada);
+            const proximidade = proxima?.porto ? proxima.porto + (chegadaEscala ? ' · ' + chegadaEscala.exibicao : '')
+                : destinoAis;
+            const mostrarPrevisao = chegada && previsao?.porto;
+            const dataDoJk = previsao?.codigo && previsao.codigo === comparacao?.porto_jk?.codigo
+                ? dataCivilCadastradaAis(embarque.eta) : '';
+            const detalhePrevisao = previsao?.multiplas_escalas ? ' · primeira escala publicada' : '';
+            const avisoDestino = comparacao?.status === 'portos_distintos' && destinoAis && destinoJk
+                ? '<p class="posicao-api-sinal-antigo">Destino diferente do cadastrado. AIS indica <strong>' +
+                    escaparHtml(destinoAis) + '</strong>. Porto cadastrado <strong>' + escaparHtml(destinoJk) + '</strong>.</p>'
+                : '';
+            const item = (rotulo, valor) => '<div class="posicao-api-item"><span class="posicao-api-label">' +
+                escaparHtml(rotulo) + '</span><span class="posicao-api-valor">' + escaparHtml(valor) + '</span></div>';
+            const fonte = programacao?.fonte
+                ? escaparHtml(programacao.fonte) + (programacao.emCache
+                    ? ' · última consulta em ' + escaparHtml(formatarHorarioConsultaCarga(programacao.atualizada_em)) : '')
+                : '';
+            const itens = (proximidade ? item(proxima?.porto ? 'Próxima escala' : 'Destino indicado no AIS', proximidade) : '') +
+                (mostrarPrevisao ? item('Previsão da armadora', chegada.exibicao + ' · ' + previsao.porto + detalhePrevisao) +
+                    item('Mudança na previsão', descreverMudancaPrevisaoArmadora(previsao, dataDoJk)) : '');
+            const origemInfo = (fonte ? '<span>' + fonte + '</span>' : '') +
+                (portal ? '<a href="' + escaparHtml(portal) +
+                    '" target="_blank" rel="noopener noreferrer">Consultar portal da armadora</a>' : '');
+            const estado = consultando ? 'Consultando a armadora…' : (!mostrarPrevisao ? 'Sem previsão confirmada' : '');
+            return '<div class="posicao-api-programacao-topo"><span class="posicao-api-titulo">Programação do embarque</span>' +
+                    (origemInfo ? '<div class="posicao-api-programacao-fonte posicao-api-fonte">' + origemInfo + '</div>' : '') +
+                '</div>' +
+                (itens ? '<div class="posicao-api-grid">' + itens + '</div>' : '') +
+                (estado ? '<p class="posicao-api-fonte">' + estado + '</p>' : '') + avisoDestino;
+        }
+
+        function montarPosicaoNavioApiHtml(payload, mostrarMapa = false, embarque = {}, rota = null) {
             var navio = (payload && payload.navio) || {};
             var posicao = (payload && payload.posicao) || {};
             var viagem = (payload && payload.viagem) || {};
             var provider = (payload && payload.provider) || {};
-            var latitude = Number(textoRastreamentoEmbarque(posicao.latitude) || NaN);
-            var longitude = Number(textoRastreamentoEmbarque(posicao.longitude) || NaN);
-            var coordenadasValidas = Math.abs(latitude) <= 90 && Math.abs(longitude) <= 180;
-            var mapaUrl = coordenadasValidas
-                ? 'https://www.openstreetmap.org/?mlat=' + encodeURIComponent(latitude) + '&mlon=' + encodeURIComponent(longitude) + '#map=6/' + encodeURIComponent(latitude) + '/' + encodeURIComponent(longitude)
-                : '';
-            var mapaEmbutido = '';
-            if (mostrarMapa && coordenadasValidas) {
-                var areaMapa = [
-                    Math.max(-180, longitude - 1), Math.max(-90, latitude - 1),
-                    Math.min(180, longitude + 1), Math.min(90, latitude + 1)
-                ];
-                var mapaParams = new URLSearchParams({
-                    bbox: areaMapa.join(','),
-                    layer: 'mapnik',
-                    marker: latitude + ',' + longitude
-                });
-                mapaEmbutido = '<iframe class="posicao-api-mapa-embutido" title="Mapa da última posição AIS"'
-                    + ' sandbox="allow-scripts allow-same-origin" referrerpolicy="no-referrer"'
-                    + ' src="' + escaparHtml('https://www.openstreetmap.org/export/embed.html?' + mapaParams) + '"></iframe>';
-            }
+            var coordenadas = coordenadasPosicaoAis(posicao);
+            var mapaUrl = coordenadas ? urlMapaPosicaoAis(coordenadas) : '';
+            var estimativa = mostrarMapa && coordenadas ? obterEstimativaPosicaoAis(payload) : null;
+            var comMapa = mostrarMapa && coordenadas;
             function item(rotulo, valor) {
-                var texto = textoRastreamentoEmbarque(valor) || '-';
+                var texto = textoRastreamentoEmbarque(valor);
+                if (!texto || texto === '-') return '';
                 return '<div class="posicao-api-item"><span class="posicao-api-label">' + escaparHtml(rotulo) + '</span><span class="posicao-api-valor">' + escaparHtml(texto) + '</span></div>';
             }
-            var coordenadas = coordenadasValidas
-                ? latitude.toLocaleString('pt-BR', { maximumFractionDigits: 5 }) + ', ' + longitude.toLocaleString('pt-BR', { maximumFractionDigits: 5 })
-                : '-';
+            var painelEstimativa = '';
+            if (estimativa) {
+                const raioEmKm = estimativa.raio >= 1000;
+                const raio = (raioEmKm ? estimativa.raio / 1000 : estimativa.raio).toLocaleString('pt-BR', { maximumFractionDigits: 3 });
+                painelEstimativa = '<div class="posicao-api-estimativa">' +
+                    '<span class="posicao-api-titulo">Posição estimada</span>' +
+                    '<div class="posicao-api-grid">' +
+                        item('Fonte da estimativa', estimativa.fonte) +
+                        item('Horário da estimativa · Brasília', formatarDataRastreamentoApi(estimativa.hora)) +
+                        item('Coordenadas estimadas', formatarCoordenadasAis(estimativa.coordenadas)) +
+                        item('Raio de incerteza informado', raio + (raioEmKm ? ' km' : ' m')) +
+                    '</div>' +
+                    '<a class="posicao-api-mapa" href="' + urlMapaPosicaoAis(estimativa.coordenadas) +
+                        '" target="_blank" rel="noopener noreferrer">Abrir ponto estimado no mapa</a>' +
+                '</div>';
+            }
             var velocidade = posicao.velocidade_nos == null ? '-' : numero(posicao.velocidade_nos) + ' nós';
             var curso = posicao.curso_graus == null ? '-' : numero(posicao.curso_graus) + '°';
             var identificadores = [
                 textoRastreamentoEmbarque(navio.imo) ? 'IMO ' + textoRastreamentoEmbarque(navio.imo) : '',
                 textoRastreamentoEmbarque(navio.mmsi) ? 'MMSI ' + textoRastreamentoEmbarque(navio.mmsi) : ''
             ].filter(Boolean).join(' | ') || '-';
-            return '<div class="posicao-api-topo">' +
-                    '<span class="posicao-api-titulo">Posição AIS do navio</span>' +
-                    '<span class="posicao-api-fonte">Fonte: ' + escaparHtml(provider.nome || 'API AIS') + (payload && payload.cached ? ' • cache de até 5 min' : '') + '</span>' +
-                '</div>' +
-                '<div class="posicao-api-grid">' +
-                    item('Navio', navio.nome || '-') +
+            var nomeFonte = escaparHtml(provider.nome || 'API AIS');
+            var urlFonte = urlFontePosicaoAis(provider.url);
+            var fonte = urlFonte
+                ? '<a href="' + escaparHtml(urlFonte) + '" target="_blank" rel="noopener noreferrer">' + nomeFonte + '</a>'
+                : nomeFonte;
+            var nomeNavio = textoRastreamentoEmbarque(navio.nome) || textoRastreamentoEmbarque(embarque.nome_navio) || 'Posição AIS do navio';
+            var rotaCadastrada = [embarque.porto_origem, embarque.porto_destino].map(textoRastreamentoEmbarque).filter(Boolean).join(' → ');
+            var horarioSinal = formatarDataRastreamentoApi(posicao.atualizada_em_utc);
+            var fontesGratuitas = mostrarMapa && Array.isArray(payload?.fontes_gratuitas) ? payload.fontes_gratuitas : [];
+            var fontesConsultadas = fontesGratuitas.map(registro => {
+                const nome = textoRastreamentoEmbarque(registro?.nome);
+                if (!nome) return '';
+                const hora = registro.atualizada_em_utc;
+                const sinal = Number.isFinite(Date.parse(hora))
+                    ? formatarDataRastreamentoApi(hora) + ' · Brasília'
+                    : 'Sem sinal verificável';
+                return '<li><strong>' + escaparHtml(nome) + '</strong> — ' + escaparHtml(sinal) + '</li>';
+            }).join('');
+            var painelFontes = fontesConsultadas ?
+                '<details class="posicao-api-fontes-consultadas"><summary>Fontes gratuitas consultadas</summary><ul>' +
+                    fontesConsultadas + '</ul></details>' : '';
+            var avisoSinal = '';
+            if (mostrarMapa && Date.now() - Date.parse(posicao.atualizada_em_utc) > 86400000) {
+                var mmsi = textoRastreamentoEmbarque(navio.mmsi || embarque.numero_mmsi);
+                var imo = imoValidoParaFoto(navio.imo) || imoValidoParaFoto(embarque.numero_imo);
+                var consultaPublica = /^\d{9}$/.test(mmsi) ? 'https://wingo-marine.com/ship/' + mmsi
+                    : (imo ? 'https://www.vesselfinder.com/?imo=' + imo : '');
+                avisoSinal = '<p class="posicao-api-sinal-antigo">O último sinal confirmado tem mais de 24 h.' +
+                    (consultaPublica ? ' <a href="' + consultaPublica + '" target="_blank" rel="noopener noreferrer">Consultar mapa público</a>' : '') +
+                    '</p>';
+            }
+            var itensTecnicos =
                     item('IMO / MMSI', identificadores) +
-                    item('Coordenadas', coordenadas) +
-                    item('Última posição', formatarDataRastreamentoApi(posicao.atualizada_em_utc)) +
+                    item('Coordenadas', formatarCoordenadasAis(coordenadas)) +
                     item('Velocidade', velocidade) +
                     item('Curso', curso) +
-                    item('Situação', posicao.status_navegacao || '-') +
-                    item('Destino AIS', viagem.destino || '-') +
-                    item('ETA AIS', formatarDataRastreamentoApi(viagem.eta_utc)) +
-                '</div>' +
-                mapaEmbutido +
-                (mapaUrl ? '<a class="posicao-api-mapa" href="' + mapaUrl + '" target="_blank" rel="noopener noreferrer">Abrir coordenadas no mapa</a>' : '');
+                    item('Situação', posicao.status_navegacao) +
+                    item('Destino AIS', viagem.destino) +
+                    item('ETA AIS', formatarDataRastreamentoApi(viagem.eta_utc));
+            var gradeTecnica = itensTecnicos ? '<div class="posicao-api-grid">' + itensTecnicos + '</div>' : '';
+            var detalhesTecnicos = mostrarMapa && gradeTecnica
+                ? '<details><summary>Detalhes técnicos do AIS</summary>' + gradeTecnica + '</details>' : gradeTecnica;
+            return '<header class="posicao-api-topo">' +
+                    '<div class="posicao-api-identificacao"><h3 class="posicao-api-navio">' + escaparHtml(nomeNavio) + '</h3>' +
+                        (mostrarMapa && rotaCadastrada ? '<p class="posicao-api-rota-cadastrada">' +
+                            escaparHtml(rotaCadastrada) + '</p>' : '') +
+                    '</div>' +
+                    '<div class="posicao-api-sinal"><span class="posicao-api-label">' +
+                            (mostrarMapa ? 'Última posição AIS confirmada' : 'Última posição AIS') + '</span>' +
+                        (horarioSinal !== '-' ? '<strong>' + escaparHtml(horarioSinal) + ' · Brasília</strong>' : '') +
+                        '<span class="posicao-api-fonte">Fonte: ' + fonte + (payload?.cached ? ' · consulta em cache' : '') + '</span>' +
+                    '</div>' +
+                '</header>' +
+                (comMapa ? '<section class="posicao-api-programacao" data-programacao-ais aria-live="polite"></section>' : '') +
+                avisoSinal +
+                painelEstimativa +
+                (mostrarMapa && (detalhesTecnicos || painelFontes)
+                    ? '<div class="posicao-api-detalhes">' + detalhesTecnicos + painelFontes + '</div>' : detalhesTecnicos) +
+                (comMapa ? montarResumoRotaAisHtml(rota, !rotaCadastrada) + montarMapaAisHtml(estimativa, rota, true) : '') +
+                (mapaUrl ? '<a class="posicao-api-mapa" href="' + mapaUrl + '" target="_blank" rel="noopener noreferrer">' +
+                    (estimativa ? 'Abrir posição confirmada no mapa' : 'Abrir coordenadas no mapa') + '</a>' : '');
+        }
+
+        var mapaAisAtivo = null;
+        var consultaLeafletAis = null;
+
+        function fecharMapaAis() {
+            mapaAisAtivo?.remove();
+            mapaAisAtivo = null;
+        }
+
+        function carregarLeafletAis() {
+            if (consultaLeafletAis) return consultaLeafletAis;
+            consultaLeafletAis = new Promise(resolve => {
+                const base = 'https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/';
+                const estilo = document.createElement('link');
+                estilo.rel = 'stylesheet';
+                estilo.href = base + 'leaflet.css';
+                estilo.integrity = 'sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=';
+                const script = document.createElement('script');
+                script.src = base + 'leaflet.js';
+                script.integrity = 'sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=';
+                const limite = setTimeout(() => concluir(null), 4000);
+                let carregados = 0;
+                let concluida = false;
+                function concluir(biblioteca) {
+                    if (concluida) return;
+                    concluida = true;
+                    clearTimeout(limite);
+                    if (!biblioteca) {
+                        estilo.remove();
+                        script.remove();
+                    }
+                    resolve(biblioteca);
+                }
+                for (const recurso of [estilo, script]) {
+                    recurso.crossOrigin = 'anonymous';
+                    recurso.onerror = () => concluir(null);
+                    recurso.onload = () => {
+                        if (++carregados === 2) concluir(window.L?.version === '1.9.4' ? window.L : null);
+                    };
+                }
+                document.head.append(estilo, script);
+            }).then(biblioteca => {
+                if (!biblioteca) consultaLeafletAis = null;
+                return biblioteca;
+            });
+            return consultaLeafletAis;
+        }
+
+        function trilhaConfirmadaAis(payload, coordenadas, embarque) {
+            const pontos = historicoAisDaViagem(payload, dataCivilCadastradaAis(embarque?.etd));
+            const trilha = [coordenadas];
+            // Ao cruzar o antimeridiano, mantém a linha no mesmo lado do mapa que o marcador.
+            let proximaLongitude = coordenadas[1];
+            for (let indice = pontos.length - 1; indice >= 0; indice--) {
+                const [latitude, longitude] = pontos[indice].coordenadas;
+                proximaLongitude = longitudeProximaAis(longitude, proximaLongitude);
+                trilha.unshift([latitude, proximaLongitude]);
+            }
+            return trilha;
+        }
+
+        function longitudeProximaAis(longitude, referencia) {
+            return longitude + 360 * Math.round((referencia - longitude) / 360);
+        }
+
+        function mostrarMapaAisAlternativo(painel, elemento, coordenadas) {
+            const legenda = painel.querySelector('[data-mapa-legenda]');
+            const acoes = painel.querySelector('[data-mapa-acoes-estimativa]');
+            const acoesRota = painel.querySelector('[data-mapa-acoes-rota]');
+            if (legenda) legenda.hidden = true;
+            if (acoes) acoes.hidden = true;
+            if (acoesRota) acoesRota.hidden = true;
+            if (!coordenadas) {
+                elemento.textContent = 'O mapa da rota não pôde ser carregado.';
+                return;
+            }
+            const [latitude, longitude] = coordenadas;
+            const area = [longitude - 1, Math.max(-90, latitude - 1), longitude + 1, Math.min(90, latitude + 1)];
+            const parametros = new URLSearchParams({ bbox: area.join(','), layer: 'mapnik', marker: latitude + ',' + longitude });
+            const iframe = document.createElement('iframe');
+            iframe.className = 'posicao-api-mapa-embutido';
+            iframe.title = 'Mapa da última posição AIS';
+            iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin');
+            iframe.referrerPolicy = 'no-referrer';
+            iframe.src = 'https://www.openstreetmap.org/export/embed.html?' + parametros;
+            elemento.replaceWith(iframe);
+        }
+
+        function enquadrarTrilhaAis(mapa, coordenadas, trilha) {
+            const tamanho = mapa.getSize();
+            const centro = mapa.project(coordenadas, 0);
+            const alcance = trilha.reduce((maior, ponto) => {
+                const projetado = mapa.project(ponto, 0);
+                return Math.max(maior,
+                    Math.abs(projetado.x - centro.x) / Math.max(1, tamanho.x / 2 - 30),
+                    Math.abs(projetado.y - centro.y) / Math.max(1, tamanho.y / 2 - 30));
+            }, 0);
+            mapa.setView(coordenadas, Math.max(2, Math.min(6, Math.floor(Math.log2(1 / alcance)))), { animate: false });
+        }
+
+        function rotuloPosicaoMapaAis(nomeNavio, tipo, horario) {
+            const rotulo = document.createElement('span');
+            const instante = Date.parse(horario);
+            let idade = '';
+            if (Number.isFinite(instante)) {
+                const minutos = Math.max(0, Math.floor((Date.now() - instante) / 60000));
+                idade = minutos ? new Intl.RelativeTimeFormat('pt-BR').format(-minutos, 'minute') : 'há menos de 1 minuto';
+            }
+            rotulo.className = 'posicao-api-rotulo-mapa';
+            rotulo.textContent = [nomeNavio || 'Navio', idade].filter(Boolean).join('\n');
+            rotulo.setAttribute('aria-label', [nomeNavio || 'Navio', tipo, idade].filter(Boolean).join(', '));
+            return rotulo;
+        }
+
+        function adicionarEstimativaMapaAis(leaflet, mapa, painel, coordenadas, estimativa, nomeNavio) {
+            const pontoEstimado = estimativa.coordenadas;
+            const enquadrarPontos = () => mapa.fitBounds([coordenadas, pontoEstimado], {
+                padding: [Math.min(130, mapa.getSize().x / 3), 56], maxZoom: 13, animate: false
+            });
+
+            const area = leaflet.circle(pontoEstimado, {
+                radius: estimativa.raio, color: '#f7ab41', dashArray: '6 4',
+                fillColor: '#f7ab41', fillOpacity: 0.26, interactive: false
+            }).addTo(mapa);
+            leaflet.circleMarker(pontoEstimado, { radius: 12, color: '#f7ab41', weight: 3, fill: false })
+                .addTo(mapa).bindTooltip(rotuloPosicaoMapaAis(nomeNavio, 'Posição estimada', estimativa.hora),
+                    { permanent: true, direction: 'bottom', offset: [0, 12] });
+
+            const acoes = painel.querySelector('[data-mapa-acoes-estimativa]');
+            acoes.querySelector('[data-mapa-area-estimada]').addEventListener('click', () =>
+                mapa.fitBounds(area.getBounds(), { padding: [30, 30], maxZoom: 19, animate: false }));
+            acoes.querySelector('[data-mapa-duas-posicoes]').addEventListener('click', enquadrarPontos);
+            acoes.hidden = false;
+            return enquadrarPontos;
+        }
+
+        const estilosTrechosMapaAis = {
+            percorrido: { cor: '#37dec5', texto: 'Percorrido (estimado)' },
+            restante: { cor: '#e2a7ff', tracos: '6 5', texto: 'Restante (estimado)' },
+            indefinido: { cor: '#e2a7ff', tracos: '6 5', texto: 'Rota estimada entre os portos' },
+            trilhaAis: { cor: '#79bfff', tracos: '1 5', texto: 'Sinais AIS registrados' }
+        };
+
+        function indiceDivisaoRotaAis(rota, posicaoRecente) {
+            const indice = rota?.indiceUltimaPosicao;
+            if (!rota?.ancoradaEmAis || !posicaoRecente || !Number.isInteger(indice)) return null;
+            const ponto = rota.pontos[indice];
+            if (!ponto || !ponto.every((valor, eixo) => Math.abs(valor - posicaoRecente[eixo]) < 1e-8)) return null;
+            return indice;
+        }
+
+        function trechosRotaAis(pontos, indice) {
+            if (indice === null) return [{ pontos, tipo: 'indefinido' }];
+            const trechos = [
+                { pontos: pontos.slice(0, indice + 1), tipo: 'percorrido' },
+                { pontos: pontos.slice(indice), tipo: 'restante' }
+            ];
+            return trechos.filter(trecho => trecho.pontos.length > 1);
+        }
+
+        function desenharTrechoMapaAis(leaflet, mapa, trecho) {
+            const estilo = estilosTrechosMapaAis[trecho.tipo];
+            return leaflet.polyline(trecho.pontos, {
+                color: estilo.cor, dashArray: estilo.tracos,
+                weight: trecho.tipo === 'trilhaAis' ? 3 : 4, interactive: false,
+                className: 'posicao-api-trecho trecho-' + trecho.tipo
+            }).addTo(mapa);
+        }
+
+        function montarLegendaMapaAis(trechos, estimativa) {
+            const linhas = trechos.map(({ tipo }) => '<span class="legenda-' + tipo + '">' +
+                estilosTrechosMapaAis[tipo].texto + '</span>').join('');
+            return linhas + (estimativa
+                ? '<span class="legenda-ponto">AIS confirmado</span>' +
+                    '<span class="legenda-ponto legenda-ponto-estimado">Posição estimada</span>'
+                : '');
+        }
+
+        function adicionarRotaMapaAis(leaflet, mapa, painel, coordenadas, estimativa, trilha, rota, indice) {
+            let referencia = rota.pontos[0][1];
+            const pontos = rota.pontos.map(([latitude, longitude]) => {
+                referencia = longitudeProximaAis(longitude, referencia);
+                return [latitude, referencia];
+            });
+            const maisRecente = estimativa?.coordenadas || coordenadas;
+            if (maisRecente) {
+                const pontoProximo = indice !== null ? pontos[indice] : pontos.reduce((atual, ponto) =>
+                    mapa.distance(ponto, maisRecente) < mapa.distance(atual, maisRecente) ? ponto : atual);
+                const deslocamento = longitudeProximaAis(pontoProximo[1], maisRecente[1]) - pontoProximo[1];
+                for (const ponto of pontos) ponto[1] += deslocamento;
+            }
+            function mostrarPorto(porto, rotulo, longitudeReferencia) {
+                const [latitude, longitude] = porto.coordenadas;
+                const ponto = [latitude, longitudeProximaAis(longitude, longitudeReferencia)];
+                const nome = document.createElement('span');
+                nome.textContent = porto.nome ? rotulo + ' · ' + porto.nome : rotulo;
+                leaflet.circleMarker(ponto, { radius: 6, color: '#7b45a8', weight: 3, fillColor: '#fff', fillOpacity: 1 })
+                    .addTo(mapa).bindTooltip(nome, { permanent: true, direction: 'top' });
+                return ponto;
+            }
+            const limites = leaflet.latLngBounds(pontos);
+            if (coordenadas) limites.extend(coordenadas);
+            if (estimativa) limites.extend(estimativa.coordenadas);
+            const origem = mostrarPorto(rota.origem, 'Origem', pontos[0][1]);
+            const destino = mostrarPorto(rota.destino, 'Destino', pontos.at(-1)[1]);
+            limites.extend(origem).extend(destino);
+            const enquadrarRota = () => mapa.fitBounds(limites, {
+                padding: [Math.min(120, mapa.getSize().x / 4), 50], maxZoom: 11, animate: false
+            });
+            enquadrarRota();
+            for (const trecho of trechosRotaAis(pontos, indice)) desenharTrechoMapaAis(leaflet, mapa, trecho);
+            const acoes = painel.querySelector('[data-mapa-acoes-rota]');
+            acoes.querySelector('[data-mapa-enquadrar-rota]').addEventListener('click', enquadrarRota);
+            acoes.querySelector('[data-mapa-voltar-posicao]')?.addEventListener('click', () =>
+                enquadrarTrilhaAis(mapa, coordenadas, trilha));
+            acoes.hidden = false;
+        }
+
+        const imagensSateliteAis = {
+            url: 'https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless_3857/default/g/{z}/{y}/{x}.jpg',
+            pagina: 'https://cloudless.eox.at/',
+            credito: 'by EOX IT Services GmbH (Contains modified Copernicus Sentinel data 2016 & 2017)',
+            licenca: 'https://creativecommons.org/licenses/by/4.0/'
+        };
+        let consultaGloboAis;
+
+        function carregarGloboAis() {
+            if (window.JKGloboAis) return Promise.resolve(window.JKGloboAis);
+            if (consultaGloboAis) return consultaGloboAis;
+            consultaGloboAis = new Promise(resolve => {
+                const script = document.createElement('script');
+                const espera = setTimeout(() => finalizar(null), 6000);
+                function finalizar(modulo) {
+                    clearTimeout(espera);
+                    script.onload = script.onerror = null;
+                    if (!modulo) {
+                        script.remove();
+                        consultaGloboAis = null;
+                    }
+                    resolve(modulo);
+                }
+                script.onload = () => finalizar(window.JKGloboAis);
+                script.onerror = () => finalizar(null);
+                script.src = '/importacoes-globo-ais.js?v=20261204';
+                document.head.append(script);
+            });
+            return consultaGloboAis;
+        }
+
+        function configurarGloboMapaAis(painel, mapa, plano, dados) {
+            const botao = painel.querySelector('[data-exibir-globo]');
+            if (!botao) return;
+            const elemento = painel.querySelector('[data-mapa-globo]');
+            const status = painel.querySelector('[data-mapa-globo-status]');
+            const controlesPlano = [...painel.querySelectorAll(
+                '[data-mapa-satelite], [data-mapa-satelite-status], [data-mapa-acoes-rota], [data-mapa-acoes-estimativa]'
+            )];
+            let globo;
+            let enquadramentoPlano;
+            let encerrado = false;
+
+            function voltarAoMapaBidimensional() {
+                globo?.destruir();
+                globo = null;
+                elemento.hidden = true;
+                plano.hidden = false;
+                for (const controle of controlesPlano) controle.hidden = false;
+                botao.textContent = 'Globo 3D';
+                botao.setAttribute('aria-pressed', 'false');
+                status.textContent = '';
+                mapa.invalidateSize({ pan: false });
+                mapa.setView(enquadramentoPlano.centro, enquadramentoPlano.zoom, { animate: false, reset: true });
+            }
+
+            botao.addEventListener('click', async () => {
+                if (globo) {
+                    voltarAoMapaBidimensional();
+                    return;
+                }
+                botao.disabled = true;
+                status.textContent = 'Carregando globo 3D…';
+                const modulo = await carregarGloboAis();
+                if (encerrado || !elemento.isConnected) return;
+                if (modulo) {
+                    elemento.hidden = false;
+                    try {
+                        globo = modulo.criar(elemento, dados);
+                    } catch (_) {
+                        elemento.replaceChildren();
+                    }
+                }
+                botao.disabled = false;
+                if (!globo) {
+                    elemento.hidden = true;
+                    status.textContent = 'Globo 3D indisponível. Mapa exibido.';
+                    return;
+                }
+                enquadramentoPlano = { centro: mapa.getCenter(), zoom: mapa.getZoom() };
+                plano.hidden = true;
+                for (const controle of controlesPlano) controle.hidden = true;
+                botao.textContent = 'Voltar ao mapa 2D';
+                botao.setAttribute('aria-pressed', 'true');
+                status.textContent = '';
+                elemento.querySelector('canvas')?.focus({ preventScroll: true });
+            });
+            mapa.once('unload', () => {
+                encerrado = true;
+                globo?.destruir();
+                globo = null;
+            });
+        }
+
+        function configurarSateliteMapaAis(leaflet, mapa, painel, mapaPadrao) {
+            const controle = painel.querySelector('[data-mapa-acoes-camadas]');
+            if (!controle) {
+                mapaPadrao.addTo(mapa);
+                return;
+            }
+            const botao = controle.querySelector('[data-mapa-satelite]');
+            const status = controle.querySelector('[data-mapa-satelite-status]');
+
+            // A camada 2016 permite uso comercial sob CC BY 4.0.
+            const satelite = leaflet.tileLayer(imagensSateliteAis.url, {
+                maxNativeZoom: 14, maxZoom: 19, opacity: 0,
+                attribution: '<a href="' + imagensSateliteAis.pagina + '">EOxCloudless</a> ' +
+                    escaparHtml(imagensSateliteAis.credito) + ' · <a href="' + imagensSateliteAis.licenca + '">CC BY 4.0</a>'
+            });
+            let limite;
+            let carregouImagem = false;
+
+            function voltarAoMapa(mensagem = '') {
+                clearTimeout(limite);
+                if (!mapa.hasLayer(mapaPadrao)) mapaPadrao.addTo(mapa);
+                satelite.remove();
+                botao.disabled = false;
+                botao.setAttribute('aria-pressed', 'false');
+                status.textContent = mensagem;
+            }
+
+            function informarFalha() {
+                if (mapa.hasLayer(satelite)) {
+                    voltarAoMapa('Imagens de satélite indisponíveis. Mapa padrão exibido.');
+                }
+            }
+
+            satelite.on('loading', () => { carregouImagem = false; });
+            satelite.on('tileload', () => {
+                carregouImagem = true;
+                if (!botao.disabled || !mapa.hasLayer(satelite)) return;
+                clearTimeout(limite);
+                satelite.setOpacity(1);
+                mapaPadrao.remove();
+                botao.disabled = false;
+                botao.setAttribute('aria-pressed', 'true');
+                status.textContent = 'Imagens Sentinel-2 de 2016 e 2017.';
+            });
+            satelite.on('load', () => {
+                // O Leaflet ainda usa a camada depois de disparar este evento.
+                if (!carregouImagem) queueMicrotask(() => {
+                    if (!carregouImagem) informarFalha();
+                });
+            });
+
+            function ativarSatelite() {
+                carregouImagem = false;
+                botao.disabled = true;
+                status.textContent = 'Carregando imagens de satélite…';
+                limite = setTimeout(informarFalha, 6000);
+                satelite.setOpacity(mapa.hasLayer(mapaPadrao) ? 0 : 1).addTo(mapa);
+            }
+
+            botao.addEventListener('click', () => {
+                if (mapa.hasLayer(satelite)) voltarAoMapa();
+                else ativarSatelite();
+            });
+            mapa.once('unload', () => {
+                clearTimeout(limite);
+                controle.hidden = true;
+            });
+            controle.hidden = false;
+            ativarSatelite();
+        }
+
+        async function mostrarMapaAis(painel, payload, consultaAtiva, rota = null, embarque = {}) {
+            const elemento = painel.querySelector('[data-mapa-ais]');
+            const coordenadas = coordenadasPosicaoAis(payload?.posicao);
+            if (!elemento || (!coordenadas && !rota)) return;
+            let mapa;
+            try {
+                const leaflet = await carregarLeafletAis();
+                if (!consultaAtiva() || !elemento.isConnected) return;
+                if (!leaflet) {
+                    mostrarMapaAisAlternativo(painel, elemento, coordenadas);
+                    return;
+                }
+
+                elemento.textContent = '';
+                mapa = leaflet.map(elemento, { scrollWheelZoom: false });
+                mapaAisAtivo = mapa;
+                elemento.setAttribute('aria-label', coordenadas ? 'Mapa da última posição AIS' : 'Mapa da rota marítima estimada');
+                const nomeNavio = textoRastreamentoEmbarque(payload?.navio?.nome) || textoRastreamentoEmbarque(embarque.nome_navio);
+                const estimativa = coordenadas && obterEstimativaPosicaoAis(payload);
+                const posicaoRecente = estimativa?.coordenadas || coordenadas;
+                const pontoConfirmado = coordenadas && [
+                    coordenadas[0], longitudeProximaAis(coordenadas[1], posicaoRecente[1])
+                ];
+                const trilha = pontoConfirmado ? trilhaConfirmadaAis(payload, pontoConfirmado, embarque) : [];
+                const indice = indiceDivisaoRotaAis(rota, posicaoRecente);
+                if (rota) adicionarRotaMapaAis(leaflet, mapa, painel, pontoConfirmado, estimativa, trilha, rota, indice);
+                if (estimativa) {
+                    const verPosicoes = adicionarEstimativaMapaAis(leaflet, mapa, painel, pontoConfirmado, estimativa, nomeNavio);
+                    if (!rota) verPosicoes();
+                } else if (!rota && coordenadas) enquadrarTrilhaAis(mapa, coordenadas, trilha);
+                const base = leaflet.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                    maxZoom: 19,
+                    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+                });
+                let carregouBloco = false;
+                base.once('tileload', () => { carregouBloco = true; });
+                base.once('load', () => {
+                    if (carregouBloco) return;
+                    queueMicrotask(() => {
+                        if (consultaAtiva() && elemento.isConnected && mapaAisAtivo === mapa && mapa.hasLayer(base)) {
+                            fecharMapaAis();
+                            mostrarMapaAisAlternativo(painel, elemento, coordenadas);
+                        }
+                    });
+                });
+                const marcadores = [];
+                if (rota) {
+                    marcadores.push(
+                        { ponto: rota.origem.coordenadas, rotulo: 'Origem · ' + rota.origem.nome, tipo: 'porto' },
+                        { ponto: rota.destino.coordenadas, rotulo: 'Destino · ' + rota.destino.nome, tipo: 'porto' }
+                    );
+                }
+                if (estimativa) {
+                    marcadores.push({
+                        ponto: estimativa.coordenadas,
+                        rotulo: rotuloPosicaoMapaAis(nomeNavio, 'Posição estimada', estimativa.hora).textContent,
+                        tipo: 'estimado',
+                        raio: estimativa.raio
+                    });
+                }
+                if (trilha.length > 1) {
+                    desenharTrechoMapaAis(leaflet, mapa, { pontos: trilha, tipo: 'trilhaAis' });
+                    for (const ponto of trilha.slice(0, -1)) {
+                        leaflet.circleMarker(ponto, { radius: 4, color: '#1262a0', weight: 2, fillOpacity: 1, fillColor: '#eaf3ff' }).addTo(mapa);
+                    }
+                }
+                if (coordenadas) {
+                    const rotulo = rotuloPosicaoMapaAis(nomeNavio, 'Sinal AIS confirmado', payload.posicao.atualizada_em_utc);
+                    leaflet.circleMarker(pontoConfirmado, { radius: 8, color: '#fff', weight: 2, fillOpacity: 1, fillColor: '#1262a0' })
+                        .addTo(mapa).bindTooltip(rotulo, { permanent: true, direction: 'top', offset: [0, -8] });
+                    marcadores.push({ ponto: coordenadas, rotulo: rotulo.textContent, tipo: 'confirmado' });
+                }
+                const rotas = rota ? trechosRotaAis(rota.pontos, indice) : [];
+                if (trilha.length > 1) rotas.push({
+                    pontos: trilha.map(([latitude, longitude]) => [latitude, longitudeProximaAis(longitude, 0)]),
+                    tipo: 'trilhaAis'
+                });
+                const legenda = painel.querySelector('[data-mapa-legenda]');
+                legenda.innerHTML = montarLegendaMapaAis(rotas, estimativa);
+                legenda.hidden = !legenda.innerHTML;
+                configurarSateliteMapaAis(leaflet, mapa, painel, base);
+                configurarGloboMapaAis(painel, mapa, elemento, {
+                    centro: estimativa?.coordenadas || coordenadas || rota.destino.coordenadas,
+                    rotas,
+                    marcadores,
+                    tilesUrl: imagensSateliteAis.url,
+                    atribuicao: { texto: 'EOxCloudless ' + imagensSateliteAis.credito + ' · CC BY 4.0', url: imagensSateliteAis.pagina }
+                });
+            } catch (_erro) {
+                if (mapa && mapaAisAtivo === mapa) fecharMapaAis();
+                if (consultaAtiva() && elemento.isConnected) mostrarMapaAisAlternativo(painel, elemento, coordenadas);
+            }
         }
 
         async function atualizarPosicaoNavioApi(embarque, botao, mostrarMapa = false) {
@@ -4905,26 +5959,46 @@
             var consultaAtiva = () => detalheEmbarqueAtivo === estado && estado.consultaPosicaoAis === consultaId;
             var painel = document.getElementById('embarquePosicaoApi');
             if (painel) {
+                fecharMapaAis();
                 painel.className = 'embarque-posicao-api is-loading';
                 painel.style.display = '';
-                painel.textContent = 'Consultando a posição AIS pela API...';
+                painel.textContent = mostrarMapa ? 'Buscando o sinal AIS mais recente…' : 'Consultando a posição AIS pela API...';
             }
             if (botao) botao.disabled = true;
             try {
-                var response = await fetch(criarUrlRastreamentoNavioApi(embarque), {
-                    method: 'GET',
-                    headers: Object.assign({}, obterAuthHeaders())
-                });
+                var headers = Object.assign({}, obterAuthHeaders());
+                var response = await fetch(criarUrlRastreamentoNavioApi(embarque, mostrarMapa), { method: 'GET', headers });
                 var payload = await response.json().catch(function() { return {}; });
                 if (!consultaAtiva()) return null;
+                var rota = mostrarMapa && (response.ok || response.status === 503)
+                    ? await consultarRotaEstimadaAis(embarque, headers, response.ok ? payload : null) : null;
+                if (!consultaAtiva()) return null;
                 if (!response.ok) {
-                    if (response.status === 503 && payload?.detail?.codigo === 'api_nao_configurada') {
+                    var codigo = payload?.detail?.codigo;
+                    if (response.status === 503 && (codigo === 'api_nao_configurada'
+                        || (mostrarMapa && codigo === 'posicao_verificavel_indisponivel'))) {
                         var imo = identificador.tipo === 'imo'
                             ? identificador.valor
                             : imosIdentificadosPorMmsi.get(identificador.valor) || '';
-                        // O mapa e a foto devem usar o mesmo IMO quando ele já é conhecido.
-                        var mmsi = mostrarMapa && imo ? '' : textoRastreamentoEmbarque(embarque.numero_mmsi);
+                        var mmsi = textoRastreamentoEmbarque(embarque.numero_mmsi);
                         var dicaFoto = imo ? '' : ' Para buscar a foto real, informe o IMO da ficha AIS ao editar o embarque.';
+                        var avisoPosicao = mostrarMapa ? 'A posição mais recente ficou sem confirmação. ' : '';
+                        var mapaPublicoUrl = imo
+                            ? 'https://www.vesselfinder.com/?imo=' + encodeURIComponent(imo)
+                            : 'https://wingo-marine.com/ship/' + encodeURIComponent(mmsi);
+                        if (rota && painel) {
+                            painel.className = 'embarque-posicao-api';
+                            painel.innerHTML = '<p>' + escaparHtml(avisoPosicao) + '</p>' +
+                                montarResumoRotaAisHtml(rota) +
+                                '<section class="posicao-api-programacao" data-programacao-ais aria-live="polite"></section>' +
+                                montarMapaAisHtml(null, rota, false) +
+                                '<a class="posicao-api-mapa" href="' + escaparHtml(mapaPublicoUrl) +
+                                '" target="_blank" rel="noopener noreferrer">Abrir mapa público do navio</a>';
+                            void mostrarMapaAis(painel, null, consultaAtiva, rota, embarque);
+                            void mostrarProgramacaoMapaAis(painel, embarque, null, headers, consultaAtiva);
+                            setStatus('Rota marítima estimada disponível. ' + avisoPosicao.trim());
+                            return { rota };
+                        }
                         var consulta = null;
                         if (typeof window.electronAPI?.openPublicVesselPosition === 'function') {
                             if (painel) painel.textContent = 'Carregando a consulta pública no navegador do JK...';
@@ -4933,10 +6007,7 @@
                         }
                         if (!consultaAtiva()) return null;
                         if (!consulta?.success) {
-                            var mensagemLink = consulta?.message || 'Consulte a última posição no mapa público.';
-                            var mapaPublicoUrl = imo
-                                ? 'https://www.vesselfinder.com/?imo=' + encodeURIComponent(imo)
-                                : 'https://wingo-marine.com/ship/' + encodeURIComponent(mmsi);
+                            var mensagemLink = avisoPosicao + (consulta?.message || 'Consulte a posição exibida no mapa público.');
                             if (painel) {
                                 painel.className = 'embarque-posicao-api';
                                 painel.innerHTML = escaparHtml(mensagemLink)
@@ -4951,6 +6022,7 @@
                             ? 'Mapa AIS aberto no navegador do JK.'
                             : 'Consulta pública de posição AIS aberta no navegador do JK.';
                         if (consulta.source) mensagemConsulta += ' Fonte ' + consulta.source + '.';
+                        mensagemConsulta = avisoPosicao + mensagemConsulta;
                         if (mostrarMapa && consulta.view === 'busca') {
                             mensagemConsulta += ' Abra a ficha do navio nos resultados para ver o mapa.';
                         } else if (mostrarMapa && consulta.view === 'ficha') {
@@ -4967,11 +6039,15 @@
                 }
                 if (painel) {
                     painel.className = 'embarque-posicao-api';
-                    painel.innerHTML = montarPosicaoNavioApiHtml(payload, mostrarMapa);
+                    painel.innerHTML = montarPosicaoNavioApiHtml(payload, mostrarMapa, embarque, rota);
+                    if (mostrarMapa) {
+                        void mostrarMapaAis(painel, payload, consultaAtiva, rota, embarque);
+                        void mostrarProgramacaoMapaAis(painel, embarque, payload, headers, consultaAtiva);
+                    }
                 }
                 registrarImoFotoNavio(identificador, payload?.navio);
                 var atualizadaEm = payload && payload.posicao ? formatarDataRastreamentoApi(payload.posicao.atualizada_em_utc) : '-';
-                setStatus('Posição AIS atualizada pela API. Último sinal: ' + atualizadaEm + '.');
+                setStatus((mostrarMapa ? 'Último sinal AIS no mapa: ' : 'Posição AIS atualizada pela API. Último sinal: ') + atualizadaEm + '.');
                 return payload;
             } catch (erro) {
                 if (!consultaAtiva()) return null;
@@ -5308,6 +6384,7 @@
 
             var painelPosicao = document.getElementById('embarquePosicaoApi');
             if (painelPosicao) {
+                fecharMapaAis();
                 painelPosicao.className = 'embarque-posicao-api';
                 if (obterIdentificadorAisEmbarque(embarque)) {
                     painelPosicao.style.display = '';
@@ -5409,6 +6486,7 @@
 
         function fecharDetalheEmbarque() {
             detalheEmbarqueAtivo = null;
+            fecharMapaAis();
             var view = document.getElementById('embarqueDetalheView');
             var main = document.getElementById('vistaEmbarques');
             var invLine = document.getElementById('embarqueInvoiceLine');

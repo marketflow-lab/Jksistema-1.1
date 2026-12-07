@@ -48,7 +48,7 @@ const CATEGORY_FAILURES = Object.freeze({
     category_scope_mismatch: 'O Mercado Livre abriu outra categoria; o escopo foi preservado.',
     category_not_found: 'O Mercado Livre nao reconheceu o endereco da categoria.',
     category_load_timeout: 'A pagina da categoria nao terminou de carregar.',
-    category_access_denied: 'O Mercado Livre bloqueou temporariamente o acesso a pagina. Abra o navegador e tente novamente.',
+    category_access_denied: 'O Mercado Livre recusou o acesso a esta categoria com HTTP 403.',
     category_read_failed: 'Nao foi possivel consultar a categoria.',
     category_pagination_failed: 'Nao foi possivel abrir a proxima pagina da categoria.'
 });
@@ -1152,12 +1152,21 @@ class PesquisaMercadoRunner {
                 && publicMarketplacePage(this.browser.getURL()) === error.publicUrl;
         };
         if (!deniedDocumentIsCurrent()) return;
-        const reason = await this.browser.inspectMercadoLivreAuth().catch(() => '');
+        const reason = await this.browser.inspectMercadoLivreAuth().catch(() => null);
         this.check();
-        if (deniedDocumentIsCurrent() && isMercadoLivreAuthReason(reason)) {
+        if (!deniedDocumentIsCurrent()) return;
+        if (isMercadoLivreAuthReason(reason)) {
             error.waitingLogin = true;
             error.marketplaceAuthReason = reason;
+        } else if (reason === '' && !this.browser.isLoading?.()) {
+            error.categoryDenialInspected = true;
         }
+    }
+
+    markCategoryLeafDenial(error, key, route) {
+        const children = this.checkpoint.officialTaxonomy?.children?.[key];
+        if (error.categoryDenialInspected && error.publicUrl === route && validCategoryRouteUrl(route)
+            && Array.isArray(children) && children.length === 0) error.deniedLeafCategoryKey = key;
     }
 
     trendsListingUrl(page, requested, key) {
@@ -1569,6 +1578,7 @@ class PesquisaMercadoRunner {
             let page, error;
             try { page = await this.read(url, 'category-route', key, expectedChild); }
             catch (failure) {
+                if (!expectedChild) this.markCategoryLeafDenial(failure, key, url);
                 if (failure.name === 'AbortError' || failure.waitingLogin || failure.avantSessionRejected
                     || failure.code === 'research_browser_closed' || isResearchNavigationPause(failure) || [401, 403, 429].includes(failure.status)) throw failure;
                 error = failure;
@@ -1781,6 +1791,7 @@ class PesquisaMercadoRunner {
             if (knownPage) return { ...knownPage, categories: [], hasChildren: false };
             const attemptedRoutes = new Set(rejectedRoutes.keys());
             const ancestorBudget = { remaining: 10 };
+            const permalink = publishedLeafPermalink(this.checkpoint, category.key);
             const navigationInterrupted = error => error.name === 'AbortError' || error.waitingLogin || [401, 403, 429].includes(error.status);
             const recoverable = error => !navigationInterrupted(error)
                 && ['category_scope_mismatch', 'category_load_timeout', 'category_not_found'].includes(error.code);
@@ -1811,6 +1822,9 @@ class PesquisaMercadoRunner {
                     return validateRoutePage(route, page);
                 }
                 catch (error) {
+                    if (route === category.url || route === permalink || this.officialNavigation?.identifiedRoutes?.get(category.key) === route) {
+                        this.markCategoryLeafDenial(error, category.key, route);
+                    }
                     if (error.categoryScopeMismatch || error.code === 'category_load_timeout') {
                         recordFailure(error);
                         let fallbackPage = error.categoryPage;
@@ -1853,7 +1867,6 @@ class PesquisaMercadoRunner {
             };
             let page;
             try {
-                const permalink = publishedLeafPermalink(this.checkpoint, category.key);
                 const entry = permalink && !attemptedRoutes.has(permalink) && unsupportedCategoryAlias(category.url) ? { ...category, url: permalink } : category;
                 url = await this.officialCategoryUrl(entry, recordFailure);
                 const fromDepartment = this.officialNavigation?.departmentUrl && unsupportedCategoryAlias(category.url);
@@ -1862,7 +1875,7 @@ class PesquisaMercadoRunner {
                 if (!recoveredAncestor && (page.empty || page.anuncios?.length)) await this.rememberCategoryRoute(category.key, url, page);
             }
             catch (error) {
-                if (!error.categoryEntryDenied && !canDiscover(error)) throw error;
+                if (!canDiscover(error) && (!error.categoryEntryDenied || this.checkpoint.categoryAccessDeniedKey)) throw error;
                 recordFailure(error);
                 const ancestor = !error.categoryEntryDenied && error.navigationDependencyKey
                     && this.findNavigationAncestor(category.key, key => key === error.navigationDependencyKey);
@@ -3093,6 +3106,9 @@ class PesquisaMercadoRunner {
                             this.assertCategoryDestination(page.url || category.url, page.listingUrl);
                             page = await this.read(canonicalUrl(page.listingUrl));
                         }
+                        if (this.checkpoint.categoryAccessDeniedKey && this.provenCategoryRoute(category.key, page.url, page)) {
+                            delete this.checkpoint.categoryAccessDeniedKey;
+                        }
                         this.checkpoint.page = {
                             categoryKey: this.officialCategoryId(),
                             url: canonicalUrl(page.url || category.url), nextUrl: canonicalUrl(page.nextUrl),
@@ -3103,6 +3119,17 @@ class PesquisaMercadoRunner {
                         this.job.counters.pages = Number(this.job.counters.pages || 0) + 1;
                         await this.save();
                     } catch (err) {
+                        // Advance once after an isolated denial. Persist it with the cursor so a restart
+                        // cannot extend the search past another denial before a verified listing opens.
+                        const hasAnotherCategory = recovery ? recovery.index + 1 < recovery.categoryKeys.length
+                            : this.checkpoint.categoryIndex + 1 < this.checkpoint.categories.length;
+                        if (err.deniedLeafCategoryKey === category.key && hasAnotherCategory && !this.checkpoint.categoryAccessDeniedKey) {
+                            const failure = categoryFailure({ code: 'category_access_denied' });
+                            this.checkpoint.categoryAccessDeniedKey = category.key;
+                            this.incomplete(failure.motivo, failure);
+                            await this.finishCategory();
+                            continue;
+                        }
                         if (isResearchNavigationPause(err) || err.avantSessionRejected || err.waitingLogin || err.name === 'AbortError' || err.status === 401 || err.status === 403) throw err;
                         const failure = categoryFailure(err, err.navigationDependencyKey ? 'navigation' : 'category');
                         this.incomplete(failure.motivo, failure);

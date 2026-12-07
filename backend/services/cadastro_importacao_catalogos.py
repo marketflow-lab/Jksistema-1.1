@@ -22,6 +22,7 @@ import math
 import secrets
 import threading
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Optional
@@ -949,6 +950,7 @@ def _construir_preview(
     produtos_atuais: list[dict[str, Any]],
     *,
     client_id: str = "",
+    somente_fotos: bool = False,
 ) -> dict[str, Any]:
     fonte = _fonte_valida(source)
     atuais: dict[str, dict[str, Any]] = {}
@@ -1010,7 +1012,8 @@ def _construir_preview(
             sku_identity_mismatch = True
             ignorar("sku_inconsistente", sku=sku)
             continue
-        grupos.setdefault(sku_normalizado, []).append({**item, "sku": sku})
+        if not somente_fotos or sku_normalizado in atuais:
+            grupos.setdefault(sku_normalizado, []).append({**item, "sku": sku})
 
     provider_skipped = provider_result.get("skipped")
     if isinstance(provider_skipped, list):
@@ -1066,6 +1069,7 @@ def _construir_preview(
             public_items.append(item)
 
     apply_rows: list[dict[str, Any]] = []
+    photo_results: list[dict[str, str]] = []
     fotos_ml_sem_capa = 0
     summary = {
         "encontrados": len(grupos),
@@ -1102,12 +1106,23 @@ def _construir_preview(
                 campos_divergentes_duplicata,
             ) = _consolidar_campos_duplicados_bling(entries)
         sku = str(first.get("sku") or sku_normalizado).strip()
+        photo_result = {}
+        if somente_fotos:
+            photo_result = {
+                "sku": str(existente.get("sku") or sku),
+                "status": "blocked",
+                "reason": "sku_identity_not_confirmed",
+            }
+            photo_results.append(photo_result)
         identity_confirmed = bool(
             fonte == "mercadolivre"
             and _identidade_item_ml_confirmada(first, identity_scope, sku_normalizado)
         )
         restricted_existing_only = ml_confirmed_existing_only and not identity_confirmed
-        if fonte == "mercadolivre" and "identity_confirmed" in first and not identity_confirmed:
+        if somente_fotos and existente.get("scope_source") not in {"store_file", "legacy_shadow"}:
+            ignorar("sku_identity_not_confirmed", sku=sku)
+            continue
+        if fonte == "mercadolivre" and (somente_fotos or "identity_confirmed" in first) and not identity_confirmed:
             ignorar("sku_identity_not_confirmed", sku=sku)
             adicionar_item_publico({
                 "sku": sku, "sku_normalizado": sku_normalizado, "status": "ignorado",
@@ -1134,7 +1149,7 @@ def _construir_preview(
         for conflict_entry in conflict_entries:
             raw_provider_conflicts = conflict_entry.get("conflicts")
             if isinstance(raw_provider_conflicts, dict):
-                if bling_existente:
+                if bling_existente or somente_fotos:
                     continue
                 for name in sorted(raw_provider_conflicts):
                     normalized_name = str(name or "").strip().lower()
@@ -1172,6 +1187,8 @@ def _construir_preview(
             ]
         external_ids = first.get("external_ids") or first.get("listings") or []
         if hard_conflicts:
+            if somente_fotos:
+                photo_result["reason"] = "photo_sku_conflict"
             summary["conflitos"] += 1
             adicionar_item_publico(
                 {
@@ -1199,6 +1216,8 @@ def _construir_preview(
         if ml_confirmed_existing_only and identity_confirmed:
             fields = {name: value for name, value in fields.items() if name in _ML_CONFIRMED_PARTIAL_FIELDS}
         if existente and _valor_preenchido(existente.get("deleted_at_utc")):
+            if somente_fotos:
+                photo_result["reason"] = "sku_excluido"
             summary["conflitos"] += 1
             adicionar_item_publico(
                 {
@@ -1219,6 +1238,9 @@ def _construir_preview(
             existente
             and str(existente.get("scope_source") or "") == "store_file"
         )
+        photo_fields = fields
+        if somente_fotos:
+            fields = {}
         if restricted_existing_only:
             if existente is None:
                 ignorar("partial_new_sku_not_applied", sku=sku)
@@ -1301,20 +1323,22 @@ def _construir_preview(
 
         photo_plan: dict[str, Any] = {}
         existing_photo = (existente or {}).get("foto")
-        if fonte == "mercadolivre" and client_id and existing_photo and not (existente or {}).get("__catalog_photo_persisted"):
+        if not somente_fotos and fonte == "mercadolivre" and client_id and existing_photo and not (existente or {}).get("__catalog_photo_persisted"):
             if _cadastro_foto_store_id_referencia(client_id, str(existing_photo)) != identity_scope["store_id"]:
                 existing_photo = ""
+        has_existing_photo = _valor_preenchido(existing_photo)
         if (
             fonte == "mercadolivre"
-            and not _valor_preenchido(existing_photo)
+            and (somente_fotos or not has_existing_photo)
             and (not restricted_existing_only or existing_store_row)
+            and (not somente_fotos or not partial_global_blocked)
         ):
             raw_candidates = first.get("photo_candidates")
             if not isinstance(raw_candidates, list):
                 raw_candidates = [
                     {
-                        "url": fields.get("foto_url_ml"),
-                        "item_id": fields.get("mlb_principal"),
+                        "url": photo_fields.get("foto_url_ml"),
+                        "item_id": photo_fields.get("mlb_principal"),
                     }
                 ]
             candidate_photo_plan = _normalizar_plano_foto_ml(
@@ -1332,14 +1356,25 @@ def _construir_preview(
                 changes.append(
                     {
                         "field": "foto",
-                        "current": "",
+                        "current": "Foto cadastrada" if has_existing_photo else "",
                         "incoming": "Capa do Mercado Livre",
-                        "action": "fill",
+                        "action": "overwrite" if has_existing_photo else "fill",
                     }
                 )
             else:
                 fotos_ml_sem_capa += 1
                 summary["fotos_sem_candidato"] += 1
+
+        if somente_fotos:
+            if partial_global_blocked:
+                photo_result["reason"] = "photo_search_unverified"
+            elif photo_plan:
+                photo_result.update(status="replace" if has_existing_photo else "ready", reason="")
+            else:
+                photo_result.update(
+                    status="missing_candidate",
+                    reason="photo_no_candidate_with_existing" if has_existing_photo else "",
+                )
 
         if restricted_existing_only and not existing_store_row:
             status = "ignorado"
@@ -1351,7 +1386,7 @@ def _construir_preview(
         elif existente is None:
             status = "novo"
             summary["novos"] += 1
-        elif fields_apply or materializar_sombra or photo_plan:
+        elif fields_apply or photo_plan or (materializar_sombra and not somente_fotos):
             status = "preencher"
             summary["preencher"] += 1
         elif row_conflicts:
@@ -1373,6 +1408,8 @@ def _construir_preview(
                 or bool(photo_plan)
             )
         )
+        if somente_fotos:
+            actionable = bool(photo_plan)
         if actionable:
             row_version = int(str((existente or {}).get("row_version") or "0"))
             expected_scope = (
@@ -1396,6 +1433,8 @@ def _construir_preview(
             }
             if photo_plan:
                 apply_row["photo_plan"] = photo_plan
+                if somente_fotos:
+                    apply_row["expected_photo"] = str(existing_photo or "").strip()
             if identity_confirmed:
                 apply_row["identity_evidence"] = copy.deepcopy(first["identity_evidence"])
                 apply_row["preserved_mlb_ids"] = sorted(_ids_mlb((existente or {}).get("mlb_ids"))) if existing_store_row else []
@@ -1408,6 +1447,8 @@ def _construir_preview(
             summary["aplicaveis"] += 1
             summary["campos"] += len(fields_apply) + (1 if photo_plan else 0)
 
+        if somente_fotos and status == "inalterado":
+            continue
         adicionar_item_publico(
             {
                 "sku": sku,
@@ -1428,6 +1469,10 @@ def _construir_preview(
         )
 
     summary["ignorados"] = ignored_count
+    if somente_fotos:
+        photo_counts = Counter(row["status"] for row in photo_results)
+        summary["fotos_substituir"] = photo_counts["replace"]
+        summary["fotos_bloqueadas"] = photo_counts["blocked"]
     partial_reasons: list[str] = []
     has_confirmed_identity = any(row.get("identity_evidence") for row in apply_rows)
     if ml_confirmed_existing_only:
@@ -1482,6 +1527,7 @@ def _construir_preview(
         "ignored_truncated": ignored_count > len(ignorados),
         "warnings": preview_warnings,
         "provider_stats": provider_stats,
+        **({"photo_results": photo_results} if somente_fotos else {}),
     }
 
 
@@ -1541,6 +1587,21 @@ def _preview_parcial_dados_confirmados_valida(
         if not (individual and evidence and row["fields"]) and not has_description and not has_photo:
             return False
     return True
+
+
+def _preview_somente_fotos_valida(job: dict[str, Any], rows: Any) -> bool:
+    if job.get("somente_fotos") is not True:
+        return True
+    return job.get("source") == "mercadolivre" and bool(rows) and all(
+        isinstance(row, dict)
+        and row.get("fields") == {}
+        and (
+            row.get("expected_scope") == "store_file"
+            or (row.get("expected_scope") == "legacy_shadow" and row.get("legacy_snapshot_hash"))
+        )
+        and _normalizar_plano_foto_ml(row.get("photo_plan"))
+        for row in rows
+    )
 
 
 def _erro_publico(exc: BaseException) -> dict[str, str]:
@@ -1731,6 +1792,7 @@ def _catalog_import_worker(job_id: str) -> None:
         client_id = str(job["client_id"])
         store_id = str(job["store_id"])
         source = str(job["source"])
+        somente_fotos = job.get("somente_fotos") is True
         started_config_fingerprint = str(job.get("config_fingerprint") or "")
         started_apply_config_fingerprint = str(
             job.get("apply_config_fingerprint") or ""
@@ -1784,6 +1846,8 @@ def _catalog_import_worker(job_id: str) -> None:
             provider_kwargs["expected_apply_config_fingerprint"] = (
                 started_apply_config_fingerprint
             )
+        if somente_fotos:
+            provider_kwargs["somente_fotos"] = True
         result = provider(client_id, store_id, **provider_kwargs)
         if cancel_event.is_set():
             _atualizar_job(job_id, status="cancelled", can_apply=False)
@@ -1870,7 +1934,7 @@ def _catalog_import_worker(job_id: str) -> None:
             include_legacy_snapshot_hash=True,
             include_catalog_metadata=True,
         )
-        preview = _construir_preview(source, result, produtos, client_id=client_id)
+        preview = _construir_preview(source, result, produtos, client_id=client_id, somente_fotos=somente_fotos)
         with _CATALOG_IMPORT_JOBS_LOCK:
             current_job = CATALOG_IMPORT_JOBS.get(job_id)
             if not current_job:
@@ -1936,6 +2000,7 @@ def _public_job(job: dict[str, Any]) -> dict[str, Any]:
                 or partial_application
             )
             and has_apply_rows
+            and _preview_somente_fotos_valida(job, apply_rows)
         ),
         "partial_application": partial_application,
         "partial_apply_scope": (
@@ -1963,6 +2028,10 @@ def _public_job(job: dict[str, Any]) -> dict[str, Any]:
         "ignored_truncated": bool(preview.get("ignored_truncated")),
         "ignored_reason_counts": copy.deepcopy(preview.get("ignored_reason_counts") or {}),
     }
+    if job.get("somente_fotos") is True:
+        payload["somente_fotos"] = True
+        if job["status"] in {"ready", "applied"}:
+            payload["photo_results"] = copy.deepcopy(preview.get("photo_results") or [])
     if job.get("error"):
         payload["error"] = copy.deepcopy(job["error"])
     if job.get("apply_result"):
@@ -2018,8 +2087,14 @@ async def iniciar_preview_importacao_catalogo(
     source: str,
     request: Request,
     client_id: str = Depends(_get_tenant_id_dependency),
+    somente_fotos: bool = False,
 ):
     fonte = _fonte_valida(source)
+    if somente_fotos and fonte != "mercadolivre":
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "catalog_photos_source_invalid", "message": "A busca de fotos usa o Mercado Livre."},
+        )
     requester_fingerprint = _requester_fingerprint(request, client_id)
     loja, config = _configuracao_fonte(client_id, store_id, fonte)
     config_fingerprint = _configuracao_snapshot_fingerprint(loja, config, fonte)
@@ -2037,7 +2112,7 @@ async def iniciar_preview_importacao_catalogo(
                 and existing.get("source") == fonte
                 and existing.get("status") in _ACTIVE_JOB_STATUSES
             ):
-                if secrets.compare_digest(
+                if (existing.get("somente_fotos") is True) == somente_fotos and secrets.compare_digest(
                     str(existing.get("requester_fingerprint") or ""), requester_fingerprint
                 ):
                     return _public_job(existing)
@@ -2090,6 +2165,7 @@ async def iniciar_preview_importacao_catalogo(
             "store_id": loja["store_id"],
             "store_name": loja["nome"],
             "source": fonte,
+            "somente_fotos": somente_fotos,
             "status": "queued",
             "progress": {"stage": "queued", "current": 0, "total": 0, "percent": None},
             "can_apply": False,
@@ -2139,11 +2215,19 @@ async def retentar_fotos_importacao_catalogo(
         _configuracao_aplicacao_fingerprint(client_id, store_id, "mercadolivre"), expected_fingerprint
     ):
         raise HTTPException(status_code=409, detail={"code": "catalog_preview_stale", "message": "A conexao da loja mudou. Gere uma nova consulta."})
-    products = await asyncio.to_thread(_listar_produtos_loja_sync, client_id, store_id, include_deleted=True, include_catalog_metadata=True)
+    somente_fotos = original.get("somente_fotos") is True
+    products = await asyncio.to_thread(
+        _listar_produtos_loja_sync, client_id, store_id, include_deleted=True,
+        include_legacy_snapshot_hash=somente_fotos, include_catalog_metadata=True,
+    )
+    original_rows = {
+        row["sku_normalizado"]: row for row in (original.get("preview") or {}).get("apply_rows", [])
+    } if somente_fotos else {}
     current = {_normalizar_sku_chave(row.get("sku")): row for row in products if isinstance(row, dict)}
     apply_rows: list[dict[str, Any]] = []
     public_items: list[dict[str, Any]] = []
     ignored: list[dict[str, str]] = []
+    photo_results: list[dict[str, str]] = []
     reasons: dict[str, int] = {}
     seen: set[str] = set()
     for pending in original.get("pending_photo_plans") or []:
@@ -2153,34 +2237,65 @@ async def retentar_fotos_importacao_catalogo(
             continue
         seen.add(key)
         row = current.get(key) or {}
-        bound_ids = _ids_mlb(row.get("mlb_ids")) | _ids_mlb(row.get("mlb_principal"))
         plan = _normalizar_plano_foto_ml(pending.get("photo_plan"))
-        plan = _normalizar_plano_foto_ml({"candidates": [
-            candidate for candidate in plan.get("candidates", []) if candidate["item_id"] in bound_ids
-        ]})
+        scope = str(row.get("scope_source") or "")
+        version = int(row.get("row_version") or 0)
+        original_row = original_rows.get(key, {})
+        expected_photo = str(original_row.get("expected_photo") or "")
+        replacing_photo = somente_fotos and _valor_preenchido(expected_photo)
+        if somente_fotos:
+            # Failed downloads leave the version and the existing photo intact.
+            binding_matches = (
+                scope == original_row.get("expected_scope")
+                and version == original_row.get("row_version")
+                and str(row.get("foto") or "").strip() == expected_photo
+                and (scope != "legacy_shadow" or row.get("__legacy_snapshot_hash") == original_row.get("legacy_snapshot_hash"))
+                and plan == _normalizar_plano_foto_ml(original_row.get("photo_plan"))
+            )
+        else:
+            bound_ids = _ids_mlb(row.get("mlb_ids")) | _ids_mlb(row.get("mlb_principal"))
+            plan = _normalizar_plano_foto_ml({"candidates": [
+                candidate for candidate in plan.get("candidates", []) if candidate["item_id"] in bound_ids
+            ]})
+            binding_matches = scope == "store_file"
         reason = ""
-        if row.get("scope_source") != "store_file" or row.get("deleted_at_utc") or not plan:
+        if not binding_matches or row.get("deleted_at_utc") or not plan:
             reason = "photo_sku_binding_changed"
-        elif _valor_preenchido(row.get("foto")) and (row.get("__catalog_photo_persisted") is True or _cadastro_foto_store_id_referencia(client_id, str(row["foto"])) == store_id):
+        elif not somente_fotos and _valor_preenchido(row.get("foto")) and (
+            row.get("__catalog_photo_persisted") is True
+            or _cadastro_foto_store_id_referencia(client_id, str(row["foto"])) == store_id
+        ):
             reason = "photo_already_saved"
+        if somente_fotos:
+            photo_status = "blocked" if reason else ("replace" if replacing_photo else "ready")
+            photo_results.append({"sku": str(row.get("sku") or sku), "status": photo_status, "reason": reason})
         if reason:
             ignored.append({"sku": sku, "reason": reason})
             reasons[reason] = reasons.get(reason, 0) + 1
             continue
         apply_rows.append({
             "sku": str(row.get("sku") or sku), "sku_normalizado": key,
-            "row_version": int(row.get("row_version") or 0), "expected_scope": "store_file",
+            "row_version": version, "expected_scope": scope,
             "fields": {}, "photo_plan": plan,
+            **({"legacy_snapshot_hash": original_row["legacy_snapshot_hash"]} if scope == "legacy_shadow" else {}),
         })
+        if somente_fotos:
+            apply_rows[-1]["expected_photo"] = expected_photo
+            if original_row.get("identity_evidence"):
+                apply_rows[-1]["identity_evidence"] = original_row["identity_evidence"]
         public_items.append({
             "sku": sku, "status": "preencher", "conflicts": [], "warnings": [],
-            "changes": [{"field": "foto", "current": "", "incoming": "Capa do Mercado Livre", "action": "fill"}],
+            "changes": [{
+                "field": "foto", "current": "Foto cadastrada" if replacing_photo else "",
+                "incoming": "Capa do Mercado Livre", "action": "overwrite" if replacing_photo else "fill",
+            }],
         })
     preview = {
         "coverage_complete": False, "sku_coverage_complete": False,
         "can_apply": bool(apply_rows), "partial_application": bool(apply_rows),
-        "partial_apply_scope": "confirmed_existing_photos_and_descriptions",
+        "partial_apply_scope": _ML_CONFIRMED_PARTIAL_SCOPE if somente_fotos else "confirmed_existing_photos_and_descriptions",
         "partial_reasons": ["retry_failed_photos"],
+        "identity_scope": (original.get("preview") or {}).get("identity_scope", {}),
         "summary": {"encontrados": len(seen), "novos": 0, "preencher": len(apply_rows),
                     "aplicaveis": len(apply_rows), "inalterados": reasons.get("photo_already_saved", 0),
                     "conflitos": 0, "ignorados": len(ignored), "fotos_planejadas": len(apply_rows)},
@@ -2188,6 +2303,12 @@ async def retentar_fotos_importacao_catalogo(
         "ignored_total": len(ignored), "ignored_truncated": len(ignored) > 100,
         "ignored_reason_counts": reasons, "warnings": [],
     }
+    if somente_fotos:
+        preview["photo_results"] = photo_results
+        preview["summary"].update(
+            fotos_substituir=sum(row["status"] == "replace" for row in photo_results),
+            fotos_bloqueadas=len(ignored),
+        )
     with _CATALOG_IMPORT_JOBS_LOCK:
         if CATALOG_IMPORT_JOBS.get(job_id) is not original:
             raise _erro_job_nao_encontrado()
@@ -2200,7 +2321,7 @@ async def retentar_fotos_importacao_catalogo(
         new_id = secrets.token_urlsafe(24)
         now = _agora_utc()
         retry = {key: original[key] for key in ("client_id", "requester_fingerprint", "store_id", "store_name", "source", "config_fingerprint", "apply_config_fingerprint")}
-        retry.update(job_id=new_id, status="ready", can_apply=bool(apply_rows), preview=preview,
+        retry.update(job_id=new_id, status="ready", can_apply=bool(apply_rows), preview=preview, somente_fotos=somente_fotos,
                      created_at_utc=now, updated_at_utc=now, updated_ts=time.time(), cancel_event=threading.Event(),
                      progress={"stage": "ready", "current": len(seen), "total": len(seen), "percent": 100})
         CATALOG_IMPORT_JOBS[new_id] = retry
@@ -2314,6 +2435,7 @@ async def aplicar_importacao_catalogo(
             or (not sku_coverage_complete and not allow_partial)
             or not isinstance(apply_rows, list)
             or not apply_rows
+            or not _preview_somente_fotos_valida(job, apply_rows)
         ):
             raise HTTPException(
                 status_code=409,
@@ -2331,7 +2453,11 @@ async def aplicar_importacao_catalogo(
             "current": 0,
             "total": len(apply_rows),
             "percent": 0.0,
-            "message": "Preparando dados e capas para salvar no Cadastro.",
+            "message": (
+                "Preparando capas para salvar no Cadastro."
+                if job.get("somente_fotos") is True
+                else "Preparando dados e capas para salvar no Cadastro."
+            ),
         }
         job["updated_ts"] = time.time()
         source = str(job["source"])

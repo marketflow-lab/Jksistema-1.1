@@ -58,22 +58,91 @@ A versão web oferece links oficiais para a consulta manual.
 
 ## Posicao AIS e mapa
 
-**Atualizar posição AIS** mostra os dados da Datalastic quando a API está
-configurada. **Ver mapa AIS** coloca um marcador do último sinal no mapa
-OpenStreetMap dentro do detalhe do embarque.
+**Atualizar posição AIS** consulta a Datalastic quando a API está configurada.
+**Ver mapa AIS** compara os horários dos sinais confirmados pelas fontes
+disponíveis e abre o satélite 2D com origem, posição mais recente e destino
+enquadrados quando a rota está disponível. O cabeçalho mostra o navio, a rota
+cadastrada, o horário do sinal e a fonte. Os detalhes técnicos e as fontes
+consultadas podem ser expandidos. No mapa, o rótulo do navio mostra o nome e
+a idade em minutos do ponto. Sinais
+com mais de 24 horas são destacados e têm um link para conferência no mapa
+público. A foto identificada pelo IMO fica no cartão e no detalhe do embarque.
 
-Sem chave da Datalastic, o aplicativo desktop abre a consulta pública em uma
-janela do navegador do JK. Com IMO e MMSI, a consulta abre a ficha da Maritime
-Optima. Quando a ficha não abre ou só há um identificador, o navegador pesquisa
-pelo número no MyShipTracking. **Ver mapa AIS** tenta o mapa do VesselFinder
-pelo IMO ou MMSI. Se ele não abrir e houver MMSI, tenta a ficha com mapa do Wingo
-Marine. Quando a fonte exibe apenas resultados de busca, selecione a ficha
-correspondente para ver a posição disponível e a data do sinal. Se o navegador
-interno estiver indisponível, o painel oferece um link direto para o mapa público.
+A trilha liga apenas as posições AIS recebidas durante as consultas. O JK
+mantém até 40 pontos por navio em memória por até sete dias. O mapa indica
+quando há apenas uma posição. O horário da previsão de chegada não participa
+da comparação.
 
-A consulta pública é iniciada pelo clique e envia apenas IMO e MMSI conforme
-a página consultada. A sessão do navegador é isolada e a página original
-apresenta os dados e horários da própria fonte.
+Ao consultar o mapa, o JK compara em paralelo os sinais gratuitos do
+Shiptrail, da Fintraffic Digitraffic e da Kystverket quando tem o MMSI do
+navio. Cada fonte tem sua cobertura. A Fintraffic cobre a Finlândia e o
+Báltico próximo. A Kystverket cobre as águas da Noruega e as zonas indicadas
+em sua licença. O sinal mais recente com identidade, coordenadas e horário
+verificáveis é o que vale para a regra das 48 horas. Em **Fontes gratuitas
+consultadas**, o painel mostra a hora de cada sinal que conseguiu validar.
+
+Com um sinal gratuito de até 48 horas, o mapa usa esse ponto e preserva os
+créditos do Wingo. Com o sinal gratuito mais recente há mais de 48 horas,
+pode consultar o Wingo se houver chave. Sem sinal gratuito válido, o JK
+também preserva os créditos. A Datalastic, quando configurada, pode ajudar
+a identificar o MMSI ou fornecer uma posição confirmada de contingência.
+
+Dados da Fintraffic / digitraffic.fi sob CC BY 4.0. Dados públicos da
+Kystverket sob a licença norueguesa para dados governamentais abertos
+(NLOD). O painel atribui cada posição à fonte consultada.
+
+Uma estimativa mais recente do Wingo aparece no mapa com o raio informado,
+ao lado do último ponto confirmado. As estimativas ficam fora da trilha AIS.
+Se nenhuma fonte confirmar posição e horário, o JK oferece a consulta
+pública do navio. A consulta envia apenas o identificador do navio.
+
+## Rota marítima estimada
+
+Ao abrir o mapa de um embarque com origem e destino cadastrados, o JK calcula
+um caminho pela rede marítima do Eurostat. Os portos são identificados pelo nome
+ou pelo UN/LOCODE no catálogo World Port Index. O controle **Ver rota
+completa** volta ao enquadramento inicial. Quando a posição mais recente
+faz parte da rota, o traço verde contínuo indica o percurso estimado até
+esse ponto, e o lilás tracejado indica o restante estimado. O azul pontilhado
+liga os sinais AIS registrados.
+
+A linha da rota estimada passa pelas posições AIS disponíveis para o embarque
+em ordem de horário e pelo ponto do Wingo quando há uma estimativa mais
+recente. Se a data completa da partida estiver cadastrada, o cálculo usa os
+pontos a partir desse dia no horário de Brasília. Entre os pontos, o percurso
+é calculado pela rede marítima e pode diferir das escalas do armador. A trilha
+AIS mostra apenas posições confirmadas. O cálculo da rota usa a rede local
+e os pontos que o rastreamento já retornou.
+
+## Programação do embarque e satélite
+
+O painel acima do mapa mostra a próxima escala publicada e a previsão da
+armadora quando disponíveis. A Yang Ming é consultada pela programação pública
+do navio e da viagem. O painel usa a hora local informada no porto. Se a mesma
+viagem publicar mais de uma escala no destino cadastrado, o painel identifica
+a primeira como tal. No aplicativo desktop, o retorno oficial da COSCO fornece
+a previsão disponível para a referência da carga.
+
+O JK guarda a última previsão verificável daquele embarque no cache local da
+conta. Quando consulta novamente a mesma viagem e o mesmo destino, o painel
+mostra adiantamento ou atraso em relação à previsão anterior. Na primeira
+consulta, compara com a data cadastrada no JK quando ela está completa e é
+para o mesmo porto. Uma previsão reaproveitada após falha inclui a data da
+última consulta.
+
+O aviso de destino compara o porto cadastrado com o porto do sinal AIS
+confirmado. Quando somente o destino AIS está disponível para indicar a
+próxima escala, o painel identifica a fonte. A divergência pode representar
+uma escala intermediária.
+
+O mapa abre com o mosaico Sentinel-2 de 2016 da EOX. **Satélite** alterna
+entre o mosaico e o mapa de ruas. Se as imagens estiverem indisponíveis,
+o mapa usa o OpenStreetMap. [Condições da camada EOX](https://cloudless.eox.at/documentation/faq)
+
+**Globo 3D** mostra as mesmas posições e rotas sobre uma esfera que pode ser
+girada e aproximada. O globo começa centrado na posição mais recente. A
+textura de visão global é solicitada apenas ao abrir esse modo. **Voltar
+ao mapa 2D** recupera o enquadramento e a camada anteriores.
 
 ## Configuracao da API
 
@@ -96,16 +165,45 @@ JK_DATALASTIC_CACHE_TTL_SECONDS=300
   consumo de creditos.
 - A chave nao deve ser colocada no HTML, localStorage ou repositorio.
 
-Quando não há chave, o endpoint local responde com o código
-`api_nao_configurada`, que aciona a consulta pública no aplicativo desktop.
+Para incluir o Wingo Marine no mapa, configure `JK_WINGO_MARINE_API_KEY` no
+backend. A consulta usa a API oficial e consome um crédito por chamada
+externa. O JK reutiliza o resultado da API na mesma janela de um minuto.
+A chave é opcional. O mapa faz a consulta padrão, sem solicitar
+a verificação paga por satélite.
+
+Sem chave da Datalastic, a consulta de **Atualizar posição AIS** retorna o
+código `api_nao_configurada` e oferece a consulta pública.
 
 ## Endpoint interno
 
 ```text
 GET /api/importacoes/rastreamento/navio?imo=9996678
 GET /api/importacoes/rastreamento/navio?mmsi=249369000
+GET /api/importacoes/rastreamento/navio?imo=9660011&mmsi=636026610&mapa=1&porto_destino=SANTOS
+GET /api/importacoes/rastreamento/rota?origem=CNSHK&destino=BRSSZ
+GET /api/importacoes/rastreamento/programacao-yang-ming?imo=9660011&navio=YM%20MOVEMENT&origem=CNSHK&destino=BRSSZ
 ```
 
 No backend real, a rota reutiliza a dependencia de autenticacao do JK Sistema.
 A resposta normalizada contem identificadores, coordenadas, velocidade, curso,
 estado de navegacao, horario do ultimo sinal, destino e ETA informados pelo AIS.
+
+No modo `mapa=1`, `posicao` contém o ponto confirmado selecionado e
+`trajeto` lista os pontos confirmados em ordem de horário. Quando houver
+uma estimativa mais recente, `posicao_estimada` inclui a fonte, a hora,
+as coordenadas e `raio_metros`. Quando `porto_destino` é enviado no modo
+mapa, `comparacao_destino` inclui os portos identificados e um estado entre
+`mesmo_porto`, `portos_distintos` e `indeterminado`.
+
+A programação da Yang Ming usa a mesma autenticação do JK. O retorno
+`programacao` contém a fonte, o horário da consulta e, quando encontrados,
+`proxima_escala` e `previsao` para o navio e a viagem consultados.
+
+A rota marítima usa a mesma autenticação e devolve origem, destino, pontos
+do caminho estimado e fonte. O parâmetro opcional `via` aceita até
+41 ocorrências em ordem de passagem, cada uma no formato `latitude,longitude`.
+O campo `ancorada_em_ais` indica se a rota passa pelos pontos enviados.
+O campo `indice_ultima_posicao` marca o último `via` na lista `pontos`,
+a partir de zero. Quando a rota vem sem pontos de passagem, o índice é nulo.
+Quando um porto é desconhecido, ambíguo ou não tem caminho na rede, a
+resposta contém `{"rota": null}`.

@@ -52,6 +52,7 @@
     elements.btnImportarColunas.addEventListener('click', () => elements.inputImportarColunas.click());
     elements.btnImportarBling.addEventListener('click', () => importacoesCatalogos.abrir('bling'));
     elements.btnImportarMercadoLivre.addEventListener('click', () => importacoesCatalogos.abrir('mercadolivre'));
+    elements.btnBuscarFotosMercadoLivre.addEventListener('click', () => importacoesCatalogos.abrir('mercadolivre', true));
     elements.btnAtualizarCustosImpostos.addEventListener('click', () => elements.inputAtualizarCustosImpostos.click());
     elements.inputImportarColunas.addEventListener('change', () => {
         const arquivo = elements.inputImportarColunas.files && elements.inputImportarColunas.files[0];
