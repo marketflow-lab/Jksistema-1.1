@@ -89,6 +89,98 @@ function payload(revision, status = 'running', days = ['2026-10-26']) {
     await monitor.refresh(); assert.equal(rounds.events.filter(event => event.type === 'jk:vendas-sync-finished').length, 1);
     monitor.stop();
 
+    const outage = harness();
+    const polling = outage.context.vendasSyncMonitor;
+    const status = outage.elements.get('status');
+    status.querySelector = selector => selector === '.vendas-sync-progress' && status.innerHTML.includes('vendas-sync-progress');
+    polling.subscribe(outage.context.aplicarEstadoMonitorSyncVendas);
+    outage.fixture.payload = payload(1);
+    await polling.refresh();
+    assert.match(status.innerHTML, /Sincronizando/);
+    const fetchProgress = outage.context.fetchComTimeout;
+    outage.context.fetchComTimeout = async () => { throw new Error('sem conexão'); };
+    const softRead = polling.refresh();
+    await assert.rejects(polling.refresh({ propagateError: true }), /sem conexão/);
+    assert.equal(await softRead, null);
+    assert.equal(polling.getLastPayload(), null, 'uma falha não confirma novamente o estado anterior');
+    assert.match(outage.elements.get('syncPersistenteStatus').textContent, /consultar o progresso/);
+    assert.doesNotMatch(status.className, /loading/);
+    assert.equal(outage.events.filter(event => event.type === 'jk:vendas-sync-finished').length, 0);
+    outage.context.fetchComTimeout = fetchProgress;
+    for (const estado of ['retry', 'blocked']) {
+        const pendente = payload(1, estado);
+        pendente.active = true; pendente.active_count = 0;
+        pendente.automacao.lojas[0].ultimo_erro = 'Autorize a conexão Bling.';
+        outage.fixture.payload = pendente;
+        await polling.refresh();
+        assert.equal(outage.context.syncEmAndamento, false);
+        assert.equal(outage.elements.get('btnSync').disabled, false);
+        const painel = outage.elements.get('syncPersistenteStatus').innerHTML;
+        assert.match(painel, /Há lojas que requerem atenção/);
+        assert.match(painel, /Autorize a conexão Bling/);
+        assert.doesNotMatch(status.className, /loading/);
+    }
+    outage.fixture.payload = payload(2);
+    await polling.refresh();
+    assert.equal(outage.elements.get('btnSync').disabled, true);
+    assert.match(status.innerHTML, /Sincronizando/);
+    assert.equal(polling.isUnavailable(), false);
+
+    for (const cacheInativo of [false, true]) {
+        const retomada = harness();
+        const acompanhamento = retomada.context.vendasSyncMonitor;
+        if (cacheInativo) {
+            retomada.fixture.payload = payload(1, 'complete');
+            await acompanhamento.refresh();
+        }
+        const consulta = retomada.context.fetchComTimeout;
+        retomada.context.fetchComTimeout = async () => { throw new Error('sem conexão'); };
+        if (cacheInativo) acompanhamento.start();
+        let resultado;
+        acompanhamento.waitForInactive().then(value => { resultado = value; });
+        await flush();
+        assert.equal(resultado, undefined, 'a falha não conclui o período usando o último estado');
+        retomada.context.fetchComTimeout = consulta;
+        retomada.fixture.payload = payload(2, 'complete');
+        await retomada.clock.tick(3000);
+        assert.equal(resultado, retomada.fixture.payload, 'a fila já inativa conclui a espera ao recuperar a conexão');
+        if (!cacheInativo) assert.equal(retomada.clock.timers.size, 0, 'a espera isolada libera o monitor ao concluir');
+        acompanhamento.stop();
+    }
+
+    const filaRetentativa = harness();
+    const monitorDaFila = filaRetentativa.context.vendasSyncMonitor;
+    filaRetentativa.fixture.payload = payload(1, 'queued');
+    monitorDaFila.start(); await flush();
+    let confirmacao;
+    monitorDaFila.waitForInactive().then(value => { confirmacao = value; });
+    await flush();
+    assert.equal(confirmacao, undefined, 'uma coleta recém-enfileirada ainda precisa de acompanhamento');
+    filaRetentativa.fixture.payload = { ...payload(2, 'retry'), active: true, active_count: 0 };
+    await filaRetentativa.clock.tick(3000);
+    assert.equal(confirmacao, filaRetentativa.fixture.payload, 'uma retentativa vencida sem coleta libera a espera');
+    assert.equal(filaRetentativa.events.filter(event => event.type === 'jk:vendas-sync-finished').length, 0);
+    const leituras = filaRetentativa.fixture.reads;
+    await filaRetentativa.clock.tick(3000);
+    assert.equal(filaRetentativa.fixture.reads, leituras + 1, 'a fila vencida mantém a frequência de consulta');
+    monitorDaFila.stop();
+
+    const abaOculta = harness();
+    const monitorOculto = abaOculta.context.vendasSyncMonitor;
+    abaOculta.fixture.payload = payload(1, 'complete');
+    await monitorOculto.refresh();
+    abaOculta.context.document.visibilityState = 'hidden';
+    let erroDaFila;
+    const esperaOculta = monitorOculto.waitForInactive().then(() => 'concluído', error => error.message);
+    esperaOculta.then(mensagem => { erroDaFila = mensagem; });
+    await flush();
+    assert.equal(erroDaFila, undefined, 'a espera em uma aba oculta não reutiliza a conclusão anterior');
+    abaOculta.context.document.visibilityState = 'visible';
+    abaOculta.fixture.payload = { active: false, progress: { etapa: 'Erro', mensagem: 'Falha na coleta' } };
+    await monitorOculto.refresh();
+    assert.equal(await esperaOculta, 'Falha na coleta', 'uma falha informada na próxima resposta chega ao solicitante');
+    monitorOculto.stop();
+
     const commits = harness();
     commits.observe(payload(10)); commits.observe(payload(11)); commits.observe(payload(12));
     await commits.clock.tick(4999); assert.equal(commits.calls.length, 0);

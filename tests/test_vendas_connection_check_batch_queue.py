@@ -382,3 +382,55 @@ def test_old_collector_cannot_revive_or_write_after_sqlite_wait_and_expiry(queue
         else:
             with pytest.raises(RuntimeError):
                 future.result(timeout=5)
+
+
+def test_reconnect_checks_group_periods_and_only_resume_after_confirmation(queue):
+    jobs = []
+    for index in range(3):
+        store = "store-1" if index < 2 else "store-2"
+        job = queue.enqueue(store, store, "2026-10-01", f"2026-10-0{index + 2}", now=NOW + index)
+        assert queue.claim("worker", now=NOW + index)["id"] == job["id"]
+        queue.complete_day(job["id"], "worker", "2026-10-01", {"vendas": 4}, now=NOW + index)
+        queue.fail_job(job["id"], "worker", sync_queue.BLING_RECONNECT_MESSAGE,
+                       now=NOW + index, reconnect_required=True)
+        jobs.append(job["id"])
+    due = NOW + sync_queue.INTERVAL_SECONDS
+    assert queue.claim("worker", now=due) is None
+    assert not queue.connection_check_pending(now=due - 1)
+    first = queue.claim_connection_check("checker", now=due)
+    assert [store["store_id"] for store in first["stores"]] == ["store-1"]
+    assert {alert["id"] for alert in first["stores"][0]["alerts"]} == set(jobs[:2])
+    # A failed probe ends its lease while every period keeps its checkpoint.
+    assert queue.complete_connection_check("checker", first["generation"], now=due)
+    assert queue.claim_connection_check("checker", now=due + 1) is None
+    # Explicitly retry the connection before the next automatic check.
+    same = queue.enqueue("store-1", "store-1", "2026-10-01", "2026-10-02",
+                         verify_connections=True, now=due + 1)
+    assert same["id"] == jobs[0] and same["status"] == "blocked"
+    second = queue.claim_connection_check("checker", now=due + 1)
+    assert acknowledge(queue, second, now=due + 1) == 2
+    assert queue.complete_connection_check("checker", second["generation"], now=due + 1)
+    for job_id in jobs[:2]:
+        restored = queue.get_job(job_id)
+        assert restored["status"] == "queued" and restored["attempts"] == 1
+        assert restored["dias_concluidos"] == ["2026-10-01"]
+    assert queue.get_job(jobs[2])["status"] == "blocked"
+
+
+def test_legacy_reconnect_retries_migrate_without_reopening_paused_or_verified_work(queue):
+    jobs = []
+    for index in range(3):
+        job = enqueue(queue, f"store-{index}", now=NOW + index)
+        queue.claim("worker", now=NOW + index)
+        queue.complete_day(job["id"], "worker", "2026-10-01", {"vendas": 2}, now=NOW + index)
+        jobs.append(queue.fail_job(job["id"], "worker", sync_queue.BLING_RECONNECT_MESSAGE, now=NOW + index))
+    with sqlite3.connect(queue.path) as conn:
+        conn.execute("ALTER TABLE jobs DROP COLUMN reconnect_check_at")
+        conn.execute("UPDATE jobs SET status = 'paused' WHERE id = ?", (jobs[1]["id"],))
+        conn.execute("INSERT INTO connection_alert_ack VALUES (?, ?, ?)",
+                     (jobs[2]["id"], queue._error_signature(jobs[2]), NOW + 3))
+    reopened = SyncQueue("tenant-a", tenant_path=queue.path.parent)
+    assert [reopened.get_job(job["id"])["status"] for job in jobs] == ["blocked", "paused", "retry"]
+    assert reopened.get_job(jobs[0]["id"])["dias_concluidos"] == ["2026-10-01"]
+    check = reopened.claim_connection_check("checker", now=NOW + 60)
+    assert [store["store_id"] for store in check["stores"]] == ["store-0"]

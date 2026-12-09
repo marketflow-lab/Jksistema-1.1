@@ -553,9 +553,55 @@ def test_legacy_adapter_preserva_origem_bling_do_erro_de_autorizacao(monkeypatch
     assert "Sessão expirada" in _safe_failure(VendasDomainError(401, "Sessão necessária."))
 
 
+@pytest.mark.parametrize(("status", "header", "delay"), [
+    (429, "7200", 7200),
+    (429, "Mon, 01 Jan 2024 02:00:00 GMT", 7200),
+    (429, "NaN", 15),
+    (429, None, 15),
+    (503, "7200", 900),
+])
+def test_worker_respeita_prazo_do_bling_e_so_bloqueia_outro_periodo_com_429(
+    tmp_path, monkeypatch, status, header, delay,
+):
+    from backend.modules.vendas import sync_engine
+    from backend.modules.vendas.sync_config import BLING_RATE_LIMIT_MESSAGE
+    from backend.modules.vendas.sync_queue import SyncQueue
+    from backend.services import bling_accounts
+
+    now = 1704067200  # 2024-01-01 00:00:00 UTC
+    monkeypatch.setattr(sync_engine.time, "time", lambda: now)
+    queue = SyncQueue("tenant-test", tenant_path=tmp_path)
+    monkeypatch.setattr(sync_engine, "SyncQueue", lambda _tenant: queue)
+    monkeypatch.setattr(sync_engine, "SYNC_META", {})
+    monkeypatch.setattr(sync_engine, "_set_progresso", lambda *_args: None)
+    monkeypatch.setattr(sync_engine, "_sync_unregister_active", lambda *_args: None)
+    store = {"store_id": "store-a", "nome": "Loja A"}
+    monkeypatch.setattr(sync_engine, "buscar_loja", lambda *_args, **_kwargs: store)
+
+    def unavailable(*_args, **_kwargs):
+        raise VendasDomainError(status, "Indisponível", headers={"Retry-After": header} if header else None)
+
+    monkeypatch.setattr(bling_accounts, "resolve_bling_account", unavailable)
+    job = queue.enqueue("store-a", "Loja A", "2023-11-01", "2023-11-01")
+    assert queue.claim("worker")["id"] == job["id"]
+    queued = queue.enqueue("store-a", "Loja A", "2023-12-01", "2023-12-01")
+    req = VendasSyncRequest(loja="Loja A", store_id="store-a", data_inicio=job["data_inicio"], data_fim=job["data_fim"])
+    sync_engine._sincronizar_vendas_thread_worker(req, "tenant-test", job["id"], "worker")
+
+    failed = queue.get_job(job["id"])
+    assert failed["status"] == "retry" and failed["next_attempt"] == now + delay
+    claim = queue.claim("next-worker", now=now + 1)
+    if status == 429:
+        assert failed["last_error"] == BLING_RATE_LIMIT_MESSAGE
+        assert claim is None
+    else:
+        assert claim["id"] == queued["id"]
+
+
 def test_queue_retoma_apos_reconexao_sem_reenfileirar_nem_perder_dias(tmp_path, monkeypatch):
     from contextlib import nullcontext
-    from backend.modules.vendas import composition_sync, sync_engine, sync_queue
+    from threading import Event
+    from backend.modules.vendas import composition_sync, sync_automation, sync_engine, sync_queue
     from backend.modules.vendas.sync_queue import SyncQueue
 
     import time
@@ -620,14 +666,21 @@ def test_queue_retoma_apos_reconexao_sem_reenfileirar_nem_perder_dias(tmp_path, 
     sync_engine._sincronizar_vendas_thread_worker(req, "tenant-test", job["id"], "initial")
 
     failed = queue.get_job(job["id"])
-    assert failed["status"] == "retry"
+    assert failed["status"] == "blocked" and failed["next_attempt"] is None
+    assert queue.claim("early-collector") is None
     assert failed["dias_concluidos"] == ["2026-10-01"]
     assert failed["resultados_dias"]["2026-10-01"] == {"vendas": 2}
     assert "Reconecte a loja em Lojas e APIs" in failed["last_error"]
     assert calls == []
 
     cfg.update(connected=True, oauth_invalid=False, status="conectado", access_token="access-reconnected")
-    clock[0] = failed["next_attempt"]
+    clock[0] += sync_queue.INTERVAL_SECONDS
+    monkeypatch.setattr(sync_automation, "SyncQueue", lambda _tenant: queue)
+    monkeypatch.setattr(sync_automation, "_STORE_CHECK_AUTH", {})
+    monkeypatch.setattr(sync_automation, "_STOP", Event())
+    grant = queue.claim_connection_check("connection-check")
+    assert [entry["store_id"] for entry in grant["stores"]] == ["store-a"]
+    sync_automation._run_connection_check("tenant-test", "connection-check", grant)
     resumed = queue.claim("automatic-retry")
     assert resumed["id"] == job["id"]
     sync_engine._sincronizar_vendas_thread_worker(req, "tenant-test", job["id"], "automatic-retry")

@@ -85,6 +85,31 @@ def test_five_stores_are_durable_even_when_only_four_can_start(isolated, monkeyp
     assert queue.summary()["habilitadas"] == 0
 
 
+def test_progress_shows_shared_rate_limit_until_the_manual_period_can_start(isolated, monkeypatch):
+    current_time = 1800000000
+    monkeypatch.setattr(progress.time, "time", lambda: current_time)
+    queue = SyncQueue("tenant-a")
+    history = queue.enqueue("store-a", "A", "2026-10-01", "2026-10-02")
+    queue.claim("worker")
+    queue.fail_job(history["id"], "worker", "Limite da integração.", rate_limited=True, retry_after=60)
+    requested = queue.enqueue("store-a", "A", "2026-10-03", "2026-10-03")
+    assert queue.get_job(requested["id"])["status"] == "queued"
+    assert queue.claim("early") is None
+
+    state = progress.progresso_sincronizacao_vendas("tenant-a")
+    assert not state["active"] and state["active_jobs"] == []
+    assert state["progress"]["etapa"] == "Pendente"
+    assert {(job["status"], job["next_attempt"]) for job in state["automacao"]["jobs"]} == {
+        ("retry", current_time + 60)
+    }
+
+    current_time += 60
+    resumed = progress.progresso_sincronizacao_vendas("tenant-a")
+    assert resumed["active"]
+    assert any(job["id"] == requested["id"] and job["status"] == "queued" for job in resumed["active_jobs"])
+    assert queue.claim("worker")["id"] == requested["id"]
+
+
 def _bind(job, queue, owner):
     SYNC_THREAD_CONTEXT.job_id = job["id"]
     SYNC_THREAD_CONTEXT.queue_job = job

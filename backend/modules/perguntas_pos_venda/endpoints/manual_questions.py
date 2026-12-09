@@ -57,17 +57,21 @@ def _manual_generation_scope(
     return scope
 
 
-def _generation_unavailable_response(exc: PerguntasIARespostaIndisponivel) -> JSONResponse:
-    failures = safe_research_failures(getattr(exc, "research_failures", None))
-    if not failures:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    return JSONResponse(
-        status_code=503,
-        content={
-            "detail": "A pesquisa nao permitiu concluir um rascunho para revisao.",
-            "research_failures": failures,
-        },
+def _manual_generation_context(canonical, contexto):
+    context_status = canonical.get("context_status") or {}
+    warnings = ([perguntas_generation_preflight.HISTORY_TRUNCATED_WARNING]
+                if canonical.get("history_truncated") else [])
+    if context_status.get("warning"):
+        warnings.append(str(context_status["warning"]))
+    hub_status = perguntas_pos_venda_codex.context_hub_status(
+        contexto if isinstance(contexto, dict) else {}
     )
+    if hub_status.get("warning"):
+        warnings.append(str(hub_status["warning"]))
+    if isinstance(contexto, dict):
+        contexto["context_status"] = context_status
+        contexto["context_hub_status"] = hub_status
+    return context_status, hub_status, warnings
 
 
 def ml_perguntas_gerar_resposta_manual(
@@ -167,20 +171,17 @@ def ml_perguntas_gerar_resposta_manual(
     try:
         resposta, cfg, contexto = _perguntas_ia_gerar_resposta(client_id, loja, cfg, pergunta, item)
     except PerguntasIARespostaIndisponivel as exc:
-        return _generation_unavailable_response(exc)
-    context_status = canonical.get("context_status") or {}
-    warnings = ([perguntas_generation_preflight.HISTORY_TRUNCATED_WARNING]
-                if canonical.get("history_truncated") else [])
-    if context_status.get("warning"):
-        warnings.append(str(context_status["warning"]))
-    hub_status = perguntas_pos_venda_codex.context_hub_status(
-        contexto if isinstance(contexto, dict) else {}
-    )
-    if hub_status.get("warning"):
-        warnings.append(str(hub_status["warning"]))
-    if isinstance(contexto, dict):
-        contexto["context_status"] = context_status
-        contexto["context_hub_status"] = hub_status
+        failures = safe_research_failures(getattr(exc, "research_failures", None))
+        if failures:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": "A pesquisa nao permitiu concluir um rascunho para revisao.",
+                    "research_failures": failures,
+                },
+            )
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    context_status, hub_status, warnings = _manual_generation_context(canonical, contexto)
     return {
         "success": True, "loja": loja,
         "question_id": str(pergunta.get("id") or "").strip(),

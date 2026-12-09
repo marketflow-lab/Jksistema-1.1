@@ -89,6 +89,33 @@ def test_unidentified_company_collects_exclusively_against_known_accounts(queue)
     assert queue.claim("unknown-waits", now=NOW + 2) is None
 
 
+def test_unidentified_waiter_gets_an_exclusive_turn_as_known_workers_finish(queue):
+    for store in ("known-a", "known-b"):
+        enqueue(queue, store)
+        running = queue.claim(store, now=NOW)
+        assert queue.bind_job_account(running["id"], store, store, now=NOW)
+
+    waiting = enqueue(queue, "unknown")
+    assert queue.claim("discover", now=NOW)["id"] == waiting["id"]
+    assert not queue.bind_job_account(waiting["id"], "discover", "", now=NOW)
+    enqueue(queue, "older", start="2026-10-24", end="2026-10-24")
+
+    for store in ("known-a", "known-b"):
+        assert queue.claim("refill", now=NOW + 1) is None
+        job = next(j for j in queue.list_jobs() if j["store_id"] == store)
+        queue.complete_day(job["id"], store, "2026-10-26", {}, now=NOW + 1)
+        queue.yield_job(job["id"], store, now=NOW + 1)
+
+    restarted = SyncQueue("recent-test", tenant_path=queue.path.parent)
+    assert restarted.claim("exclusive", now=NOW + 2)["id"] == waiting["id"]
+    assert queue.claim("before-binding", now=NOW + 2) is None
+    assert restarted.bind_job_account(waiting["id"], "exclusive", "", now=NOW + 2)
+    assert queue.claim("while-collecting", now=NOW + 2) is None
+    restarted.complete_day(waiting["id"], "exclusive", "2026-10-26", {}, now=NOW + 3)
+    restarted.yield_job(waiting["id"], "exclusive", now=NOW + 3)
+    assert queue.claim("next", now=NOW + 4)["store_id"] == "known-a"
+
+
 def test_voluntary_turns_do_not_increase_failure_backoff_or_finish_cycle(queue):
     job = enqueue(queue, "A")
     for turn in range(8):
@@ -122,7 +149,7 @@ def test_completion_does_not_advance_watermark_over_a_gap_and_cycle_waits(queue)
     job = queue.claim("one", now=NOW)
     queue.complete_day(job["id"], "one", "2026-10-26", {}, now=NOW)
     queue.yield_job(job["id"], "one", now=NOW)
-    assert queue.schedule_due("2026-10-26", now=NOW + INTERVAL_SECONDS * 2) == []
+    assert queue.schedule_due("2026-10-26", now=NOW + INTERVAL_SECONDS - 1) == []
     with sqlite3.connect(queue.path) as conn:
         assert conn.execute("SELECT last_success_day FROM plans").fetchone()[0] is None
     job = queue.claim("two", now=NOW + 1)

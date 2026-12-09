@@ -64,6 +64,7 @@ const context = {
     }
 };
 vm.createContext(context);
+vm.runInContext(periodoSource.slice(periodoSource.indexOf('function possuiColetaEmExecucaoVendas('), periodoSource.indexOf('const mensagemVerificacaoConexoesVendas')), context);
 vm.runInContext(runtimeSource, context, { filename: 'runtime.js' });
 vm.runInContext(syncSource.slice(0, syncSource.indexOf('function aguardarProximoFrame()')), context, { filename: 'sync.js#fetch' });
 

@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .sync_config import MAX_CONCURRENT_ACCOUNTS, UNKNOWN_ACCOUNT_ID
+from .sync_config import BLING_RATE_LIMIT_MESSAGE, BLING_RECONNECT_MESSAGE, MAX_CONCURRENT_ACCOUNTS, UNKNOWN_ACCOUNT_ID
 
 
 INTERVAL_SECONDS = 15 * 60
@@ -136,6 +136,25 @@ class SyncQueue:
             ):
                 if name not in job_columns:
                     conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {definition}")
+            if "rate_limited_until" not in job_columns:
+                conn.execute("ALTER TABLE jobs ADD COLUMN rate_limited_until REAL")
+                # Legacy queues stored only the sanitized message and retry time.
+                conn.execute("""UPDATE jobs SET rate_limited_until = CASE
+                    WHEN status = 'retry' THEN COALESCE(next_attempt, 0) ELSE 0 END
+                    WHERE last_error = ? AND status != 'complete'""", (BLING_RATE_LIMIT_MESSAGE,))
+                conn.execute("""CREATE INDEX IF NOT EXISTS jobs_rate_limited_until ON jobs(rate_limited_until)
+                    WHERE rate_limited_until IS NOT NULL""")
+            if "reconnect_check_at" not in job_columns:
+                conn.execute("ALTER TABLE jobs ADD COLUMN reconnect_check_at REAL")
+                # Older versions retried each period separately after a definitive 401.
+                # Preserve a verified recovery, manual pauses, and work already leased.
+                for row in conn.execute("""SELECT j.*, a.error_signature AS acknowledged
+                    FROM jobs j LEFT JOIN connection_alert_ack a ON a.job_id = j.id
+                    WHERE j.status = 'retry' AND j.last_error = ?""", (BLING_RECONNECT_MESSAGE,)).fetchall():
+                    if row["acknowledged"] != self._error_signature(row):
+                        conn.execute("""UPDATE jobs SET status = 'blocked',
+                            reconnect_check_at = COALESCE(next_attempt, 0), next_attempt = NULL
+                            WHERE id = ?""", (row["id"],))
             conn.execute("""CREATE TABLE IF NOT EXISTS sync_revision (
                 singleton INTEGER PRIMARY KEY CHECK(singleton = 1), value INTEGER NOT NULL)""")
             conn.execute("INSERT OR IGNORE INTO sync_revision (singleton, value) VALUES (1, 0)")
@@ -226,6 +245,8 @@ class SyncQueue:
         if row is None:
             raise ValueError("Sincronizacao nao encontrada.")
         job = dict(row)
+        job.pop("reconnect_check_at", None)
+        job.pop("rate_limited_until", None)
         job["job_id"] = job["cycle_id"] = job["id"]
         job["forcar_resync"] = bool(job["forcar_resync"])
         job["automatico"] = bool(job["automatico"])
@@ -425,13 +446,20 @@ class SyncQueue:
             identity.append("history")
         signature = hashlib.sha256(json.dumps(identity,
                                              separators=(",", ":")).encode()).hexdigest()
-        old = conn.execute("SELECT id, status FROM jobs WHERE signature = ? AND status != 'complete'",
+        old = conn.execute("""SELECT id, status, reconnect_check_at, requires_session FROM jobs
+            WHERE signature = ? AND status != 'complete'""",
                            (signature,)).fetchone()
         if old:
             conn.execute("UPDATE jobs SET batch_number = ? WHERE id = ?", (batch_number, old["id"]))
-            if old["status"] != "running":
+            if (old["status"] == "blocked" and old["reconnect_check_at"] is not None
+                    and bool(old["requires_session"]) == bool(requires_session)):
+                # Explicit requests also schedule a connection check. Keep the
+                # collection parked until the provider confirms this store.
+                conn.execute("UPDATE jobs SET loja = ?, automatico = ? WHERE id = ?",
+                             (loja, int(automatic), old["id"]))
+            elif old["status"] != "running":
                 conn.execute("""UPDATE jobs SET status = 'queued', next_attempt = ?,
-                    owner = NULL, lease_until = NULL, updated_at = ?, loja = ?, automatico = ?,
+                    owner = NULL, lease_until = NULL, reconnect_check_at = NULL, updated_at = ?, loja = ?, automatico = ?,
                     requires_session = ? WHERE id = ?""",
                              (now, now, loja, int(automatic), int(requires_session), old["id"]))
                 self._reuse_completed_days(conn, old["id"], now)
@@ -489,6 +517,8 @@ class SyncQueue:
             job = self._enqueue(conn, store_id, loja, str(start), str(end),
                                 forcar_resync, automatico, kind, now, requires_session, batch_number=batch_number)
             if verify_connections:
+                conn.execute("""UPDATE jobs SET reconnect_check_at = 0 WHERE store_id = ?
+                    AND status = 'blocked' AND reconnect_check_at IS NOT NULL""", (store_id,))
                 self._request_connection_check(conn, requires_session=requires_session)
             return job
 
@@ -500,6 +530,22 @@ class SyncQueue:
             if not acquired:
                 return None
             return self._claim(owner, now, lease_seconds, limit, exclude_store_ids)
+
+    @staticmethod
+    def _rate_limit_deadlines(conn, now):
+        """An active provider cooldown covers the store and known aliases in this tenant."""
+        rows = conn.execute("""WITH throttled AS (
+                SELECT store_id, account_id, rate_limited_until AS deadline
+                FROM jobs WHERE rate_limited_until > ?
+            ), affected AS (
+                SELECT store_id, deadline FROM throttled
+                UNION ALL
+                SELECT DISTINCT j.store_id, t.deadline FROM throttled t
+                JOIN jobs j ON j.account_id = t.account_id WHERE t.account_id != ?
+            )
+            SELECT store_id, MAX(deadline) FROM affected GROUP BY store_id""",
+            (now, UNKNOWN_ACCOUNT_ID))
+        return dict(rows)
 
     def _claim(self, owner, now, lease_seconds, limit, exclude_store_ids):
         with self._transaction() as conn:
@@ -515,14 +561,13 @@ class SyncQueue:
                 OR (status = 'running' AND COALESCE(lease_until, 0) <= ?)
                 ORDER BY created_at, rowid""", (now, now)).fetchall()
             busy = {row["store_id"] for row in active} | {str(value) for value in exclude_store_ids}
+            busy.update(self._rate_limit_deadlines(conn, now))
             busy_accounts = {row["account_id"] for row in active if row["account_id"]}
             if UNKNOWN_ACCOUNT_ID in busy_accounts:
                 return None
             candidates = []
             for order, row in enumerate(rows):
                 if row["store_id"] in busy or row["account_id"] in busy_accounts:
-                    continue
-                if row["account_id"] == UNKNOWN_ACCOUNT_ID and active:
                     continue
                 self._reuse_completed_days(conn, row["id"], now)
                 day = self._next_pending_day(conn, row, now)
@@ -531,6 +576,16 @@ class SyncQueue:
             row = max(candidates, key=lambda item: item[:4])[-1] if candidates else None
             if row is None:
                 return None
+            account_id = row["account_id"]
+            if account_id == UNKNOWN_ACCOUNT_ID:
+                # An outstanding connection check may run beside other stores.
+                # For a ready collector, let existing leases drain before admitting
+                # another day of lower-priority work. Reserve the empty queue
+                # through account resolution so the dispatcher cannot refill it.
+                if any(alert["store_id"] == row["store_id"] for alert in self._connection_alert_rows(conn)):
+                    account_id = None
+                elif active:
+                    return None
             # Coverage may have improved while this period waited behind an
             # earlier job for the store. Import before the worker takes its snapshot.
             self._reuse_completed_days(conn, row["id"], now)
@@ -539,13 +594,9 @@ class SyncQueue:
                                         (row["id"],)).fetchone()
             transfer_ack = bool(previous["last_error"] and acknowledged and
                                 acknowledged[0] == self._error_signature(previous))
-            # An unknown account from an earlier turn is not a current collection
-            # lease. Resolve it again after this store's own preflight; binding an
-            # unknown account below still excludes every actual collector.
             conn.execute("""UPDATE jobs SET status = 'running', owner = ?, lease_until = ?,
-                account_id = CASE WHEN account_id = ? THEN NULL ELSE account_id END,
-                attempts = attempts + 1, updated_at = ? WHERE id = ?""",
-                         (str(owner), now + lease_seconds, UNKNOWN_ACCOUNT_ID, now, row["id"]))
+                account_id = ?, attempts = attempts + 1, updated_at = ? WHERE id = ?""",
+                         (str(owner), now + lease_seconds, account_id, now, row["id"]))
             job = self._job(conn, row["id"])
             if transfer_ack:
                 # Starting collection does not create another provider error.
@@ -576,11 +627,14 @@ class SyncQueue:
             busy = any(account_id == UNKNOWN_ACCOUNT_ID or row["account_id"] in (account_id, UNKNOWN_ACCOUNT_ID)
                        for row in active)
             conn.execute("UPDATE jobs SET account_id = ? WHERE store_id = ?", (account_id, job["store_id"]))
-            if busy:
+            # A new alias can first become identifiable after its job was claimed.
+            deadline = self._rate_limit_deadlines(conn, now).get(job["store_id"])
+            if busy or deadline is not None:
                 conn.execute("""UPDATE jobs SET status = 'queued', owner = NULL, lease_until = NULL,
                     waiting_since = COALESCE(waiting_since, created_at), next_attempt = ?, updated_at = ?
-                    WHERE id = ?""", (now, now, job_id))
-            return not bool(busy)
+                    WHERE id = ?""", (deadline or now, now, job_id))
+                return False
+            return True
 
     def yield_job(self, job_id, owner, *, now=None):
         """Release a successful daily turn without completing or failing the cycle."""
@@ -645,7 +699,9 @@ class SyncQueue:
                 VALUES (?, ?, ?, ?, ?, ?)""", (job_id, day, json.dumps(counts), now, started, database_name))
             if inserted.rowcount:
                 conn.execute("UPDATE sync_revision SET value = value + 1 WHERE singleton = 1")
-            conn.execute("UPDATE jobs SET updated_at = ?, consecutive_failures = 0 WHERE id = ?", (now, job_id))
+            conn.execute("""UPDATE jobs SET updated_at = ?, consecutive_failures = 0,
+                last_error = CASE WHEN rate_limited_until IS NULL THEN last_error ELSE NULL END,
+                rate_limited_until = NULL WHERE id = ?""", (now, job_id))
             return self._job(conn, job_id)
 
     def complete_job(self, job_id, owner, now=None, today=None):
@@ -659,7 +715,8 @@ class SyncQueue:
                                            if day <= str(eligible_end)]) != eligible_count):
                 raise ValueError("Ainda existem dias sem conferencia concluida.")
             conn.execute("""UPDATE jobs SET status = 'complete', owner = NULL, lease_until = NULL,
-                last_error = NULL, next_attempt = NULL, updated_at = ?, completed_at = ? WHERE id = ?""",
+                last_error = NULL, rate_limited_until = NULL, next_attempt = NULL,
+                updated_at = ?, completed_at = ? WHERE id = ?""",
                          (now, now, job_id))
             if job["kind"] == "history":
                 cursor = str(_date(job["data_fim"]) + dt.timedelta(days=1))
@@ -680,7 +737,8 @@ class SyncQueue:
                              (next_due, now, watermark, job["store_id"]))
             return self._job(conn, job_id)
 
-    def fail_job(self, job_id, owner, message, retryable=True, retry_after=None, now=None):
+    def fail_job(self, job_id, owner, message, retryable=True, retry_after=None, now=None, *,
+                 reconnect_required=False, rate_limited=False):
         """message must be a sanitized operational label; retry_after is seconds."""
         with self._transaction() as conn:
             now = _time(now)
@@ -688,12 +746,14 @@ class SyncQueue:
             delay = min(INTERVAL_SECONDS, 15 * 2 ** min(6, job["consecutive_failures"]))
             if retry_after is not None:
                 delay = max(1, float(retry_after))
+            retryable = retryable and not reconnect_required
             conn.execute("DELETE FROM connection_alert_ack WHERE job_id = ?", (job_id,))
-            conn.execute("""UPDATE jobs SET status = ?, last_error = ?, next_attempt = ?,
-                owner = NULL, lease_until = NULL, consecutive_failures = consecutive_failures + 1,
-                updated_at = ? WHERE id = ?""",
+            conn.execute("""UPDATE jobs SET status = ?, last_error = ?, next_attempt = ?, reconnect_check_at = ?,
+                rate_limited_until = ?, owner = NULL, lease_until = NULL,
+                consecutive_failures = consecutive_failures + 1, updated_at = ? WHERE id = ?""",
                          ("retry" if retryable else "blocked", str(message)[:240],
-                          now + delay if retryable else None, now, job_id))
+                          now + delay if retryable else None, now + INTERVAL_SECONDS if reconnect_required else None,
+                          now + delay if rate_limited else None, now, job_id))
             return self._job(conn, job_id)
 
     @staticmethod
@@ -708,7 +768,8 @@ class SyncQueue:
         with self._connection() as conn:
             rows = conn.execute("""SELECT j.*, a.error_signature AS acknowledged_error
                 FROM jobs j LEFT JOIN connection_alert_ack a ON a.job_id = j.id
-                WHERE j.store_id = ? AND j.status != 'complete' AND j.last_error IS NOT NULL""",
+                WHERE j.store_id = ? AND j.status != 'complete' AND j.last_error IS NOT NULL
+                    AND j.rate_limited_until IS NULL""",
                                 (store_id,)).fetchall()
             return [{"id": row["id"], "signature": self._error_signature(row)}
                     for row in rows if row["acknowledged_error"] != self._error_signature(row)]
@@ -716,7 +777,7 @@ class SyncQueue:
     def _connection_alert_rows(self, conn):
         rows = conn.execute("""SELECT j.*, a.error_signature AS acknowledged_error
             FROM jobs j LEFT JOIN connection_alert_ack a ON a.job_id = j.id
-            WHERE j.status != 'complete' AND j.last_error IS NOT NULL
+            WHERE j.status != 'complete' AND j.last_error IS NOT NULL AND j.rate_limited_until IS NULL
             ORDER BY j.store_id, j.created_at, j.rowid""").fetchall()
         return [row for row in rows if row["acknowledged_error"] != self._error_signature(row)]
 
@@ -738,9 +799,17 @@ class SyncQueue:
                         AND requires_session = 1) THEN 1 ELSE 0 END
                 WHERE singleton = 1""", (int(bool(requires_session)),))
 
-    def connection_check_pending(self):
+    @staticmethod
+    def _stores_due_for_reconnect_check(conn, now):
+        stores = {row[0] for row in conn.execute("""SELECT DISTINCT store_id FROM jobs
+            WHERE status = 'blocked' AND reconnect_check_at <= ?""", (now,))}
+        if stores:
+            stores.difference_update(SyncQueue._rate_limit_deadlines(conn, now))
+        return stores
+
+    def connection_check_pending(self, now=None):
         with self._connection() as conn:
-            return self._connection_check_pending(conn)
+            return self._connection_check_pending(conn) or bool(self._stores_due_for_reconnect_check(conn, _time(now)))
 
     @staticmethod
     def _owns_connection_check(conn, owner, generation, now):
@@ -754,8 +823,13 @@ class SyncQueue:
             raise ValueError("Executor e duracao de concessao validos sao obrigatorios.")
         with self._transaction() as conn:
             now = _time(now)
-            if not self._connection_check_pending(conn):
-                return None
+            due_stores = self._stores_due_for_reconnect_check(conn, now)
+            reconnect_only = not self._connection_check_pending(conn)
+            if reconnect_only:
+                if not due_stores:
+                    return None
+                conn.execute("""UPDATE connection_check_state SET requested_generation = requested_generation + 1
+                    WHERE singleton = 1""")
             state = conn.execute("SELECT * FROM connection_check_state WHERE singleton = 1").fetchone()
             if state["owner"] is not None and (state["lease_until"] or 0) > now:
                 return None
@@ -765,7 +839,18 @@ class SyncQueue:
                 claimed_generation = ?, owner = ?, lease_until = ? WHERE singleton = 1""",
                          (generation, generation, str(owner), now + lease_seconds))
             stores = {}
+            limited = self._rate_limit_deadlines(conn, now)
             for row in self._connection_alert_rows(conn):
+                if row["store_id"] in limited:
+                    continue
+                waiting_for_reconnect = row["status"] == "blocked" and row["reconnect_check_at"] is not None
+                if reconnect_only and not waiting_for_reconnect:
+                    continue
+                if waiting_for_reconnect:
+                    if row["store_id"] not in due_stores:
+                        continue
+                    conn.execute("UPDATE jobs SET reconnect_check_at = ? WHERE id = ?",
+                                 (now + INTERVAL_SECONDS, row["id"]))
                 store = stores.setdefault(row["store_id"], {
                     "store_id": row["store_id"], "loja": row["loja"],
                     "data_inicio": row["data_inicio"], "data_fim": row["data_fim"],
@@ -796,6 +881,15 @@ class SyncQueue:
                          (now + lease_seconds,))
             return True
 
+    @staticmethod
+    def _acknowledge_connection(conn, row, signature, now):
+        conn.execute("""INSERT INTO connection_alert_ack VALUES (?, ?, ?)
+            ON CONFLICT(job_id) DO UPDATE SET error_signature = excluded.error_signature,
+                verified_at = excluded.verified_at""", (row["id"], signature, now))
+        if row["status"] == "blocked" and row["reconnect_check_at"] is not None:
+            conn.execute("""UPDATE jobs SET status = 'queued', next_attempt = ?, updated_at = ?,
+                reconnect_check_at = NULL WHERE id = ?""", (now, now, row["id"]))
+
     def acknowledge_checked_connection(self, owner, generation, store_id, alerts, now=None):
         """Recognize observed errors under the batch lease, including paused jobs."""
         count = 0
@@ -809,9 +903,7 @@ class SyncQueue:
                                    (alert["id"], store_id)).fetchone()
                 if row is None or self._error_signature(row) != alert["signature"]:
                     continue
-                conn.execute("""INSERT INTO connection_alert_ack VALUES (?, ?, ?)
-                    ON CONFLICT(job_id) DO UPDATE SET error_signature = excluded.error_signature,
-                        verified_at = excluded.verified_at""", (row["id"], alert["signature"], now))
+                self._acknowledge_connection(conn, row, alert["signature"], now)
                 count += 1
         return count
 
@@ -838,8 +930,8 @@ class SyncQueue:
     def acknowledge_connection_alerts(self, job_id, owner, store_id, alerts, *, expected_attempts, now=None):
         """Dismiss only observed warnings after a real provider check, keeping history.
 
-        This never completes work, changes scheduling or edits checkpoints. A
-        lost lease or an error from a newer attempt cannot be acknowledged.
+        Only periods waiting for provider reauthorization are requeued. A lost
+        lease or an error from a newer attempt cannot be acknowledged.
         """
         count = 0
         with self._transaction() as conn:
@@ -857,9 +949,7 @@ class SyncQueue:
                                    (alert["id"], store_id)).fetchone()
                 if row is None or self._error_signature(row) != alert["signature"]:
                     continue
-                conn.execute("""INSERT INTO connection_alert_ack VALUES (?, ?, ?)
-                    ON CONFLICT(job_id) DO UPDATE SET error_signature = excluded.error_signature,
-                        verified_at = excluded.verified_at""", (row["id"], alert["signature"], now))
+                self._acknowledge_connection(conn, row, alert["signature"], now)
                 count += 1
         return count
 
@@ -899,6 +989,14 @@ class SyncQueue:
                 SET completed_generation = requested_generation, requires_session = 0,
                     owner = NULL, lease_until = NULL WHERE singleton = 1""")
 
+    def store_names_with_completed_days(self, store_id):
+        """Return historical names associated with acknowledged days for this store."""
+        with self._connection() as conn:
+            rows = conn.execute("""SELECT DISTINCT j.loja FROM jobs j
+                WHERE j.store_id = ? AND EXISTS (SELECT 1 FROM days d WHERE d.job_id = j.id)""",
+                                (store_id,))
+            return {row[0] for row in rows}
+
     def list_jobs(self):
         with self._connection() as conn:
             return [self._job(conn, row[0]) for row in
@@ -924,7 +1022,10 @@ class SyncQueue:
         with self._transaction() as conn:
             plans = conn.execute("SELECT * FROM plans WHERE enabled = 1 ORDER BY store_id").fetchall()
             confirmed_today = self._current_day_confirmations(conn, today, midnight, now) if plans else {}
+            limited = self._rate_limit_deadlines(conn, now)
             for plan in plans:
+                if plan["store_id"] in limited:
+                    continue
                 start = _date(plan["data_inicio"])
                 if start > today:
                     continue
@@ -933,17 +1034,26 @@ class SyncQueue:
                 if next_due > now and next_due >= first_due_from_today:
                     continue
                 pending = conn.execute("""
-                    SELECT j.id, j.data_fim, j.attempts, j.last_error, a.error_signature
+                    SELECT j.id, j.data_inicio, j.data_fim, j.attempts, j.last_error, j.rate_limited_until,
+                           a.error_signature, d.day AS collected_today
                     FROM jobs j LEFT JOIN connection_alert_ack a ON a.job_id = j.id
+                    LEFT JOIN days d ON d.job_id = j.id AND d.day = ?
+                        AND d.collection_started_at >= ? AND d.collection_started_at <= d.completed_at
+                        AND d.completed_at <= ?
                     WHERE j.store_id = ? AND j.status NOT IN ('complete', 'paused')
-                """, (plan["store_id"],)).fetchall()
+                """, (today_iso, midnight, now, plan["store_id"])).fetchall()
                 if pending:
-                    # Keep retry/backoff on unresolved errors. After connection
-                    # recovery, let today's first turn run ahead of older work
-                    # without replacing its requests, leases or checkpoints.
-                    if plan["store_id"] in confirmed_today or any(
-                        row["data_fim"] >= today_iso or (
-                            row["last_error"] and row["error_signature"] != self._error_signature(row)
+                    # An acknowledged current day in a longer job will never
+                    # run again in that job. Refresh it in a separate daily turn
+                    # after the normal interval, preserving the historical work.
+                    last_today = confirmed_today.get(plan["store_id"])
+                    if last_today is not None and now < last_today + INTERVAL_SECONDS:
+                        continue
+                    if any(
+                        (row["data_inicio"] <= today_iso <= row["data_fim"] and
+                         (not row["collected_today"] or row["data_inicio"] == row["data_fim"])) or (
+                            row["last_error"] and row["rate_limited_until"] is None
+                            and row["error_signature"] != self._error_signature(row)
                         )
                         for row in pending
                     ):
@@ -979,7 +1089,14 @@ class SyncQueue:
             batch_number = conn.execute("SELECT batch_number FROM sync_revision WHERE singleton = 1").fetchone()[0]
             acknowledgements = {row["job_id"]: row["error_signature"] for row in
                                 conn.execute("SELECT job_id, error_signature FROM connection_alert_ack")}
+            limited = self._rate_limit_deadlines(conn, current)
             for job in jobs:
+                deadline = limited.get(job["store_id"])
+                if deadline is not None and job["status"] in {"queued", "retry"}:
+                    # Report when the dispatcher can actually start this job.
+                    # Preserve its durable status so it resumes normally at expiry.
+                    job["status"] = "retry"
+                    job["next_attempt"] = max(job["next_attempt"] or 0, deadline)
                 job["aviso_conexao_verificado"] = bool(job["last_error"] and
                     acknowledgements.get(job["id"]) == self._error_signature(job))
                 job["proximo_dia"] = self._next_pending_day(conn, job, current) if job["status"] != "complete" else None

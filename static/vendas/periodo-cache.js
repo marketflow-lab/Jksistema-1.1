@@ -77,15 +77,17 @@ function setSyncButtons(isSyncing) {
     if (typeof atualizarControleAutomacaoVendas === 'function') atualizarControleAutomacaoVendas();
 }
 
-function possuiColetaAgendadaVendas(data) {
-    return !!data?.active || [...(data?.automacao?.jobs || []), ...(data?.automacao?.lojas || [])]
-        .some(item => ['queued', 'running'].includes(String(item?.status || '').toLowerCase()));
-}
-
 function possuiColetaEmExecucaoVendas(data) {
     return Number(data?.active_count) > 0
         || [...(data?.active_jobs || []), ...(data?.automacao?.jobs || []), ...(data?.automacao?.lojas || [])]
             .some(item => ['running', 'executando', 'em_execucao'].includes(String(item?.status || '').toLowerCase()));
+}
+
+function possuiColetaAgendadaVendas(data) {
+    const tarefas = [...(data?.active_jobs || []), ...(data?.automacao?.jobs || []), ...(data?.automacao?.lojas || [])];
+    if (possuiColetaEmExecucaoVendas(data) || tarefas.some(item => item?.status === 'queued')) return true;
+    // Serviços anteriores podem informar apenas o indicador geral de atividade.
+    return !!data?.active && !tarefas.some(item => item?.status) && data.active_count == null;
 }
 
 const mensagemVerificacaoConexoesVendas = 'Verificando conexões Bling com pendências...';
@@ -165,6 +167,11 @@ function resumoLojaSelecionadaSyncVendas(estados, dataReferencia) {
 function renderAutomacaoSyncVendas(data, painel = document.getElementById('syncPersistenteStatus')) {
     if (typeof atualizarControleAutomacaoVendas === 'function') atualizarControleAutomacaoVendas(data);
     if (!painel) return;
+    if (!data && vendasSyncMonitor.isUnavailable?.()) {
+        painel.className = 'status-bar vendas-sync-status';
+        painel.textContent = 'Não foi possível consultar o progresso das vendas. O sistema está tentando novamente.';
+        return;
+    }
     const automacao = data?.automacao;
     const verificandoConexoes = automacao?.verificando_conexoes === true;
     const coletando = possuiColetaEmExecucaoVendas(data);
@@ -236,8 +243,16 @@ function renderAutomacaoSyncVendas(data, painel = document.getElementById('syncP
         verificandoConexoes ? mensagemVerificacaoConexoesVendas : ''
     ].filter(Boolean))].join(' ');
     const etapa = mensagemEtapa ? `<div>${escaparHtmlVendas(mensagemEtapa)}</div>` : '';
-    const resumo = ['Todas as lojas', verificandoConexoes && !coletando
-        ? mensagemVerificacaoConexoesVendas : contagens].filter(Boolean).join(' · ');
+    let situacao = contagens;
+    if (verificandoConexoes && !coletando) {
+        situacao = mensagemVerificacaoConexoesVendas;
+    } else if (pendentes && !possuiColetaAgendadaVendas(data)) {
+        const bloqueada = estados.some(({ loja }) => loja.status === 'blocked');
+        const mensagem = alertasAtivos ? 'Há lojas que requerem atenção'
+            : bloqueada ? 'Há lojas com pendências' : 'Há tarefas aguardando nova tentativa';
+        situacao = [mensagem, contagens].filter(Boolean).join(' · ');
+    }
+    const resumo = ['Todas as lojas', situacao].filter(Boolean).join(' · ');
     painel.className = 'status-bar vendas-sync-status';
     substituirConteudoSyncVendas(painel, '<details class="vendas-sync-details vendas-sync-disclosure" data-sync-details="sync">'
         + `<summary><span class="vendas-sync-counts">${escaparHtmlVendas(resumo)}</span>${indicadorAlertas}<span class="vendas-sync-toggle">Detalhes</span></summary>`
@@ -366,7 +381,16 @@ const atualizadorConfirmadoVendas = criarAtualizadorConfirmadoVendas();
 function cancelarAtualizacaoConfirmadaVendas() { atualizadorConfirmadoVendas.cancel(); }
 
 function aplicarEstadoMonitorSyncVendas(data) {
-    if (!data) return;
+    if (!data) {
+        if (vendasSyncMonitor.isUnavailable?.()) {
+            renderAutomacaoSyncVendas(null);
+            if (!syncController && statusEl.querySelector?.('.vendas-sync-progress')) {
+                statusEl.className = 'status-bar';
+                statusEl.textContent = '';
+            }
+        }
+        return;
+    }
     atualizadorConfirmadoVendas.observe(data);
     renderAutomacaoSyncVendas(data);
     const automacao = data.automacao || {};
@@ -403,7 +427,7 @@ function aplicarEstadoMonitorSyncVendas(data) {
             renderProgresso(progresso, data.logs, statusEl, data.automacao?.lojas || []);
         } else {
             statusEl.className = 'status-bar loading';
-            statusEl.innerHTML = `${spinnerHtml}<strong>Aguardando resposta do servidor...</strong>`;
+            statusEl.innerHTML = `<div class="vendas-sync-progress">${spinnerHtml}<strong>Aguardando resposta do servidor...</strong></div>`;
         }
         return;
     }
@@ -419,9 +443,10 @@ function aplicarEstadoMonitorSyncVendas(data) {
         statusEl.className = 'status-bar';
         statusEl.textContent = corrigirTextoVendas(progresso?.mensagem || 'Sincronização pausada.');
     } else if (!loteLocalAtivo && (estavaVerificandoConexoes
-        || (etapa === 'pendente' && statusEl.querySelector?.('.vendas-sync-progress')))) {
+        || statusEl.querySelector?.('.vendas-sync-progress'))) {
         statusEl.className = 'status-bar';
-        statusEl.textContent = corrigirTextoVendas(progresso?.mensagem || 'Verificação encerrada. Acompanhe as pendências das lojas.');
+        statusEl.textContent = etapa === 'finalizado' || etapa === 'pendente' || estavaVerificandoConexoes
+            ? corrigirTextoVendas(progresso?.mensagem || 'Acompanhe a situação das lojas em Detalhes.') : '';
     }
 }
 

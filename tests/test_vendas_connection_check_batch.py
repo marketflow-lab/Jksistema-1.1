@@ -191,11 +191,11 @@ def test_failed_store_preserves_coverage_while_healthy_store_finishes(environmen
         value["thread"].join(timeout=5)
         assert not value["thread"].is_alive()
     saved = state.queue.get_job(failed_job["id"])
-    assert saved["status"] == "retry"
+    assert saved["status"] == ("blocked" if failure == "reconnect" else "retry")
     assert saved["dias_concluidos"] == [failed.data_inicio]
     assert saved["last_error"]
     assert state.queue.get_job(healthy_job["id"])["status"] == "complete"
-    assert saved["next_attempt"] is not None
+    assert (saved["next_attempt"] is None) == (failure == "reconnect")
 
 
 @pytest.mark.parametrize("failed_status", [401, 403, 429, 503])

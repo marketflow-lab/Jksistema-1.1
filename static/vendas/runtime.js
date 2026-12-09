@@ -391,6 +391,7 @@ function criarMonitorSyncVendas() {
     let timer = null;
     let inFlight = null;
     let started = false;
+    let waiters = 0;
     let failures = 0;
     let lastPayload = null;
     let completionSequence = 0;
@@ -411,7 +412,7 @@ function criarMonitorSyncVendas() {
 
     function schedule(delayMs) {
         clearTimer();
-        if (!started || document.visibilityState === 'hidden') return;
+        if ((!started && !waiters) || document.visibilityState === 'hidden') return;
         timer = setTimeout(() => {
             void refresh();
         }, Math.max(0, delayMs));
@@ -425,14 +426,13 @@ function criarMonitorSyncVendas() {
     }
 
     function cycleActive(payload) {
-        if (payload?.active || payload?.automacao?.verificando_conexoes) return true;
-        return [...(payload?.automacao?.jobs || []), ...(payload?.automacao?.lojas || [])]
-            .some(item => ['queued', 'running'].includes(String(item?.status || '').toLowerCase()));
+        return !!payload?.automacao?.verificando_conexoes || possuiColetaAgendadaVendas(payload);
     }
 
     function publish(payload) {
-        const wasActive = cycleActive(lastPayload);
-        const isActive = cycleActive(payload);
+        // A retentativa vencida ainda precisa de consultas rápidas até o worker assumir a loja.
+        const wasActive = lastPayload?.active || cycleActive(lastPayload);
+        const isActive = payload?.active || cycleActive(payload);
         lastPayload = payload;
         failures = 0;
         notify(payload);
@@ -454,10 +454,11 @@ function criarMonitorSyncVendas() {
             requestSequence += 1;
             inFlight = null;
             lastPayload = null;
+            failures = 0;
             payloadTenant = currentTenant;
         }
-        if (document.visibilityState === 'hidden') return lastPayload;
-        if (inFlight) return inFlight;
+        if (document.visibilityState === 'hidden') return failures ? null : lastPayload;
+        if (inFlight) return options.propagateError ? inFlight : inFlight.catch(() => null);
         clearTimer();
         const sequence = ++requestSequence;
         const controller = new AbortController();
@@ -479,20 +480,20 @@ function criarMonitorSyncVendas() {
                 failures += 1;
                 const retryIndex = Math.min(failures - 1, retryDelaysMs.length - 1);
                 schedule(retryDelaysMs[retryIndex]);
-                if (options.propagateError) throw error;
-                return lastPayload;
+                if (failures === 1) notify(null);
+                throw error;
             } finally {
                 if (sequence === requestSequence) { inFlight = null; requestController = null; }
             }
         })();
         inFlight = request;
-        return inFlight;
+        return options.propagateError ? request : request.catch(() => null);
     }
 
     function subscribe(listener, options = {}) {
         if (typeof listener !== 'function') return () => {};
         listeners.add(listener);
-        if (options.immediate !== false && lastPayload) listener(lastPayload);
+        if (options.immediate !== false && (lastPayload || failures)) listener(failures ? null : lastPayload);
         return () => listeners.delete(listener);
     }
 
@@ -509,27 +510,26 @@ function criarMonitorSyncVendas() {
         requestController = null;
         inFlight = null;
         lastPayload = null;
+        failures = 0;
     }
 
     function waitForInactive(options = {}) {
-        let sawActive = cycleActive(lastPayload);
         return new Promise((resolve, reject) => {
+            waiters += 1;
             let unsubscribe = () => {};
             let settled = false;
             const finish = (callback, value) => {
                 if (settled) return;
                 settled = true;
                 unsubscribe();
+                waiters -= 1;
+                if (!started && !waiters) clearTimer();
                 if (options.signal) options.signal.removeEventListener('abort', onAbort);
                 callback(value);
             };
             const onAbort = () => finish(reject, new DOMException('Operação cancelada.', 'AbortError'));
-            const onState = (payload, fresh = false) => {
-                if (cycleActive(payload)) {
-                    sawActive = true;
-                    return;
-                }
-                if (!sawActive && !fresh) return;
+            const onState = payload => {
+                if (!payload || cycleActive(payload)) return;
                 const etapa = String(payload?.progress?.etapa || '').toLowerCase();
                 if (etapa === 'erro') {
                     finish(reject, new Error(corrigirTextoVendas(payload?.progress?.mensagem || 'Erro na sincronização.')));
@@ -537,7 +537,7 @@ function criarMonitorSyncVendas() {
                 }
                 finish(resolve, payload);
             };
-            unsubscribe = subscribe(payload => onState(payload, false), { immediate: false });
+            unsubscribe = subscribe(onState, { immediate: false });
             if (options.signal) {
                 if (options.signal.aborted) {
                     onAbort();
@@ -545,9 +545,7 @@ function criarMonitorSyncVendas() {
                 }
                 options.signal.addEventListener('abort', onAbort, { once: true });
             }
-            void refresh({ propagateError: false }).then(payload => {
-                if (payload) onState(payload, true);
-            });
+            void refresh();
         });
     }
 
@@ -556,7 +554,7 @@ function criarMonitorSyncVendas() {
             clearTimer();
             return;
         }
-        if (started) void refresh();
+        if (started || waiters) void refresh();
     });
 
     return {
@@ -565,7 +563,8 @@ function criarMonitorSyncVendas() {
         refresh,
         subscribe,
         waitForInactive,
-        getLastPayload: () => payloadTenant === tenant() ? lastPayload : null,
+        getLastPayload: () => !failures && payloadTenant === tenant() ? lastPayload : null,
+        isUnavailable: () => failures > 0 && payloadTenant === tenant(),
         isRequestInFlight: () => !!inFlight
     };
 }

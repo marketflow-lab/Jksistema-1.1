@@ -296,10 +296,139 @@ def test_recovered_store_checks_today_before_finishing_older_retries(queue):
     claimed = queue.claim("today", now=now + 3)
     assert claimed["id"] == today["id"]
     finish(queue, claimed, "today", now=now + 4)
-    assert queue.schedule_due("2026-11-09", now=now + 1000) == []
+    assert queue.schedule_due("2026-11-09", now=now + 800) == []
     remaining = queue.claim("history", now=now + 1000)
     assert remaining["id"] == older["id"]
     assert remaining["dias_concluidos"] == ["2026-11-06"]
+
+
+def test_due_today_takes_first_turn_after_history_rate_limit_and_respects_repeated_429(queue):
+    now = stamp("2026-11-09")
+    history = enqueue(queue, start="2026-11-06", end="2026-11-08", automatico=True, now=now)
+    queue.claim("history", now=now)
+    queue.complete_day(history["id"], "history", "2026-11-06", {"vendas": 4}, now=now + 1)
+    queue.fail_job(history["id"], "history", "Limite temporário", rate_limited=True,
+                   retry_after=60, now=now + 2)
+
+    other = enqueue(queue, store="outra", now=now + 3)
+    assert queue.claim("other", now=now + 3)["id"] == other["id"]
+    finish(queue, other, "other", now=now + 4)
+    assert queue.connection_alerts(history["store_id"]) == []
+    assert queue.schedule_due("2026-11-09", now=now + 61) == []
+    assert queue.claim("early", now=now + 61) is None
+
+    restarted = SyncQueue("tenant-a", tenant_path=queue.path.parent)
+    today, = restarted.schedule_due("2026-11-09", now=now + 62)
+    assert today["data_inicio"] == today["data_fim"] == "2026-11-09"
+    assert not restarted.connection_check_pending(now=now + 62)
+    assert restarted.claim("today", now=now + 62)["id"] == today["id"]
+    restarted.fail_job(today["id"], "today", "Limite temporário", rate_limited=True,
+                       retry_after=90, now=now + 63)
+
+    requested = enqueue(restarted, start="2026-11-09", end="2026-11-09", automatico=True,
+                        verify_connections=True, now=now + 64)
+    assert requested["id"] == today["id"]
+    assert not restarted.connection_check_pending(now=now + 64)
+    assert restarted.claim("too-early-for-either-period", now=now + 152) is None
+    assert restarted.claim("today", now=now + 153)["id"] == today["id"]
+    finish(restarted, today, "today", now=now + 154)
+    remaining = restarted.claim("history", now=now + 155)
+    assert remaining["id"] == history["id"]
+    assert remaining["resultados_dias"]["2026-11-06"] == {"vendas": 4}
+
+
+def test_rate_limit_covers_known_and_newly_identified_aliases(queue):
+    old = enqueue(queue, store="known-alias", start="2026-10-01", end="2026-10-01", now=BASE)
+    queue.claim("old", now=BASE)
+    assert queue.bind_job_account(old["id"], "old", "company-a", now=BASE)
+    finish(queue, old, "old", now=BASE + 1)
+
+    limited = enqueue(queue, store="limited", start="2026-10-18", end="2026-10-18", now=BASE + 2)
+    queue.claim("limited", now=BASE + 2)
+    assert queue.bind_job_account(limited["id"], "limited", "company-a", now=BASE + 2)
+    queue.fail_job(limited["id"], "limited", "Limite temporário", rate_limited=True,
+                   retry_after=60, now=BASE + 3)
+    known = enqueue(queue, store="known-alias", start="2026-10-21", end="2026-10-21", now=BASE + 4)
+    new = enqueue(queue, store="new-alias", start="2026-10-20", end="2026-10-20", now=BASE + 5)
+    independent = enqueue(queue, store="independent", start="2026-10-19", end="2026-10-19", now=BASE + 6)
+
+    # The next store may only discover the shared identity after it has a lease.
+    assert queue.claim("discover", now=BASE + 7)["id"] == new["id"]
+    assert not queue.bind_job_account(new["id"], "discover", "company-a", now=BASE + 7)
+    assert queue.claim("independent", now=BASE + 8)["id"] == independent["id"]
+    assert queue.bind_job_account(independent["id"], "independent", None, now=BASE + 8)
+    finish(queue, independent, "independent", now=BASE + 9)
+    assert queue.claim("early", now=BASE + 62) is None
+    assert queue.claim("ready", now=BASE + 63)["id"] == known["id"]
+
+
+def test_rate_limit_leaves_another_connection_alert_for_the_same_store(queue):
+    denied = enqueue(queue, start="2026-10-01", end="2026-10-01", now=BASE)
+    queue.claim("denied", now=BASE)
+    queue.fail_job(denied["id"], "denied", "Verifique a permissão da loja.", retryable=False, now=BASE + 1)
+    limited = enqueue(queue, start="2026-10-02", end="2026-10-02", now=BASE + 2)
+    queue.claim("limited", now=BASE + 2)
+    queue.fail_job(limited["id"], "limited", "Limite temporário", rate_limited=True,
+                   retry_after=60, now=BASE + 3)
+
+    enqueue(queue, start="2026-10-03", end="2026-10-03", verify_connections=True, now=BASE + 64)
+    alerts = queue.connection_alerts(denied["store_id"])
+    assert [alert["id"] for alert in alerts] == [denied["id"]]
+    batch = queue.claim_connection_check("checker", now=BASE + 64)
+    assert [(store["store_id"], store["alerts"]) for store in batch["stores"]] == [(denied["store_id"], alerts)]
+
+
+def test_legacy_rate_limit_migrates_with_its_retry_deadline_and_saved_days(queue):
+    from backend.modules.vendas.sync_config import BLING_RATE_LIMIT_MESSAGE
+
+    history = enqueue(queue, automatico=True, now=BASE)
+    queue.claim("old-worker", now=BASE)
+    queue.complete_day(history["id"], "old-worker", "2026-10-01", {"vendas": 2}, now=BASE + 1)
+    queue.fail_job(history["id"], "old-worker", BLING_RATE_LIMIT_MESSAGE, retry_after=30, now=BASE + 2)
+    unrelated = enqueue(queue, store="other", now=BASE + 3)
+    queue.claim("other-worker", now=BASE + 3)
+    queue.fail_job(unrelated["id"], "other-worker", BLING_RATE_LIMIT_MESSAGE + " (outro aviso)",
+                   retryable=False, now=BASE + 4)
+    with sqlite3.connect(queue.path) as conn:
+        conn.execute("DROP INDEX IF EXISTS jobs_rate_limited_until")
+        conn.execute("ALTER TABLE jobs DROP COLUMN rate_limited_until")
+
+    migrated = SyncQueue("tenant-a", tenant_path=queue.path.parent)
+    assert migrated.get_job(history["id"])["resultados_dias"]["2026-10-01"] == {"vendas": 2}
+    assert migrated.connection_alerts(history["store_id"]) == []
+    assert [alert["id"] for alert in migrated.connection_alerts(unrelated["store_id"])] == [unrelated["id"]]
+    assert migrated.schedule_due("2026-10-21", now=BASE + 31) == []
+    assert migrated.claim("early", now=BASE + 31) is None
+    today, = migrated.schedule_due("2026-10-21", now=BASE + 32)
+    assert today["data_inicio"] == today["data_fim"] == "2026-10-21"
+    assert migrated.claim("worker", now=BASE + 32)["id"] == today["id"]
+
+
+@pytest.mark.parametrize("history_end", ["2026-11-08", "2026-11-09"])
+def test_due_today_refresh_continues_alongside_pending_history(queue, history_end):
+    now = stamp("2026-11-09")
+    history = enqueue(queue, start="2026-10-01", end=history_end, automatico=True, now=now)
+    queue.claim("history", now=now)
+    if history_end == "2026-11-09":
+        assert queue.schedule_due("2026-11-09", now=now + 1) == []
+        queue.complete_day(history["id"], "history", "2026-11-09", {}, now=now + 2)
+    else:
+        first, = queue.schedule_due("2026-11-09", now=now + 1)
+    queue.complete_day(history["id"], "history", "2026-11-08", {}, now=now + 3)
+    queue.yield_job(history["id"], "history", now=now + 4)
+    if history_end < "2026-11-09":
+        assert queue.claim("first", now=now + 5)["id"] == first["id"]
+        finish(queue, first, "first", now=now + 6)
+
+    assert queue.schedule_due("2026-11-09", now=now + 899) == []
+    for offset in (910, 1820):
+        refresh, = queue.schedule_due("2026-11-09", now=now + offset)
+        assert (refresh["data_inicio"], refresh["data_fim"]) == ("2026-11-09", "2026-11-09")
+        assert queue.schedule_due("2026-11-09", now=now + offset + 1) == []
+        assert queue.claim("refresh", now=now + offset + 1)["id"] == refresh["id"]
+        finish(queue, refresh, "refresh", now=now + offset + 2)
+    assert "2026-11-08" in queue.get_job(history["id"])["dias_concluidos"]
+    assert queue.claim("resume", now=now + 1823)["id"] == history["id"]
 
 
 def test_legacy_history_completion_does_not_delay_the_first_cycle_of_the_day(queue):

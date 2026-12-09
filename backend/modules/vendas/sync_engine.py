@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from datetime import datetime
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import asyncio
 import hashlib
 import json
+import math
 import os
 import time
 from urllib.parse import urlsplit
@@ -35,7 +37,7 @@ from .sync_persistence import (
     _vendas_sync_dias_periodo, _vendas_sync_prepare_job, _vendas_sync_update_job,
 )
 from .sync_queue import SyncQueue, SYNC_TIMEZONE
-from .sync_config import MAX_CONCURRENT_ACCOUNTS
+from .sync_config import BLING_RATE_LIMIT_MESSAGE, BLING_RECONNECT_MESSAGE, MAX_CONCURRENT_ACCOUNTS
 
 
 def _collection_store_state(req, client_id):
@@ -57,10 +59,10 @@ def _collection_store_state(req, client_id):
     return identity, guard
 
 
-def _store_history_exists(req, client_id, jobs, paths):
+def _store_history_exists(req, client_id, historical_names, paths):
     # A store rename changes the next write filename, not the committed data.
     # Original job names also identify empty-day databases without sales rows.
-    names = {req.loja, *(job["loja"] for job in jobs)}
+    names = historical_names | {req.loja}
     expected_paths = {_get_vendas_db_path(client_id, name) for name in names}
     if any(os.path.isfile(path) for path in expected_paths):
         return True
@@ -91,13 +93,13 @@ def _prepare_store_collection(req, client_id, queue, job_id, owner):
 
     validate()
     changed = queue.bind_store_source(req.store_id, expected)
-    jobs = [job for job in queue.list_jobs() if job["store_id"] == req.store_id and job["dias_concluidos"]]
+    historical_names = queue.store_names_with_completed_days(req.store_id)
     paths = [path for path in _listar_bancos_vendas_tenant(client_id, req.loja) if os.path.isfile(path)]
     current_path = _get_vendas_db_path(client_id, req.loja)
     if os.path.isfile(current_path) and current_path not in paths:
         paths.append(current_path)
     missing_days = queue.missing_database_days(req.store_id, {os.path.basename(path) for path in paths})
-    db_missing = bool(jobs) and not _store_history_exists(req, client_id, jobs, paths)
+    db_missing = bool(historical_names) and not _store_history_exists(req, client_id, historical_names, paths)
     if changed or db_missing or missing_days:
         # A missing DB before the FIRST commit is normal: keep partial documents.
         # Only discard staging when it belonged to lost confirmed data/a new account.
@@ -177,7 +179,7 @@ def configurar_atualizacao_automatica(req: VendasSyncRequest, client_id: str):
 def _safe_failure(exc):
     status = getattr(exc, "status_code", 500)
     if status == 401 and getattr(exc, "code", None) == "bling_reconnect_required":
-        return "A conexão Bling precisa de nova autorização. Reconecte a loja em Lojas e APIs para retomar as pendências."
+        return BLING_RECONNECT_MESSAGE
     if status == 401 and "central" in str(getattr(exc, "detail", "")).lower():
         return "Sessão da Central expirada. Faça login novamente para continuar as pendências."
     messages = {
@@ -186,11 +188,31 @@ def _safe_failure(exc):
         403: "A integração não autorizou a consulta. Verifique o acesso da loja.",
         404: "A loja não está disponível. Verifique a configuração antes de retomar.",
         409: "Sincronização interrompida; os registros pendentes foram preservados.",
-        429: "Limite da integração atingido. A sincronização tentará novamente.",
+        429: BLING_RATE_LIMIT_MESSAGE,
         502: "A integração retornou dados incompletos. O período continua pendente.",
         503: "A integração está indisponível. A sincronização tentará novamente.",
     }
     return messages.get(status, "Não foi possível concluir a sincronização. Os registros continuam pendentes.")
+
+
+def _sync_retry_after(exc, *, rate_limited):
+    raw = (getattr(exc, "headers", None) or {}).get("Retry-After")
+    if not raw:
+        return None
+    try:
+        seconds = float(raw)
+    except (TypeError, ValueError):
+        try:
+            target = parsedate_to_datetime(str(raw))
+            if target.tzinfo is None:
+                target = target.replace(tzinfo=timezone.utc)
+            seconds = target.timestamp() - time.time()
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    # The shared Bling account limiter also caps provider cooldowns at one day.
+    return min(86400 if rate_limited else 900, max(1, seconds))
 
 
 def _verificar_conexao_bling(req, client_id):
@@ -324,27 +346,25 @@ def _sincronizar_vendas_thread_worker(req: VendasSyncRequest, client_id: str, jo
         invalidate_vendas_cache(client_id, preserve_saved=not req.forcar_resync)
         SYNC_META[job_id] = {**(SYNC_META.get(job_id) or {}), "status": "complete"}
     except Exception as exc:
-        failed = False
+        failed_job = None
         if queue.owns(job_id, owner):
-            retry_after = None
-            headers = getattr(exc, "headers", None) or {}
+            status = getattr(exc, "status_code", 500)
+            rate_limited = status == 429
             try:
-                retry_after = min(900, max(1, float(headers.get("Retry-After"))))
-            except (TypeError, ValueError):
-                pass
-            try:
-                queue.fail_job(job_id, owner, _safe_failure(exc),
-                               retryable=getattr(exc, "status_code", 500) != 404,
-                               retry_after=retry_after)
-                failed = True
+                reconnect = status == 401 and getattr(exc, "code", None) == "bling_reconnect_required"
+                failed_job = queue.fail_job(
+                    job_id, owner, _safe_failure(exc), retryable=status != 404,
+                    retry_after=_sync_retry_after(exc, rate_limited=rate_limited),
+                    reconnect_required=reconnect, rate_limited=rate_limited,
+                )
             except RuntimeError:
                 # Pause or another process may revoke the lease between the
                 # ownership check and its transactional failure acknowledgement.
                 if queue.owns(job_id, owner):
                     raise
-        if failed:
+        if failed_job:
             _set_progresso(client_id, _criar_progresso("Pendente", 0, 0, 0, _safe_failure(exc)))
-            SYNC_META[job_id] = {**(SYNC_META.get(job_id) or {}), "status": "retry"}
+            SYNC_META[job_id] = {**(SYNC_META.get(job_id) or {}), "status": failed_job["status"]}
         else:
             SYNC_META[job_id] = {**(SYNC_META.get(job_id) or {}), "status": "paused"}
             _set_progresso(client_id, _criar_progresso(
