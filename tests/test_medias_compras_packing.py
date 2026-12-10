@@ -565,14 +565,18 @@ def test_exportacao_busca_foto_atual_por_sku_e_ignora_imagens_do_fornecedor(tena
     assert Image.open(io.BytesIO(atualizado._images[0]._data())).getpixel((0, 0)) == Image.new("RGB", (1, 1), "orange").getpixel((0, 0))
 
 
-def test_exportacao_reconhece_sku_com_codigo_peca_apos_dois_pontos(tenants, monkeypatch):
-    literal = "SKU:496-K:71198-T7A-000 71193-T7A-000"
+@pytest.mark.parametrize(("literal", "sku", "descricao", "unidade"), [
+    ("SKU:496-K:71198-T7A-000 71193-T7A-000", "496-K", "Front Bumper Retainer Bracket", "Pair"),
+    ("364-1 Wireless Charging Receiver", "364-1", "Wireless Charging Receiver", "Unit"),
+    ("364-1\nWireless Charging Receiver", "364-1", "Wireless Charging Receiver", "Unit"),
+])
+def test_exportacao_resolve_codigo_e_nome_do_fornecedor(tenants, monkeypatch, literal, sku, descricao, unidade):
     pasta = tenants / "cliente-a" / "cadastro_fotos"
     pasta.mkdir()
-    (pasta / "496-K.png").write_bytes(_foto("green"))
-    descricao = "Front Bumper Retainer Bracket (Pair), Plastic, cardboard box"
-    produto = {"sku": "496-K", "store_id": "store-a", "cg_product description": descricao,
-               "foto": "496-K.png", "Unit/Pair": "Pair"}
+    arquivo_foto = f"{sku}.png"
+    (pasta / arquivo_foto).write_bytes(_foto("green"))
+    produto = {"sku": sku, "store_id": "store-a", "cg_product description": descricao,
+               "foto": arquivo_foto, "Unit/Pair": unidade}
 
     def visao(client_id, store_id, *, skus, _normalizar_sku_consulta):
         assert (client_id, store_id) == ("cliente-a", "store-a")
@@ -596,7 +600,7 @@ def test_exportacao_reconhece_sku_com_codigo_peca_apos_dois_pontos(tenants, monk
 
     assert sheet["B11"].value == literal
     assert sheet["D11"].value == descricao
-    assert sheet["E11"].value == "Pair"
+    assert sheet["E11"].value == unidade
     assert sheet["G11"].value == 30
     assert sheet["A10"].value == "16"
     assert sheet["F10"].value == 32
@@ -832,8 +836,8 @@ def test_pasta_packing_symlink_nao_permite_acesso_a_outro_tenant(tenants):
     assert {p.name: p.read_bytes() for p in target.glob("*.xlsx")} == estrangeiro
 
 
-def test_http_fluxo_sem_documento_upload_resumo_e_download_atual(tenants, monkeypatch):
-    monkeypatch.setattr(listas_service, "_construir_mapa_m3_sku", lambda *_args, **_kwargs: {})
+def test_http_fluxo_upload_download_exclusao_e_novo_packing(tenants, monkeypatch):
+    monkeypatch.setattr(listas_service, "_construir_mapa_m3_sku", lambda *_args, **_kwargs: {"001": 0.5, "002": 1})
     app = FastAPI()
     app.include_router(create_medias_compras_router())
     app.dependency_overrides[common.get_tenant_id] = lambda: "cliente-a"
@@ -866,6 +870,89 @@ def test_http_fluxo_sem_documento_upload_resumo_e_download_atual(tenants, monkey
         assert sheet["D9"].value == "Sensor description"
         assert sheet["E9"].value == "Unit"
         assert _salvo(tenants)["itens"] == itens
+
+        documento_id = after.json()["listas"][0]["packing_list_documento_id"]
+        parametros = {"documento_id": documento_id}
+        arquivo = tenants / "cliente-a" / "packing_lists" / f"{documento_id}.xlsx"
+        assert arquivo.is_file()
+        excluido = client.delete(rota, params=parametros)
+        assert excluido.status_code == 200, excluido.text
+        assert excluido.json()["packing_list_ready"] is False
+        assert not arquivo.exists()
+        assert client.get(rota).status_code == 404
+        resumo = client.get("/api/medias-compras/listas-pedidos").json()["listas"][0]
+        assert resumo["packing_list_ready"] is False
+        assert not resumo.get("packing_list_documento_id")
+        assert resumo["packing_list_totais"] is None
+        assert resumo["m3_fonte"] == "lista"
+        assert excluido.json()["lista"]["total_m3"] == resumo["total_m3"] == 6.0
+        salvo = _salvo(tenants)
+        assert "packing_list" not in salvo
+        assert {k: v for k, v in salvo.items() if k != "updated_at"} == {
+            k: v for k, v in lista.items() if k not in {"updated_at", "packing_list"}
+        }
+        assert client.delete(rota, params=parametros).status_code == 200
+
+        novo_original = _modelo(fotos=False)
+        novo = client.post(rota + "/importar-excel", files={"file": ("novo.xlsx", novo_original)})
+        assert novo.status_code == 200, novo.text
+        novo_id = novo.json()["lista"]["packing_list_documento_id"]
+        assert novo_id != documento_id
+        assert client.delete(rota, params=parametros).status_code == 409
+        assert _salvo(tenants)["packing_list"]["documento_id"] == novo_id
+        assert (arquivo.parent / f"{novo_id}.xlsx").read_bytes() == novo_original
+        assert client.get(rota).status_code == 200
+
+
+def test_exclusao_respeita_tenant_e_lista_ja_unida(tenants):
+    original = _modelo()
+    packing._importar_packing_list_sync("lista-1", original, "original.xlsx", "cliente-b")
+    lista = _salvo(tenants, "cliente-b")
+    documento_id = lista["packing_list"]["documento_id"]
+    pasta = tenants / "cliente-b"
+    arquivo = pasta / "packing_lists" / f"{documento_id}.xlsx"
+    packing._excluir_packing_list_sync("lista-1", documento_id, "cliente-a")
+    assert _salvo(tenants, "cliente-b") == lista
+    assert arquivo.read_bytes() == original
+
+    lista["unida_em_lista_id"] = "lista-consolidada"
+    (pasta / "listas_pedidos.json").write_text(json.dumps([lista]), encoding="utf-8")
+    with pytest.raises(HTTPException) as erro:
+        packing._excluir_packing_list_sync("lista-1", documento_id, "cliente-b")
+    assert erro.value.status_code == 409
+    assert _salvo(tenants, "cliente-b") == lista
+    assert arquivo.read_bytes() == original
+
+
+@pytest.mark.parametrize("falha", ["gravar_lista", "remover_original"])
+def test_exclusao_preserva_original_referenciado_em_caso_de_falha(tenants, monkeypatch, falha):
+    original = _modelo()
+    packing._importar_packing_list_sync("lista-1", original, "original.xlsx", "cliente-a")
+    antes = _salvo(tenants)
+    documento_id = antes["packing_list"]["documento_id"]
+
+    arquivo = tenants / "cliente-a" / "packing_lists" / f"{documento_id}.xlsx"
+    if falha == "gravar_lista":
+        def falhar(*_args, **_kwargs):
+            raise OSError("Synthetic failure before metadata commit")
+
+        monkeypatch.setattr(common, "_salvar_listas_pedidos", falhar)
+        erro_esperado = OSError
+    else:
+        unlink = os.unlink
+
+        def ocupar_original(path, *args, **kwargs):
+            if os.fspath(path) == str(arquivo):
+                raise PermissionError("Synthetic sharing violation")
+            return unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "unlink", ocupar_original)
+        erro_esperado = HTTPException
+
+    with pytest.raises(erro_esperado):
+        packing._excluir_packing_list_sync("lista-1", documento_id, "cliente-a")
+    assert _salvo(tenants) == antes
+    assert arquivo.read_bytes() == original
 
 
 def _modelo_caixas_trays(*, primeira=57, segunda="3 Trays", terceira=1, separar_carton=False):

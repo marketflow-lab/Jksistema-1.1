@@ -1022,8 +1022,14 @@ def _resumo_lista_pedido(lista: dict, m3_lookup: dict | None = None, *, client_i
             pendentes_m3 += 1
         else:
             total_m3 += volume
+    packing = lista.get("packing_list")
+    documento_packing = ""
+    if isinstance(packing, dict) and packing.get("schema") == "jk.packing-list.v1":
+        identificador = str(packing.get("documento_id") or "")
+        if re.fullmatch(r"[0-9a-f]{32}", identificador):
+            documento_packing = identificador
     packing_totais = None
-    if client_id is not None and lista.get("packing_list"):
+    if client_id is not None and packing:
         from backend.services.medias_compras_packing import _totais_packing_lista
         packing_totais = _totais_packing_lista(lista, client_id)
     if packing_totais is not None:
@@ -1052,11 +1058,8 @@ def _resumo_lista_pedido(lista: dict, m3_lookup: dict | None = None, *, client_i
             for i in itens
             if str(i.get("SKU", "") or "").strip()
         ],
-        "packing_list_ready": bool(
-            isinstance(lista.get("packing_list"), dict)
-            and lista["packing_list"].get("schema") == "jk.packing-list.v1"
-            and re.fullmatch(r"[0-9a-f]{32}", str(lista["packing_list"].get("documento_id") or ""))
-        ),
+        "packing_list_ready": bool(documento_packing),
+        "packing_list_documento_id": documento_packing,
         "numero_invoice": str(lista.get("numero_invoice") or lista.get("invoice") or "").strip(),
         "fornecedor_id": str(lista.get("fornecedor_id") or "").strip(),
         "supplier": str(lista.get("supplier") or lista.get("fornecedor") or "").strip(),

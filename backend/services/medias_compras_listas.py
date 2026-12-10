@@ -688,6 +688,10 @@ def _api_medias_compras_listas_pedidos_sync(
             if legado["store_id"] == store_id_alvo:
                 filtradas.append(lista)
         listas = filtradas
+    return {"success": True, "listas": _resumos_listas_com_cubagem(client_id, listas)}
+
+
+def _resumos_listas_com_cubagem(client_id, listas):
     skus_por_referencia: dict[str, set[str]] = {}
     for lista in listas:
         if _cubagem_lista_historica(lista):
@@ -706,7 +710,7 @@ def _api_medias_compras_listas_pedidos_sync(
     for lista in listas:
         referencia = str(lista.get("store_id") or lista.get("loja") or "").strip()
         resumos.append(_resumo_lista_pedido(lista, mapas_m3.get(referencia, {}), client_id=client_id))
-    return {"success": True, "listas": resumos}
+    return resumos
 
 
 async def api_medias_compras_skus_ocultos_get(

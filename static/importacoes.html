@@ -2257,10 +2257,10 @@
         #tabelaListasImportacoes.is-compacta .lista-item--compacta { min-height: 110px; padding-top: 12px; padding-bottom: 12px; }
         .listas-rodape { color: #718ca9; font-size: 10px; margin-top: 12px; }
         #menuListaImportacoes { position: fixed; z-index: 1800; width: 190px; background: #192b41; border: 1px solid #3b5571; border-radius: 8px; box-shadow: 0 12px 35px #0008; padding: 5px; }
-        #menuListaImportacoes[hidden] { display: none; }
+        #menuListaImportacoes[hidden], #menuListaImportacoes button[hidden] { display: none; }
         #menuListaImportacoes button { display: block; border: 0; background: transparent; padding: 10px; border-radius: 5px; width: 100%; font: inherit; font-size: 11px; text-align: left; color: #c1d4e9; cursor: pointer; }
         #menuListaImportacoes button:hover, #menuListaImportacoes button:focus-visible { background: #264462; }
-        #menuListaImportacoes [data-menu-excluir] { color: #dba2a9; }
+        #menuListaImportacoes :is([data-menu-excluir], [data-menu-excluir-packing]) { color: #dba2a9; }
         [role="tabpanel"] button:focus-visible, #listaWrap [tabindex]:focus-visible, .busca-listas input:focus-visible { outline: 2px solid #76baff; outline-offset: 3px; }
         @media (min-width: 1430px) {
             :root { --lista-colunas: minmax(230px,1.2fr) minmax(205px,1.08fr) minmax(320px,1.65fr) minmax(145px,.85fr) 162px 26px; }
@@ -2651,6 +2651,7 @@
         <button type="button" role="menuitem" data-menu-abrir>Abrir lista</button>
         <button type="button" role="menuitem" data-menu-editar>Editar nome</button>
         <button type="button" role="menuitem" data-menu-excluir>Excluir lista</button>
+        <button type="button" role="menuitem" data-menu-excluir-packing hidden>Excluir Packing List</button>
     </div>
 
     <script>
@@ -3197,6 +3198,13 @@
         const packingListEmExecucao = new Set();
         let dialogoPackingList = null;
 
+        function configurarBotaoPackingList(botao, pronto) {
+            botao.classList.toggle('documento-lista-card--anexado', pronto === true);
+            botao.title = pronto === true ? 'Baixar Packing List' : pronto === false ? 'Incluir Packing List' : 'Abrir Packing List';
+            if (pronto === true) botao.setAttribute('aria-haspopup', 'menu');
+            else botao.removeAttribute('aria-haspopup');
+        }
+
         function atualizarEstadoPackingList(lista, pronto) {
             const listaId = String(lista && lista.id || '');
             [lista, ...todasListasCache.filter(item => String(item.id) === listaId)].forEach(item => {
@@ -3204,8 +3212,7 @@
             });
             document.querySelectorAll('[data-packing-list]').forEach(botao => {
                 if (botao.dataset.packingListaId === listaId) {
-                    botao.classList.toggle('documento-lista-card--anexado', pronto === true);
-                    botao.title = pronto === true ? 'Baixar Packing List' : pronto === false ? 'Incluir Packing List' : 'Abrir Packing List';
+                    configurarBotaoPackingList(botao, pronto);
                 }
             });
         }
@@ -3298,6 +3305,48 @@
             dialogoPackingList = { elemento: dialogo, listaId, fechar };
             dialogo.showModal();
             arquivoInput.focus();
+        }
+
+        async function excluirPackingList(lista, botao, documentoId) {
+            const listaId = String(lista.id);
+            if (packingListEmExecucao.has(listaId) || etiquetasEmExecucao.has(listaId)) return;
+            packingListEmExecucao.add(listaId);
+            etiquetasEmExecucao.add(listaId);
+            botao.disabled = true;
+            try {
+                if (!documentoId) {
+                    // Resumos em cache anteriores à identificação do anexo.
+                    const atual = await carregarListaCommercialInvoice(listaId);
+                    atualizarEstadoPackingList(lista, atual.packing_list_ready);
+                    atualizarTotaisPackingList(lista, atual);
+                    documentoId = atual.packing_list_documento_id;
+                    if (!atual.packing_list_ready) return;
+                    if (!documentoId) throw new Error('Não foi possível identificar o Packing List desta lista.');
+                }
+                if (!window.confirm('Excluir o Packing List da lista "' + (lista.nome_lista || listaId) + '"?')) return;
+                const url = '/api/medias-compras/listas-pedidos/' + encodeURIComponent(listaId) + '/packing-list?documento_id=' + encodeURIComponent(documentoId);
+                const resposta = await fetch(url, { method: 'DELETE', headers: obterAuthHeaders() });
+                const resultado = await resposta.json().catch(() => ({}));
+                if (!resposta.ok) {
+                    if (resposta.status === 409 || resposta.status === 404) agendarAtualizacaoListasImportacoes();
+                    throw new Error(resultado.detail || 'Não foi possível excluir o Packing List.');
+                }
+                if (resultado.success !== true || resultado.packing_list_ready !== false || String(resultado.lista?.id) !== listaId) {
+                    throw new Error('O servidor não confirmou a exclusão do Packing List.');
+                }
+                atualizarEstadoPackingList(lista, false);
+                atualizarTotaisPackingList(lista, resultado.lista);
+                setStatus('Packing List excluído.');
+            } catch (erro) {
+                const mensagem = erro.message || 'Erro ao excluir o Packing List.';
+                setStatus(mensagem);
+                window.alert(mensagem);
+            } finally {
+                packingListEmExecucao.delete(listaId);
+                etiquetasEmExecucao.delete(listaId);
+                botao.disabled = false;
+                if (botao.isConnected && document.activeElement === document.body) botao.focus();
+            }
         }
 
         async function baixarPackingList(lista, btn) {
@@ -4082,8 +4131,15 @@
                 const btnPackingList = el.querySelector('[data-packing-list]');
                 if (btnPackingList) {
                     btnPackingList.dataset.packingListaId = listaId;
-                    btnPackingList.classList.toggle('documento-lista-card--anexado', l.packing_list_ready === true);
-                    btnPackingList.title = l.packing_list_ready === true ? 'Baixar Packing List' : 'Incluir Packing List';
+                    configurarBotaoPackingList(btnPackingList, l.packing_list_ready);
+                    btnPackingList.addEventListener('contextmenu', evento => {
+                        const lista = todasListasCache.find(item => String(item.id) === listaId) || l;
+                        if (lista.packing_list_ready !== true || btnPackingList.disabled) return;
+                        evento.preventDefault();
+                        evento.stopPropagation();
+                        if (etiquetasEmExecucao.has(listaId) || packingListEmExecucao.has(listaId)) return;
+                        abrirMenuListaImportacoes(el, btnPackingList, lista, evento);
+                    });
                     btnPackingList.addEventListener('click', evento => {
                         evento.preventDefault();
                         evento.stopPropagation();
@@ -6670,18 +6726,25 @@
             }
         }
 
-        function abrirMenuListaImportacoes(linha, botao) {
+        function abrirMenuListaImportacoes(linha, botao, listaPacking = null, evento = null) {
             const menu = document.getElementById('menuListaImportacoes');
             const jaAberto = menuListaAtual?.botao === botao;
             fecharMenuListaImportacoes();
-            if (!menu || jaAberto) return;
-            menuListaAtual = { linha, botao };
+            if (!menu || (jaAberto && !listaPacking)) return;
+            menuListaAtual = { linha, botao, listaPacking, documentoId: listaPacking?.packing_list_documento_id };
+            menu.setAttribute('aria-label', listaPacking ? 'Ações do Packing List' : 'Ações da lista');
+            for (const acao of menu.querySelectorAll('button')) {
+                acao.hidden = acao.hasAttribute('data-menu-excluir-packing') !== Boolean(listaPacking);
+            }
             botao.setAttribute('aria-expanded', 'true');
             const posicao = botao.getBoundingClientRect();
             menu.hidden = false;
-            menu.style.left = Math.max(8, Math.min(posicao.right - menu.offsetWidth, window.innerWidth - menu.offsetWidth - 8)) + 'px';
-            menu.style.top = Math.max(8, Math.min(posicao.bottom + 5, window.innerHeight - menu.offsetHeight - 8)) + 'px';
-            menu.querySelector('button').focus();
+            const noCursor = evento && (evento.clientX || evento.clientY);
+            const x = noCursor ? evento.clientX : posicao.right - menu.offsetWidth;
+            const y = noCursor ? evento.clientY : posicao.bottom + 5;
+            menu.style.left = Math.max(8, Math.min(x, window.innerWidth - menu.offsetWidth - 8)) + 'px';
+            menu.style.top = Math.max(8, Math.min(y, window.innerHeight - menu.offsetHeight - 8)) + 'px';
+            menu.querySelector('button:not([hidden])').focus();
         }
 
         const buscaListas = document.getElementById('buscarListasImportacoes');
@@ -6689,15 +6752,16 @@
         const menuLista = document.getElementById('menuListaImportacoes');
         menuLista.addEventListener('click', ev => {
             const botao = ev.target.closest('button');
-            if (!botao || !menuListaAtual) return;
-            const linha = menuListaAtual.linha;
+            if (!botao || botao.hidden || !menuListaAtual) return;
+            const { linha, botao: origem, listaPacking, documentoId } = menuListaAtual;
             fecharMenuListaImportacoes();
+            if (botao.hasAttribute('data-menu-excluir-packing')) void excluirPackingList(listaPacking, origem, documentoId);
             if (botao.hasAttribute('data-menu-abrir')) linha.querySelector('[data-abrir-lista]').click();
             if (botao.hasAttribute('data-menu-editar')) linha.querySelector('.nome-lista')?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
             if (botao.hasAttribute('data-menu-excluir')) linha.querySelector('.btn-cancelar').click();
         });
         menuLista.addEventListener('keydown', ev => {
-            const botoes = [...menuLista.querySelectorAll('button')];
+            const botoes = [...menuLista.querySelectorAll('button:not([hidden])')];
             const atual = botoes.indexOf(document.activeElement);
             if (ev.key === 'Escape') {
                 ev.preventDefault(); ev.stopPropagation(); fecharMenuListaImportacoes(true);
@@ -6713,6 +6777,7 @@
         document.addEventListener('keydown', ev => {
             if (ev.key === 'Escape' && menuListaAtual) fecharMenuListaImportacoes(true);
         });
+        document.addEventListener('contextmenu', () => fecharMenuListaImportacoes());
         window.addEventListener('resize', () => fecharMenuListaImportacoes());
         document.addEventListener('scroll', () => fecharMenuListaImportacoes(), true);
 

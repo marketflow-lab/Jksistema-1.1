@@ -20,7 +20,7 @@ from typing import Literal
 from xml.sax.saxutils import escape
 
 import openpyxl
-from fastapi import Depends, File, HTTPException, UploadFile
+from fastapi import Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import Response
 from openpyxl.compat import safe_string
 from openpyxl.drawing.image import Image as XLImage
@@ -440,7 +440,7 @@ def _preencher_cache_totais_packing(conteudo, totais):
 def _gerar_packing_list_bytes(lista, dados, *, client_id=None) -> bytes:
     grupos = dados["grupos"]
     contexto_cadastro = _contexto_cadastro_documentos(
-        lista, client_id, skus=[item["sku"] for grupo in grupos for item in grupo["itens"]],
+        lista, client_id, skus=[item["sku"] for grupo in grupos for item in grupo["itens"]], itens_packing=True,
     )
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -750,6 +750,64 @@ async def api_medias_compras_lista_pedido_packing_list_importar(
                            filename=file.filename or "", client_id=client_id)
 
 
+def _remover_original_packing_sem_referencias(client_id, documento_id, listas):
+    for row in listas:
+        packing = row.get("packing_list")
+        if isinstance(packing, dict) and packing.get("documento_id") == documento_id:
+            return
+    # Validate the tenant boundary, then unlink the named entry, never a link's target.
+    _arquivo_packing(client_id, documento_id)
+    pasta = os.path.dirname(common._arquivo_listas_pedidos(client_id))
+    try:
+        os.unlink(os.path.join(pasta, "packing_lists", f"{documento_id}.xlsx"))
+    except FileNotFoundError:
+        pass
+
+
+def _excluir_packing_list_sync(lista_id, documento_id, client_id):
+    from backend.services.medias_compras_listas import _resumos_listas_com_cubagem
+
+    with common.path_lock_for(common._arquivo_listas_pedidos(client_id)):
+        listas = common._carregar_listas_pedidos(client_id)
+        indice = next((i for i, row in enumerate(listas) if str(row.get("id", "")) == str(lista_id)), None)
+        if indice is None:
+            raise HTTPException(404, "Lista de pedidos não encontrada.")
+        lista = listas[indice]
+        common._exigir_lista_pedido_editavel(lista)
+        packing = lista.get("packing_list")
+        if packing is not None:
+            if (not isinstance(packing, dict) or packing.get("schema") != PACKING_SCHEMA
+                    or packing.get("documento_id") != documento_id):
+                raise HTTPException(409, "O Packing List mudou. Atualize a lista antes de excluir.")
+            _arquivo_packing(client_id, documento_id)
+            anterior = dict(lista)
+            del lista["packing_list"]
+            lista["updated_at"] = datetime.now().isoformat(timespec="seconds")
+            try:
+                common._salvar_listas_pedidos(client_id, listas)
+            except Exception:
+                # The JSON may already have committed before its snapshot refresh failed.
+                atuais = common._carregar_listas_pedidos(client_id)
+                _remover_original_packing_sem_referencias(client_id, documento_id, atuais)
+                raise
+            try:
+                _remover_original_packing_sem_referencias(client_id, documento_id, listas)
+            except OSError as exc:
+                listas[indice] = anterior
+                common._salvar_listas_pedidos(client_id, listas)
+                raise HTTPException(409, "Não foi possível remover o arquivo do Packing List. Tente novamente.") from exc
+    resumo, = _resumos_listas_com_cubagem(client_id, [lista])
+    return {"success": True, "packing_list_ready": False, "lista": resumo}
+
+
+async def api_medias_compras_lista_pedido_packing_list_excluir(
+    lista_id: str, documento_id: str = Query(..., pattern=r"^[0-9a-f]{32}$"),
+    client_id: str = Depends(common.get_tenant_id),
+):
+    from backend.services.blocking_workers import run_heavy
+    return await run_heavy(_excluir_packing_list_sync, lista_id=lista_id, documento_id=documento_id, client_id=client_id)
+
+
 def _carregar_packing_lista_validado(lista_id, client_id):
     """Resolve the canonical original without modifying the list or document."""
     listas = common._carregar_listas_pedidos(client_id)
@@ -894,7 +952,7 @@ def _gerar_etiquetas_packing_bytes(lista, dados, *, client_id=None, modelo="com_
     opcoes_contexto = {"incluir_fotos": False} if modelo != "com_fotos" else {}
     contexto = _contexto_cadastro_documentos(
         lista, client_id, skus=[item["sku"] for grupo in dados["grupos"] for item in grupo["itens"]],
-        **opcoes_contexto,
+        itens_packing=True, **opcoes_contexto,
     )
     fornecedor = excel._cadastro_fornecedor_commercial_invoice(lista, client_id)
     cabecalho, _altura = excel._cabecalho_fornecedor_commercial_invoice(lista, client_id, cadastro=fornecedor)
@@ -976,4 +1034,4 @@ def limpar_documento_packing_lista(client_id, lista):
 
 
 __all__ = ["api_medias_compras_lista_pedido_packing_list", "api_medias_compras_lista_pedido_packing_list_importar",
-           "api_medias_compras_lista_pedido_etiquetas"]
+           "api_medias_compras_lista_pedido_packing_list_excluir", "api_medias_compras_lista_pedido_etiquetas"]

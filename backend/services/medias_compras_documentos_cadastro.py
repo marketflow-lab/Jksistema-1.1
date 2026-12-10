@@ -11,6 +11,9 @@ from backend.services import medias_compras_common as common
 from backend.services.cadastro_common import _normalizar_sku_mes
 
 
+# Same SKU length used by MediasVisaoFotosRequest; literal keys are never truncated.
+_MAX_PREFIXO_SKU_PACKING = 256
+
 _DESCRICAO_TECNICA = (
     "cg_product description", "Product description", "Descrição em inglês",
     "Descricao em ingles", "Descrição do produto em inglês",
@@ -30,19 +33,26 @@ def _chave_sku_documento(valor):
     return str(int(texto)) if re.fullmatch(r"\d+", texto) else texto
 
 
-def _chaves_sku_documento(valor):
-    """Prefer the literal SKU, then a labeled SKU before a supplier OE code."""
+def _chaves_sku_documento(valor, *, item_packing=False):
+    """Try the full key before interpreting a supplier label."""
     chave = _chave_sku_documento(valor)
     if not chave:
         return ()
-    chaves = [chave]
-    if re.match(r"(?i)^sku[\s:#]+", str(valor or "").strip()):
+    texto = str(valor).strip()
+    rotulo = re.match(r"(?i)^sku[\s:#]+", texto)
+    chaves = []
+    if item_packing:
+        item = texto[rotulo.end():] if rotulo else texto
+        # Prefer a literal or compound SKU before any shorter registered prefix.
+        chaves.append(_chave_sku_documento(item))
+        limites = [m.start() for m in re.finditer(r"\s+", item[:_MAX_PREFIXO_SKU_PACKING + 1])]
+        chaves.extend(_chave_sku_documento(item[:fim]) for fim in reversed(limites))
+    chaves.append(chave)
+    if rotulo:
         prefixo, separador, _codigo_peca = chave.partition(":")
         if separador and prefixo:
-            base = _chave_sku_documento(prefixo)
-            if base not in chaves:
-                chaves.append(base)
-    return tuple(chaves)
+            chaves.append(_chave_sku_documento(prefixo))
+    return tuple(dict.fromkeys(chaves))
 
 
 def _nome_loja(valor):
@@ -118,13 +128,13 @@ def _descricoes_legadas(client_id, produtos, store_id):
     return descricoes
 
 
-def _contexto_cadastro_documentos(lista, client_id, *, skus=None, incluir_fotos=True):
+def _contexto_cadastro_documentos(lista, client_id, *, skus=None, incluir_fotos=True, itens_packing=False):
     if not client_id:
         return {"scope": "legacy", "store_id": "", "por_sku": {}}
     if skus is None:
         skus = [item.get("SKU") or item.get("sku") for item in lista.get("itens") or []
                 if isinstance(item, dict)]
-    interesses = {chave for sku in skus for chave in _chaves_sku_documento(sku)}
+    interesses = {chave for sku in skus for chave in _chaves_sku_documento(sku, item_packing=itens_packing)}
     interesses.discard("")
     from backend.services.cadastro_compatibilidade import visao_produtos_cadastro_contexto_loja
     try:
@@ -136,6 +146,7 @@ def _contexto_cadastro_documentos(lista, client_id, *, skus=None, incluir_fotos=
     except RuntimeError:
         contexto = {"scope": "unavailable", "store_id": "", "produtos": []}
     contexto = dict(contexto)
+    contexto["itens_packing"] = itens_packing
     contexto["por_sku"] = {}
     if contexto.get("scope") not in {"store", "global_safe"}:
         return contexto
@@ -178,7 +189,7 @@ def _contexto_cadastro_documentos(lista, client_id, *, skus=None, incluir_fotos=
 
 def _dados_produto_documento(contexto, sku):
     por_sku = contexto.get("por_sku", {})
-    for chave in _chaves_sku_documento(sku):
+    for chave in _chaves_sku_documento(sku, item_packing=contexto.get("itens_packing", False)):
         if chave in por_sku:
             return por_sku[chave]
     return {"sku": "", "descricao": "", "foto": "", "unidade": ""}

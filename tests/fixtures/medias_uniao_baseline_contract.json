@@ -122,6 +122,13 @@
         "GET"
       ],
       "api_medias_compras_configuracao_margens"
+    ],
+    [
+      "/api/medias-compras/listas-pedidos/{lista_id}/packing-list",
+      [
+        "DELETE"
+      ],
+      "api_medias_compras_lista_pedido_packing_list_excluir"
     ]
   ]
 }

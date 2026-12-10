@@ -7,17 +7,18 @@ const { chromium } = require('playwright');
 const root = path.resolve(__dirname, '..');
 const previewDirectory = process.env.JK_PACKING_PREVIEW_DIR;
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
-const lists = ['empty', 'ready', 'fallback', 'legacy', 'error', 'upload-error', 'cancel'].map(id => ({
+const lists = ['empty', 'ready', 'fallback', 'legacy', 'error', 'upload-error', 'cancel', 'delete'].map(id => ({
   id, nome_lista: id === 'empty' ? 'Lista <img src=x onerror="window.__packingXss=1">' : 'Pedido sintético ' + id,
   loja: 'Loja sintética', store_id: 'synthetic-store', status: 'Analisando orçamento',
   supplier: 'Fornecedor sintético', fornecedor_id: 'supplier-a', nacionalizador: 'Empresa sintética',
   numero_invoice: id === 'legacy' ? '' : 'INV-' + id.toUpperCase(), order_date: '2026-10-05',
   packing_list_ready: !['empty', 'upload-error', 'cancel'].includes(id),
+  packing_list_documento_id: id === 'delete' ? 'a'.repeat(32) : '',
   total_itens: 1, total_quantidade: 2, total_m3: 0.03, total_usd: 20,
   itens: [{ SKU: 'SYN-001', Quantidade: 2, 'Valor unidade': 10, 'Valor total': 20 }],
 }));
 const packingReady = Object.fromEntries(lists.map(list => [list.id, list.packing_list_ready && list.id !== 'fallback']));
-const state = { downloads: [], uploads: [], updates: [], alerts: [], errors: [], routeErrors: [], chooserCount: 0,
+const state = { deletions: [], confirmDelete: false, failDelete: false, downloads: [], uploads: [], updates: [], alerts: [], errors: [], routeErrors: [], chooserCount: 0,
   downloadGate: null, uploadGate: null, putGate: null, failUpload: false, failPUT: false };
 const json = (route, body, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
 const button = (page, id) => page.locator('[data-packing-list][data-packing-lista-id="' + id + '"]');
@@ -106,13 +107,28 @@ async function routes(page) {
           if (gate) await gate;
           if (fail) return json(route, { detail: 'Planilha sintética inválida' }, 400);
           packingReady[id] = true;
+          list.packing_list_documento_id = 'b'.repeat(32);
           list.packing_list_ready = true;
-          return json(route, { success: true, packing_list_ready: true });
+          return json(route, { success: true, packing_list_ready: true, lista: structuredClone(list) });
+        }
+        if (request.method() === 'DELETE') {
+          state.deletions.push([id, url.searchParams.get('documento_id')]);
+          if (state.failDelete) return json(route, { detail: 'Falha ao excluir documento sintético' }, 503);
+          if (url.searchParams.get('documento_id') !== list.packing_list_documento_id) {
+            return json(route, { detail: 'O Packing List foi substituído' }, 409);
+          }
+          packingReady[id] = false;
+          Object.assign(list, { packing_list_ready: false, packing_list_documento_id: '', packing_list_totais: null,
+            m3_fonte: 'lista', total_m3: 0.03 });
+          return json(route, { success: true, packing_list_ready: false, lista: structuredClone(list) });
         }
         assert.strictEqual(request.method(), 'GET');
         state.downloads.push({ id, invoice: list.numero_invoice, date: list.order_date });
         if (state.downloadGate) await state.downloadGate;
-        if (!packingReady[id]) return json(route, { detail: 'Packing List não incluído' }, 404);
+        if (!packingReady[id]) {
+          list.packing_list_ready = false;
+          return json(route, { detail: 'Packing List não incluído' }, 404);
+        }
         if (id === 'error') return json(route, { detail: 'Erro sintético real no documento' }, 503);
         return route.fulfill({ status: 200, contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
           headers: { 'Content-Disposition': 'attachment; filename="packing_list_synthetic.xlsx"' }, body: Buffer.from('PK synthetic document') });
@@ -162,7 +178,11 @@ async function download(page, id) {
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 960 }, acceptDownloads: true });
     page.on('pageerror', error => state.errors.push(error.message));
-    page.on('dialog', async dialog => { state.alerts.push(dialog.message()); await dialog.dismiss(); });
+    page.on('dialog', async dialog => {
+      state.alerts.push(dialog.message());
+      if (dialog.type() === 'confirm' && state.confirmDelete) await dialog.accept();
+      else await dialog.dismiss();
+    });
     page.on('filechooser', () => { state.chooserCount++; });
     let downloadEvents = 0;
     page.on('download', () => { downloadEvents++; });
@@ -301,6 +321,65 @@ async function download(page, id) {
     await editor.press('Escape');
     console.log('Packing List: duplo clique e falha de salvamento protegidos: OK');
 
+    // Only the green button offers document deletion. The standard row menu remains separate.
+    const packingMenu = page.locator('#menuListaImportacoes');
+    const deleteAction = packingMenu.getByRole('menuitem', { name: 'Excluir Packing List', exact: true });
+    const target = button(page, 'delete');
+    const targetRow = page.locator('#listaWrap .lista-item').filter({ has: target });
+    const downloadsBeforeDelete = state.downloads.length;
+    const initialCount = await page.locator('#listaWrap [data-packing-list]').count();
+    await button(page, 'fallback').click({ button: 'right' });
+    assert(await packingMenu.isHidden());
+    const size = await target.boundingBox();
+    await target.click({ button: 'right', position: { x: size.width - 12, y: size.height - 3 } });
+    assert.deepStrictEqual(await packingMenu.getByRole('menuitem').allTextContents(), ['Excluir Packing List']);
+    assert.strictEqual(state.downloads.length, downloadsBeforeDelete);
+    if (previewDirectory) {
+      const box = await target.boundingBox();
+      const menuBox = await packingMenu.boundingBox();
+      const left = Math.max(0, Math.min(box.x, menuBox.x) - 18);
+      const top = Math.max(0, Math.min(box.y, menuBox.y) - 18);
+      await page.screenshot({ path: path.join(previewDirectory, 'excluir-packing-list.png'),
+        clip: { x: left, y: top, width: Math.min(1440, Math.max(box.x + box.width, menuBox.x + menuBox.width) + 18) - left,
+          height: Math.max(box.y + box.height, menuBox.y + menuBox.height) + 18 - top } });
+    }
+    await page.keyboard.press('Escape');
+    assert(await target.evaluate(el => document.activeElement === el));
+    await target.click({ button: 'right' });
+    await deleteAction.click();
+    assert(state.alerts.at(-1).includes('Pedido sintético delete'));
+    assert.strictEqual(state.deletions.length, 0, 'Cancelar não exclui o arquivo');
+    await assertPackingAppearance(page, 'delete', 'ready');
+    state.confirmDelete = true;
+    state.failDelete = true;
+    await target.click({ button: 'right' }); await deleteAction.click();
+    await until(() => state.alerts.includes('Falha ao excluir documento sintético'));
+    await assertPackingAppearance(page, 'delete', 'ready');
+    state.failDelete = false;
+    // Another client replaces the document between opening the menu and confirming.
+    await target.click({ button: 'right' });
+    lists.find(item => item.id === 'delete').packing_list_documento_id = 'c'.repeat(32);
+    await deleteAction.click();
+    await until(() => state.alerts.includes('O Packing List foi substituído'));
+    await page.waitForFunction(() => todasListasCache.find(item => item.id === 'delete').packing_list_documento_id === 'c'.repeat(32));
+    assert.strictEqual(packingReady.delete, true);
+    await target.click({ button: 'right' }); await deleteAction.click();
+    await until(() => !packingReady.delete);
+    await page.waitForFunction(() => document.querySelector('[data-packing-lista-id="delete"]').title === 'Incluir Packing List');
+    await assertPackingAppearance(page, 'delete', 'missing');
+    assert.deepStrictEqual(state.deletions, [['delete', 'a'.repeat(32)], ['delete', 'a'.repeat(32)], ['delete', 'c'.repeat(32)]]);
+    assert.strictEqual(await page.locator('#listaWrap [data-packing-list]').count(), initialCount);
+    assert.strictEqual(await targetRow.locator('[data-commercial-invoice], [data-etiquetas]').count(), 2);
+    assert((await targetRow.innerText()).includes('Packing List não anexado'));
+    await target.click({ button: 'right' }); assert(await packingMenu.isHidden());
+    await target.click(); await input(page).setInputFiles(file);
+    await modal(page).locator('[data-packing-list-enviar]').click();
+    await modal(page).waitFor({ state: 'detached' });
+    await assertPackingAppearance(page, 'delete', 'ready');
+    assert.strictEqual(state.downloads.length, downloadsBeforeDelete);
+    state.confirmDelete = false;
+    console.log('Packing List: menu restrito ao anexo, cancelamento, falha, exclusão e novo upload: OK');
+
     await page.setViewportSize({ width: 390, height: 844 });
     await assertPackingAppearance(page, 'empty', 'ready');
     await assertPackingAppearance(page, 'fallback', 'missing');
@@ -315,6 +394,6 @@ async function download(page, id) {
     assert.strictEqual(state.chooserCount, 0);
     assert.deepStrictEqual(state.errors, []);
     assert.deepStrictEqual(state.routeErrors, []);
-    console.log('Packing List: 8 cenários de navegador aprovados; todas as requisições simuladas.');
+    console.log('Packing List: cenários de navegador aprovados; todas as requisições simuladas.');
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -338,6 +338,38 @@ def test_documento_prioriza_sku_literal_com_dois_pontos_inclusive_campos_vazios(
     }
 
 
+def test_packing_com_nome_preserva_sku_literal_variante_e_loja(catalogo, monkeypatch):
+    registros = [
+        {"sku": sku, "sku_normalizado": sku, "store_id": loja, "cg_product description": descricao}
+        for sku, loja, descricao in [
+            ("364-1", "loja-a", "Base model"), ("364-1 BLUE", "loja-a", ""),
+            ("AB-007", "loja-a", "With zeros"), ("AB-7", "loja-a", "Without zeros"),
+            ("364-2", "loja-b", "Other store"), ("DGC-BB", "loja-a", "Alphabetic"),
+            ("1098+1095", "loja-a", "Kit"), ("1036", "loja-a", "Short"),
+            ("1036 PAI", "loja-a", "Compound"),
+        ]
+    ]
+    _instrumentar_catalogo_real(monkeypatch, catalogo, registros)
+    esperados = {
+        "364-1 BLUE": ("364-1 BLUE", ""),
+        "AB-007\tSensor": ("AB-007", "With zeros"),
+        "364-2 Sensor": ("", ""),
+        "DGC-BB Bottom Bracket": ("DGC-BB", "Alphabetic"),
+        "1098+1095 Repair Kit": ("1098+1095", "Kit"),
+        "1036 PAI Charger": ("1036 PAI", "Compound"),
+        "SKU:1036 PAI Charger": ("1036 PAI", "Compound"),
+        "1036 PAD": ("1036", "Short"),
+        "1036-3 PAD": ("", ""),
+    }
+    contexto = documentos._contexto_cadastro_documentos(
+        {"store_id": "loja-a"}, "cliente-a", skus=esperados, itens_packing=True,
+    )
+    for rotulo, esperado in esperados.items():
+        produto = documentos._dados_produto_documento(contexto, rotulo)
+        assert (produto["sku"], produto["descricao"]) == esperado
+    assert _consultar("AB-007\tSensor")["sku"] == ""
+
+
 def test_documento_sem_rotulo_sku_preserva_dois_pontos_literais(catalogo, monkeypatch):
     registros = [{"sku": "496-K", "sku_normalizado": "496-K", "store_id": "loja-a",
                   "cg_product description": "Base product", "foto": "base.png"}]
