@@ -104,6 +104,11 @@ suggestion_methods = sorted(
     method for method, path in pairs if path == "/api/medias-compras/gerar-lista-sugestao"
 )
 assert suggestion_methods == ["GET", "POST"]
+packing_path = "/api/medias-compras/listas-pedidos/{lista_id}/packing-list"
+assert sorted(method for method, path in pairs if path == packing_path) == ["DELETE", "GET"]
+assert [route.name for route in routes if route.path == packing_path and "DELETE" in route.methods] == [
+    "api_medias_compras_lista_pedido_packing_list_excluir"
+]
 margin_configuration = [route for route in routes
     if route.path == "/api/medias-compras/listas-pedidos/configuracao-margens"]
 assert len(margin_configuration) == 1
@@ -140,8 +145,9 @@ print(json.dumps({"routes":len(routes),"pairs":len(pairs),"duplicates":duplicate
         # The approved shared GPT catalog adds GET /api/codex/models outside Vendas.
         # The suggestion export accepts the current hidden SKU list through POST.
         # Version 1.0.378 adds the maritime route and carrier schedule GETs.
-        "routes": 550,
-        "pairs": 548,
+        # Version 1.0.380 adds DELETE alongside the Packing List download.
+        "routes": 551,
+        "pairs": 549,
         "duplicates": [],
         "openapi": "cdff2722a11d4efdd5c3f0392dabcdc03dbfa595eb3164e2e644eb0398d7e50c",
         "previous_openapi": "d0579612bb1adcae1d5e89bc63a845f9061e2b9bf59aba7160bd6be121dae586",
