@@ -11,7 +11,7 @@ import unicodedata
 import time
 from datetime import datetime
 from threading import RLock
-from typing import Literal, NamedTuple
+from typing import Annotated, Literal, NamedTuple
 
 import pandas as pd
 from backend.services.medias_compras_leitura import ler_csv, consulta_medias, fotos_da_consulta, registrar_tempo, leitura_atual, etapa
@@ -24,7 +24,7 @@ from backend.services.medias_compras_planejamento import (
     filtrar_estoque_loja,
     validar_ciclo_compra_dias,
 )
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Query
 
 from backend.schemas import MediasComprasRequest, MediasVisaoFotosRequest
 from backend.services import medias_compras_common as medias_common
@@ -85,6 +85,7 @@ async def api_medias_compras_visao(
     cache_mode: Literal["stale"] | None = None,
     fotos: Literal["adiadas"] | None = None,
     ciclo_compra_dias: int | None = None,
+    calculo_id: Annotated[str | None, Query(min_length=32, max_length=32, pattern="^[0-9a-f]{32}$")] = None,
 ):
     from backend.services.medias_compras_cache import resultados_medias
     from backend.services.medias_compras_fontes import capturar_fontes, extras_runtime
@@ -112,7 +113,8 @@ async def api_medias_compras_visao(
             extras = [path for path in extras if os.path.basename(path) != "cadastro_fotos"]
         db_paths = tuple(_listar_bancos_vendas_tenant(client_id, scope["loja"]))
         extras.extend(db_paths)
-        snapshot = {"escopo": scope, "db_paths": db_paths}
+        snapshot = {"escopo": scope, "db_paths": db_paths, "client_id": str(client_id),
+                    "permitir_snapshot_vendas": True}
         source = capturar_fontes(
             tenant, extras=extras, escopo=(scope["store_id"], scope["loja"]),
             snapshot=snapshot, inventariar_fotos=not fotos_adiadas,
@@ -138,6 +140,7 @@ async def api_medias_compras_visao(
     return await resultados_medias.consultar(
         client_id, lambda source: (tenant_key, "visao", meses, source.autoridade[1][0] or "__todas") + modo_cache,
         probe, carregar, stale=cache_mode == "stale", persistir_em=tenant,
+        permitir_snapshot_vendas=True, calculo_id=calculo_id,
     )
 
 

@@ -35,6 +35,8 @@ class Fontes:
     snapshot: Any = field(default=None, compare=False, repr=False)
     pendente: bool = False
     politica_fotos: tuple = ()
+    recorte_vendas: str = ""
+    snapshot_vendas: bool = False
 
 
 _COMMIT: ContextVar[list[str] | None] = ContextVar("medias_commit_receipt", default=None)
@@ -59,6 +61,7 @@ class _Resultado:
     gerado_em: str
     versao: str
     persistente: bool = False
+    calculo_id: str = ""
 
     @property
     def peso(self):
@@ -67,10 +70,14 @@ class _Resultado:
 
 
 def _compactar_fontes(source):
+    from backend.services.medias_compras_fontes import assinatura_recorte_vendas
+
     digest = lambda value: hashlib.sha256(repr(value).encode()).hexdigest()
     return Fontes(
         (digest(source.assinatura),), (digest(source.autoridade),), source.alvo,
         pendente=source.pendente, politica_fotos=(digest(source.politica_fotos or source.autoridade),),
+        recorte_vendas=source.recorte_vendas or assinatura_recorte_vendas(source),
+        snapshot_vendas=source.snapshot_vendas,
     )
 
 
@@ -120,6 +127,7 @@ class ResultadoCache:
         self._lock = threading.RLock()
         self._results: OrderedDict[tuple, _Resultado] = OrderedDict()
         self._flights: dict[tuple, tuple[str, asyncio.Task]] = {}
+        self._flight_ids: dict[tuple, str] = {}
         self._errors: dict[tuple, tuple[float, dict]] = {}
 
     @staticmethod
@@ -140,13 +148,13 @@ class ResultadoCache:
             if now - instant > self.ERROR_RETRY_SECONDS:
                 self._errors.pop(key, None)
 
-    def _store(self, key: tuple, value: dict, source: Fontes, *, persistente=False) -> bool:
+    def _store(self, key: tuple, value: dict, source: Fontes, *, persistente=False, calculo_id="") -> bool:
         body = json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
         result = _Resultado(
             key[0], body, _compactar_fontes(source), self.clock(),
             datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
             hashlib.sha256(repr((source.assinatura, source.autoridade, source.alvo)).encode()).hexdigest()[:24],
-            persistente=persistente,
+            persistente=persistente, calculo_id=calculo_id,
         )
         return self._retain(key, result)
 
@@ -193,8 +201,9 @@ class ResultadoCache:
         return self._retain(key, result)
 
     @staticmethod
-    def _metadata(result, fonte, *, stale=False, running=False, error=None):
-        return {
+    def _metadata(result, fonte, *, stale=False, running=False, error=None, calculo_id=None,
+                  snapshot_vendas=False):
+        metadata = {
             "estado": ("error" if error else "refreshing" if result and running else "waiting" if running else "ready"),
             "gerado_em": result.gerado_em if result else None,
             "versao": result.versao if result else None,
@@ -206,6 +215,9 @@ class ResultadoCache:
             "pendente_fontes": fonte.pendente,
             "completo": result is not None,
         }
+        if calculo_id is not None:
+            metadata.update(calculo_id=calculo_id, snapshot_vendas=bool(snapshot_vendas))
+        return metadata
 
     def _calculate(self, probe, load, submitted, initial):
         from backend.services.medias_compras_common import _ListaPedidoConflict
@@ -268,7 +280,15 @@ class ResultadoCache:
                         metrics["cache_etapas"] = metrics.get("cache_etapas", 0) + (time.perf_counter() - cache_started) * 1000
                     expected_target = receipt[-1] if receipt else before.alvo
                     validation_started = time.perf_counter()
-                    consistent, after = _confirmar_fontes_calculadas(before, after, expected_target, probe)
+                    accepted = None
+                    if isinstance(before.snapshot, dict) and before.snapshot.get("permitir_snapshot_vendas") is True:
+                        from backend.services.medias_compras_fontes import criar_snapshot_vendas
+
+                        accepted = criar_snapshot_vendas(before, after, expected_target)
+                    if accepted is None:
+                        consistent, after = _confirmar_fontes_calculadas(before, after, expected_target, probe)
+                    else:
+                        consistent = True
                     metrics["fontes"] = metrics.get("fontes", 0) + (time.perf_counter() - validation_started) * 1000
                     logger.info(
                         "[MEDIAS_FENCE] execucao=%s tentativa=%d consistente=%d pendente_antes=%d pendente_depois=%d autoridade_alterada=%d alvo_alterado=%d commit_proprio=%d categorias=%s",
@@ -277,7 +297,7 @@ class ResultadoCache:
                         json.dumps(categorias_alteradas(before, after), sort_keys=True, separators=(",", ":")),
                     )
                     if consistent:
-                        return value, after
+                        return value, accepted if accepted is not None else after
                 finally:
                     stage_ms = {name: round(metrics.get(name, 0) - previous_metrics.get(name, 0), 1) for name in diagnostic_stages}
                     stage_ms["total"] = round((time.perf_counter() - attempt_started) * 1000, 1)
@@ -297,7 +317,7 @@ class ResultadoCache:
                 metrics.get("calculo", 0), metrics.get("persistencia", 0), (time.perf_counter() - started) * 1000,
             )
 
-    async def _owner(self, key, probe, load, initial, persistir_em=None):
+    async def _owner(self, key, probe, load, initial, persistir_em=None, calculo_id=""):
         try:
             value, source = await run_heavy(self._calculate, probe, load, time.perf_counter(), initial)
             publish_started = time.perf_counter()
@@ -306,7 +326,7 @@ class ResultadoCache:
                 if self._reter_resultado is not None and not self._reter_resultado(value):
                     self._results.pop(key, None)
                     self._errors.pop(key, None)
-                elif self._store(key, value, source, persistente=bool(persistir_em)):
+                elif self._store(key, value, source, persistente=bool(persistir_em), calculo_id=calculo_id):
                     self._errors.pop(key, None)
                     saved_result = self._results.get(key)
                 else:
@@ -326,9 +346,11 @@ class ResultadoCache:
         finally:
             with self._lock:
                 self._flights.pop(key, None)
+                self._flight_ids.pop(key, None)
 
     async def consultar(self, tenant: str, query: tuple, probe, load, *, stale: bool, persistir_em=None,
-                       preferir_fresco: bool = False):
+                       preferir_fresco: bool = False, permitir_snapshot_vendas: bool = False,
+                       calculo_id: str | None = None):
         # No registry lock is held during filesystem work or authentication.
         started = time.perf_counter()
         source = await run_blocking(probe)
@@ -338,7 +360,7 @@ class ResultadoCache:
         key = (str(tenant), *logical_query)
         with self._lock:
             self._expire(self.clock())
-            missing = key not in self._results
+            missing = key not in self._results and key not in self._flights
         if persistir_em and missing and not source.pendente:
             saved = await run_blocking(cache_disco.ler, persistir_em, key)
             if saved is not None:
@@ -349,7 +371,7 @@ class ResultadoCache:
                 latest_query = query(source) if callable(query) else query
                 latest_key = (str(tenant), *latest_query)
                 with self._lock:
-                    if latest_key == key and key not in self._results:
+                    if latest_key == key and key not in self._results and key not in self._flights:
                         self._restore(key, saved, compact_source)
                 key = latest_key
         with self._lock:
@@ -364,11 +386,29 @@ class ResultadoCache:
             running = flight is not None
             fresh = bool(result and result.fontes.assinatura == compact_source.assinatura
                          and (persistir_em or now - result.instante <= self.FRESH_SECONDS))
+            # A receipt identifies one finished calculation, not a source revision
+            # or an authorization. The normal preflight and policy checks above
+            # still precede this handoff, including every subsequent poll.
+            snapshot_ready = bool(
+                stale and permitir_snapshot_vendas and calculo_id and result
+                and calculo_id == result.calculo_id and result.fontes.snapshot_vendas
+                and now - result.instante <= self.FRESH_SECONDS
+                and result.fontes.recorte_vendas
+                and result.fontes.recorte_vendas == compact_source.recorte_vendas
+                and result.fontes.politica_fotos == compact_source.politica_fotos
+            )
+            if snapshot_ready:
+                self._results.move_to_end(key)
+                return {**json.loads(result.body), "_cache": self._metadata(
+                    result, compact_source, stale=True, calculo_id=result.calculo_id, snapshot_vendas=True,
+                )}
             if (stale or preferir_fresco) and fresh and not running:
                 self._results.move_to_end(key)
                 value = json.loads(result.body)
                 if stale:
-                    value["_cache"] = self._metadata(result, compact_source)
+                    value["_cache"] = self._metadata(
+                        result, compact_source, calculo_id=result.calculo_id if permitir_snapshot_vendas else None,
+                    )
                 return value
             error_record = self._errors.get(key)
             error = error_record[1] if error_record else None
@@ -376,7 +416,10 @@ class ResultadoCache:
                 busy = len(self._flights) >= self.MAX_INFLIGHT or sum(t == str(tenant) for t, _ in self._flights.values()) >= self.TENANT_INFLIGHT
                 if busy:
                     if stale:
-                        metadata = self._metadata(result, compact_source, stale=True)
+                        metadata = self._metadata(
+                            result, compact_source, stale=True,
+                            calculo_id=(result.calculo_id if result else "") if permitir_snapshot_vendas else None,
+                        )
                         metadata.update(estado="waiting", retry_after_ms=2000)
                         if result:
                             return {**json.loads(result.body), "_cache": metadata}
@@ -385,13 +428,20 @@ class ResultadoCache:
                         raise HTTPException(503, "Ha consultas em andamento. Tente novamente em instantes.", headers={"Retry-After": "2"})
                     error = {"code": "busy", "message": "Ha consultas em andamento. Tente novamente em instantes."}
                 else:
-                    owner = asyncio.create_task(self._owner(key, probe, load, source, persistir_em))
+                    owner_id = uuid.uuid4().hex if permitir_snapshot_vendas else ""
+                    owner = asyncio.create_task(self._owner(key, probe, load, source, persistir_em, owner_id))
                     # Keep ownership after disconnect, and retrieve unobserved failures.
                     owner.add_done_callback(lambda task: None if task.cancelled() else task.exception())
                     self._flights[key] = (str(tenant), owner)
+                    if owner_id:
+                        self._flight_ids[key] = owner_id
                     flight, running, error = self._flights[key], True, None
             if stale:
-                metadata = self._metadata(result, compact_source, stale=not fresh, running=running, error=error)
+                metadata = self._metadata(
+                    result, compact_source, stale=not fresh, running=running, error=error,
+                    calculo_id=(self._flight_ids.get(key) or (result.calculo_id if result else ""))
+                    if permitir_snapshot_vendas else None,
+                )
                 if result:
                     self._results.move_to_end(key)
                     return {**json.loads(result.body), "_cache": metadata}

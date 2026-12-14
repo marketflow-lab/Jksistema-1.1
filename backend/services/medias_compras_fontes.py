@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 import json
 import os
@@ -111,6 +112,84 @@ def fontes_consistentes(antes, depois):
         return False
     from backend.services.medias_compras_historico import conferir_leitura_historico
     return conferir_leitura_historico(leitura, paths, expected, final.get("escopo") or {})
+
+
+def _identidade_banco(row):
+    # A replacement database is not a sales commit. A reliable file identity
+    # and its resolved location must survive the complete calculation.
+    if not isinstance(row, tuple) or len(row) < 10 or not row[7] or not row[8]:
+        return None
+    return row[0], row[7], row[8]
+
+
+def assinatura_recorte_vendas(source):
+    """Guard a completed sales read without requiring writers to become idle.
+
+    Only the view opts in. All non-sales sources, the ordered DB inventory,
+    file identities, tenant, store and authority remain part of this guard.
+    This uses captured metadata only and never opens a database during polling.
+    """
+    snapshot = source.snapshot if isinstance(source.snapshot, dict) else {}
+    if (snapshot.get("permitir_snapshot_vendas") is not True or source.pendente
+            or not snapshot.get("client_id") or len(source.assinatura) != 2):
+        return ""
+    scope = snapshot.get("escopo") or {}
+    paths = tuple(snapshot.get("db_paths") or ())
+    rows = source.assinatura[1]
+    if not isinstance(rows, tuple) or any(not isinstance(row, tuple) or not row or not isinstance(row[0], str) for row in rows):
+        return ""
+    by_path = {row[0]: row for row in rows}
+    canonical = tuple(os.path.normcase(os.path.abspath(path)) for path in paths)
+    identities = tuple(_identidade_banco(by_path.get(path)) for path in canonical)
+    if len(set(canonical)) != len(canonical) or any(identity is None for identity in identities):
+        return ""
+    sales_paths = {path + suffix for path in canonical for suffix in ("", "-wal", "-journal")}
+    logical_stores = snapshot.get("lojas_revisoes_logicas") or {}
+    remaining = tuple(
+        (row[0], "lojas_logicas", logical_stores[row[0]]) if logical_stores.get(row[0]) is not None else row
+        for row in rows if row[0] not in sales_paths
+    )
+    return digest_json((
+        source.assinatura[0], source.autoridade, source.alvo, source.politica_fotos,
+        str(snapshot["client_id"]), str(scope.get("store_id", "")), str(scope.get("loja", "")),
+        canonical, identities, remaining,
+    ))
+
+
+def criar_snapshot_vendas(antes, depois, expected_target):
+    """Publish only an authenticated, fully materialized view of pinned sales.
+
+    The private signature names the rows consumed, never the newer physical
+    revision. A later normal GET must therefore refresh this result. Delivery
+    of this completed read is separately bound to the caller's calculation ID.
+    """
+    if (antes.assinatura == depois.assinatura or antes.alvo != expected_target
+            or depois.alvo != expected_target or antes.autoridade != depois.autoridade
+            or antes.politica_fotos != depois.politica_fotos or antes.pendente or depois.pendente):
+        return None
+    initial = antes.snapshot if isinstance(antes.snapshot, dict) else {}
+    final = depois.snapshot if isinstance(depois.snapshot, dict) else {}
+    from backend.services.medias_compras_historico import _LeituraHistorico
+    leitura = initial.get("historico_vendas")
+    scope = initial.get("escopo") or {}
+    expected_scope = (str(initial.get("client_id", "")), str(scope.get("store_id", "")), str(scope.get("loja", "")))
+    if (not isinstance(leitura, _LeituraHistorico) or not leitura.snapshot_coerente
+            or leitura.escopo[:3] != expected_scope
+            or leitura.paths != tuple(initial.get("db_paths") or ())
+            or leitura.paths != tuple(final.get("db_paths") or ())
+            or len(leitura.paths) != len(leitura.revisoes)
+            or len(leitura.paths) != len(leitura.assinaturas)):
+        return None
+    guard = assinatura_recorte_vendas(antes)
+    if not guard or guard != assinatura_recorte_vendas(depois):
+        return None
+    rows = {row[0]: row for row in antes.assinatura[1]}
+    for path, revision in zip(leitura.paths, leitura.revisoes):
+        expected_identity = _identidade_banco(rows.get(os.path.normcase(os.path.abspath(path))))
+        if not revision or _identidade_banco(revision[0]) != expected_identity:
+            return None
+    signature = digest_json((guard, leitura.escopo, leitura.assinaturas))
+    return replace(antes, assinatura=("snapshot_vendas", signature), recorte_vendas=guard, snapshot_vendas=True)
 
 
 def _revisao_logica_lojas(path, revision):

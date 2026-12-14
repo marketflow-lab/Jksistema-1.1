@@ -7,6 +7,7 @@ const { chromium } = require('playwright');
 const root = path.resolve(__dirname, '..');
 const host = 'http://jk.test/medias_compras.html';
 const savedTime = new Date().toISOString();
+const executionA = 'a'.repeat(32), executionB = 'b'.repeat(32);
 
 function payload(title, version, { stale = false, error = false } = {}) {
   return { colunas_meses: [], itens: [{ sku: 'SKU-COMUM', titulo_anuncio: title, vendas_mensais: {},
@@ -14,6 +15,17 @@ function payload(title, version, { stale = false, error = false } = {}) {
     posicao_estoque: 3, compra_sugerida: 5, foto: 'http://jk.test/synthetic-photo.gif' }],
   _cache: { estado: 'ready', stale, atualizando: stale && !error, versao: version,
     gerado_em: savedTime, autoridade: 'authority-a', politica_fotos: 'photos-a', pendente_fontes: false, completo: true, ...(error ? { erro: 'Falha sintética' } : {}) } };
+}
+
+function pendingCalculation(id) {
+  return { status: 202, body: { dados: null, _cache: { estado: 'waiting', atualizando: true, completo: false,
+    autoridade: 'authority-a', calculo_id: id } } };
+}
+
+function calculationSnapshot(id, title = 'Vendas disponíveis na leitura') {
+  const body = payload(title, 'snapshot-' + id, { stale: true });
+  body._cache = { ...body._cache, atualizando: false, snapshot_vendas: true, calculo_id: id };
+  return { body };
 }
 
 async function fixture(browser, name) {
@@ -320,6 +332,107 @@ async function testLateCompletionAndEmpty(browser) {
   console.log('PASS visão tardia: após 30 s continua acompanhando, recebe os valores e só declara zero SKUs quando o resultado completo está pronto.');
 }
 
+async function testSnapshotConfirmsPurchase(browser, oldSnapshotFirst) {
+  const test = await fixture(browser, 'snapshot-confirm-' + oldSnapshotFirst), { page } = test;
+  try {
+    const before = await page.evaluate(() => __view.calls.length);
+    if (oldSnapshotFirst) await plan(page, calculationSnapshot(executionA, 'Snapshot anterior'));
+    await plan(page, pendingCalculation(executionB));
+    await plan(page, calculationSnapshot(executionB));
+    await page.evaluate(() => {
+      window.__confirmed = false;
+      window.__confirmation = confirmarVisaoAtualizada().then(value => { window.__confirmed = true; return value; });
+    });
+    await page.waitForFunction(before => __view.calls.length > before, before);
+    if (oldSnapshotFirst) {
+      assert.strictEqual(await page.evaluate(() => window.__confirmed), false, 'old snapshot cannot release purchase generation');
+      assert.doesNotMatch(await page.locator('#status').innerText(), /Cálculo concluído|Dados atualizados em/);
+      await run(page, 1000);
+    }
+    await run(page, 1000);
+    assert.strictEqual(await page.evaluate(() => window.__confirmation), true, 'a freshly completed coherent snapshot releases the purchase confirmation');
+    assert.strictEqual(await page.evaluate(() => itensVisaoAtual[0]?.titulo_anuncio), 'Vendas disponíveis na leitura');
+    assert.match(await page.locator('#status').innerText(), /Cálculo concluído com as vendas disponíveis na leitura\. Novas vendas entram na próxima atualização\./);
+    assert.doesNotMatch(await page.locator('#status').innerText(), /Dados atualizados em|Continuamos acompanhando|Atualizando dados/);
+    const calls = await page.evaluate(before => __view.calls.slice(before), before);
+    assert(!new URL(calls[0].url).searchParams.has('calculo_id'), 'a purchase confirmation starts with a new calculation request');
+    assert.strictEqual(new URL(calls.at(-1).url).searchParams.get('calculo_id'), executionB);
+    const stoppedCalls = await page.evaluate(() => __view.calls.length);
+    await page.evaluate(() => __view.advance(300000));
+    assert.strictEqual(await page.evaluate(() => __view.calls.length), stoppedCalls, 'completed snapshot stops polling');
+    await clean(test);
+  } finally { await test.context.close(); }
+  console.log('PASS snapshot para pedido' + (oldSnapshotFirst ? '/com snapshot anterior' : '') + ': somente o cálculo acompanhado libera confirmação, conserva valores e informa vendas disponíveis.');
+}
+
+async function testSnapshotIsolation(browser, change) {
+  const test = await fixture(browser, 'snapshot-isolation-' + change), { page } = test;
+  try {
+    await plan(page, pendingCalculation(executionA));
+    await plan(page, { ...calculationSnapshot(executionA, 'Snapshot antigo proibido'), pending: true, ignoreAbort: true });
+    await page.evaluate(() => { window.__snapshot = carregarVisao(periodoAtual); });
+    await page.waitForFunction(() => __view.timers().includes(1000));
+    await run(page, 1000);
+    await page.waitForFunction(() => __view.pending().length === 1);
+    const index = await page.evaluate(() => __view.pending()[0]);
+    await page.evaluate(change => {
+      if (change === 'cancel') cancelarCarregamentoVisao();
+      else if (change === 'tenant') localStorage.setItem('user_data', JSON.stringify({ client_id: 'tenant-other', username: 'other-user' }));
+      else if (change === 'token') localStorage.setItem('access_token', 'synthetic-other');
+      else localStorage.setItem('permissions', JSON.stringify({ medias_compras: false }));
+    }, change);
+    await page.evaluate(index => __view.release(index), index);
+    await page.evaluate(() => window.__snapshot);
+    assert.doesNotMatch(await page.locator('#tblResultado tbody').innerText(), /Snapshot antigo proibido/);
+    if (change === 'cancel') assert.strictEqual(await page.evaluate(() => itensVisaoAtual[0]?.titulo_anuncio), 'Inicial');
+    else {
+      assert.strictEqual(await page.evaluate(() => itensVisaoAtual.length), 0);
+      assert.match(await page.locator('#status').innerText(), /sessão mudou/i);
+    }
+    const stoppedCalls = await page.evaluate(() => __view.calls.length);
+    await page.evaluate(() => __view.advance(300000));
+    assert.strictEqual(await page.evaluate(() => __view.calls.length), stoppedCalls);
+    await clean(test);
+  } finally { await test.context.close(); }
+  console.log('PASS snapshot/' + change + ': resposta de cálculo anterior não atravessa cancelamento nem mudança de sessão.');
+}
+
+async function testRepeatedSourceConflict(browser, keepPrevious) {
+  const test = await fixture(browser, 'source-conflict-' + keepPrevious), { page } = test;
+  try {
+    await page.evaluate(() => {
+      __view.fallback({ status: 409, body: { detail: { code: 'sources_changing' } } });
+      window.__callsBeforeConflict = __view.calls.length;
+    });
+    if (keepPrevious) await page.evaluate(() => { window.__conflict = carregarVisao(periodoAtual); });
+    else {
+      await page.locator('#lojaBotoes button').filter({ hasText: 'Loja B' }).click();
+      await page.evaluate(() => { window.__conflict = carregarVisao(periodoAtual); });
+    }
+    await page.waitForFunction(() => __view.calls.length === window.__callsBeforeConflict + 1);
+    await page.evaluate(() => __view.advance(5000));
+    const result = await page.evaluate(() => window.__conflict);
+    assert.strictEqual(result.atual, false);
+    assert.match(await page.locator('#status').innerText(), /sincronização.*Selecione a loja ou o período/);
+    assert.doesNotMatch(await page.locator('#status').innerText(), /Continuamos acompanhando|Dados atualizados em/);
+    if (keepPrevious) assert.strictEqual(await page.evaluate(() => itensVisaoAtual[0]?.titulo_anuncio), 'Inicial');
+    else {
+      assert.strictEqual(await page.evaluate(() => itensVisaoAtual.length), 0);
+      assert.match(await page.locator('#tblResultado tbody').innerText(), /sincronização.*Selecione a loja ou o período/);
+      assert.doesNotMatch(await page.locator('#tblResultado tbody').innerText(), /Nenhum SKU/);
+    }
+    const stoppedCalls = await page.evaluate(() => __view.calls.length);
+    await page.evaluate(() => __view.advance(300000));
+    assert.strictEqual(await page.evaluate(() => __view.calls.length), stoppedCalls, 'terminal conflict stops polling');
+    await plan(page, { body: payload('Resultado após tentar novamente', 'retry-after-conflict') });
+    await page.locator('#btnPeriodo6').click();
+    await page.waitForFunction(() => itensVisaoAtual[0]?.titulo_anuncio === 'Resultado após tentar novamente');
+    assert.match(await page.locator('#status').innerText(), /^Dados atualizados em /);
+    await clean(test);
+  } finally { await test.context.close(); }
+  console.log('PASS conflito repetido ' + (keepPrevious ? 'com visão anterior' : 'sem visão anterior') + ': encerra espera com motivo, conserva dados autorizados e aceita nova tentativa.');
+}
+
 async function testLateNavigationCancellation(browser, destination) {
   const test = await fixture(browser, 'late-cancel-' + destination), { page } = test;
   try {
@@ -353,6 +466,9 @@ async function testLateNavigationCancellation(browser, destination) {
 (async () => {
   const browser = await chromium.launch({ headless: true });
   try {
+    for (const oldSnapshotFirst of [false, true]) await testSnapshotConfirmsPurchase(browser, oldSnapshotFirst);
+    for (const change of ['tenant', 'token', 'permissions', 'cancel']) await testSnapshotIsolation(browser, change);
+    for (const keepPrevious of [false, true]) await testRepeatedSourceConflict(browser, keepPrevious);
     await testLateCompletionAndEmpty(browser);
     for (const destination of ['period', 'pagehide']) await testLateNavigationCancellation(browser, destination);
     for (const invalidation of ['same', 'authority', 'sources']) for (const editing of [false, true]) await testUnavailableAuthority(browser, invalidation, editing);

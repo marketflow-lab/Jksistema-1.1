@@ -83,19 +83,29 @@
             const horario = data && Number.isFinite(data.getTime()) ? data.toLocaleString('pt-BR') : '';
             const anterior = horario ? 'Dados de ' + horario + '. ' : '';
             if (pendente && acompanhando) return anterior + 'O cálculo está demorando. Continuamos acompanhando o resultado...';
+            if (meta?.erro?.code === 'sources_changing') return anterior + 'Os dados de vendas continuam mudando durante a sincronização. Selecione a loja ou o período para tentar novamente.';
             if (meta?.erro) return anterior + 'A atualização não terminou. Tente novamente.';
             if (pendente) return anterior + 'Atualização pendente. Tente novamente para acompanhar.';
+            if (meta?.snapshot_vendas && meta.estado === 'ready' && !meta.atualizando) return anterior + 'Cálculo concluído com as vendas disponíveis na leitura. Novas vendas entram na próxima atualização.';
             if (meta?.stale || meta?.atualizando || meta?.estado === 'waiting') return anterior + 'Atualizando dados...';
             return horario ? 'Dados atualizados em ' + horario + '.' : '';
         }
 
-        async function acompanharResultado(url, { headers, signal, ativa = () => true, receber = () => {}, indisponivel = () => {}, estado = () => {}, limiteMs = 30000, avisoAposMs = limiteMs, limiteRequisicaoMs = limiteMs, recuperarFontes = false, sessao = identidadeSessao(headers) } = {}) {
+        async function acompanharResultado(url, { headers, signal, ativa = () => true, receber = () => {}, indisponivel = () => {}, estado = () => {}, limiteMs = 30000, avisoAposMs = limiteMs, limiteRequisicaoMs = limiteMs, recuperarFontes = false, permitirSnapshotVendas = false, sessao = identidadeSessao(headers) } = {}) {
             const inicio = Date.now();
             const separador = url.includes('?') ? '&' : '?';
             const consulta = url + separador + 'cache_mode=stale';
             let ultimaVersao;
             let ultimoMeta = null;
             let ultimoPayload = null;
+            let conflitosFontes = 0;
+            let calculoId = '';
+            const fontesIndisponiveis = meta => {
+                ultimoMeta = { ...meta, estado: 'error', atualizando: false, stale: !!ultimoPayload,
+                    erro: { code: 'sources_changing' } };
+                estado(ultimoMeta, false, false);
+                return { atual: false, dados: ultimoPayload, meta: ultimoMeta };
+            };
             const emitirEstado = (final = false) => {
                 const demorando = Date.now() - inicio >= avisoAposMs;
                 estado(ultimoMeta, final || demorando, !final && demorando);
@@ -112,8 +122,9 @@
                     exigirSessao(sessao);
                     let resposta;
                     let esperaMinima = 0;
+                    const calculoDaConsulta = calculoId;
                     try {
-                        resposta = await consultarResultado(consulta, headers, signal, Math.min(limiteRequisicaoMs, limiteMs - (Date.now() - inicio)));
+                        resposta = await consultarResultado(consulta + (calculoDaConsulta ? '&calculo_id=' + calculoDaConsulta : ''), headers, signal, Math.min(limiteRequisicaoMs, limiteMs - (Date.now() - inicio)));
                     } catch (erro) {
                         if (erro.name !== 'TimeoutError') throw erro;
                         if (!ativa() || signal?.aborted) return { atual: false, cancelada: true };
@@ -132,17 +143,30 @@
                                 erro.status = resp.status;
                                 throw erro;
                             }
-                            if (detail?.code === 'sources_changing') esperaMinima = 5000;
+                            if (detail?.code === 'sources_changing') {
+                                if (++conflitosFontes >= 2) return fontesIndisponiveis(ultimoMeta);
+                                esperaMinima = 5000;
+                            }
                             ultimoMeta = { estado: 'waiting', stale: !!ultimoPayload, atualizando: true };
                         } else {
-                            ultimoMeta = data._cache || { estado: 'ready', stale: false, atualizando: false };
+                            ultimoMeta = { ...(data._cache || { estado: 'ready', stale: false, atualizando: false }) };
                             const completo = resp.status !== 202 && data.dados !== null;
+                            // Only the calculation followed by this load can complete with a sales snapshot.
+                            // A saved result from an earlier load remains stale until a new calculation finishes.
+                            const snapshot = !!(permitirSnapshotVendas && calculoDaConsulta && ultimoMeta.calculo_id === calculoDaConsulta
+                                && ultimoMeta.snapshot_vendas === true && completo && ultimoMeta.completo === true
+                                && ultimoMeta.estado === 'ready' && ultimoMeta.stale === true && !ultimoMeta.atualizando && !ultimoMeta.erro
+                                && !ultimoMeta.pendente_fontes);
+                            if (ultimoMeta.snapshot_vendas) ultimoMeta.snapshot_vendas = snapshot;
+                            if (permitirSnapshotVendas && ultimoMeta.atualizando && /^[a-f0-9]{32}$/.test(ultimoMeta.calculo_id || '')) {
+                                calculoId = ultimoMeta.calculo_id;
+                            }
                             if (completo) {
                                 const versao = ultimoMeta.versao;
-                                ultimoPayload = data;
-                                if (versao == null || versao !== ultimaVersao) {
+                                ultimoPayload = data._cache ? { ...data, _cache: ultimoMeta } : data;
+                                if (versao == null || versao !== ultimaVersao || snapshot) {
                                     ultimaVersao = versao;
-                                    receber(copiarResultado(data), ultimoMeta);
+                                    receber(copiarResultado(ultimoPayload), ultimoMeta);
                                 }
                             } else {
                                 const autoridadeAnterior = ultimoPayload?._cache?.autoridade;
@@ -152,15 +176,16 @@
                                 }
                                 indisponivel(ultimoMeta);
                             }
-                            const atual = completo && ultimoMeta.completo !== false && !ultimoMeta.stale && !ultimoMeta.atualizando && ultimoMeta.estado === 'ready';
+                            const atual = snapshot || (completo && ultimoMeta.completo !== false && !ultimoMeta.stale && !ultimoMeta.atualizando && ultimoMeta.estado === 'ready');
                             const fontesMudando = recuperarFontes && ultimoMeta.erro?.code === 'sources_changing';
                             if (fontesMudando) {
+                                if (++conflitosFontes >= 2) return fontesIndisponiveis(ultimoMeta);
                                 esperaMinima = Math.max(5000, Math.min(15000, Number(ultimoMeta.retry_after_ms) || 0));
                                 ultimoMeta = { ...ultimoMeta, erro: null, estado: 'waiting', atualizando: true };
                             }
                             if (atual || (ultimoMeta.erro && !ultimoMeta.atualizando)) {
                                 estado(ultimoMeta, false, false);
-                                return { atual, dados: atual ? copiarResultado(data) : ultimoPayload, meta: ultimoMeta };
+                                return { atual, ...(snapshot ? { snapshot: true } : {}), dados: atual ? copiarResultado(ultimoPayload) : ultimoPayload, meta: ultimoMeta };
                             }
                         }
                     }

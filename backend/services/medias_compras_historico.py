@@ -17,6 +17,7 @@ import math
 import os
 import sqlite3
 import zlib
+from contextlib import contextmanager
 
 from backend.services.medias_compras_fontes import assinatura_arquivo
 from backend.services.medias_compras_leitura import chave_arquivo, registrar_contagem
@@ -81,6 +82,7 @@ class _LeituraHistorico:
     paths: tuple
     revisoes: tuple
     assinaturas: tuple
+    snapshot_coerente: bool = False
 
 
 _QUERY_PROJECAO = """
@@ -197,7 +199,7 @@ class _MesMudou(Exception):
     pass
 
 
-def _ler_projecao(path, inicio, fim, filtro_sql, filtro_params, normalizar_sku, titulo_valido, *, fechamento=None):
+def _ler_projecao(path, inicio, fim, filtro_sql, filtro_params, normalizar_sku, titulo_valido, *, fechamento=None, conexao=None):
     recentes = []
     blocos = []
     titulos = {}
@@ -210,12 +212,13 @@ def _ler_projecao(path, inicio, fim, filtro_sql, filtro_params, normalizar_sku, 
     query = _QUERY_PROJECAO + filtro_sql
     digest = hashlib.sha256(b"medias-historico-v1\0")
     # Opening a GET must not create a missing database or an index.
-    conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
+    conn = conexao if conexao is not None else sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
     try:
         if fechamento is not None:
             from backend.services import medias_compras_fechamento as mensal
             chave, tokens, resumos = fechamento
-            conn.execute("BEGIN")
+            if conexao is None:
+                conn.execute("BEGIN")
             if not mensal.tokens_validos(conn, chave, tokens):
                 raise _MesMudou()
             aberto = mensal.consulta_abertos(query, tokens)
@@ -279,7 +282,8 @@ def _ler_projecao(path, inicio, fim, filtro_sql, filtro_params, normalizar_sku, 
                     blocos.append(_compactar_vendas(recentes))
                     recentes.clear()
     finally:
-        conn.close()
+        if conexao is None:
+            conn.close()
     if recentes:
         blocos.append(_compactar_vendas(recentes))
     assinatura = digest.hexdigest()
@@ -374,12 +378,58 @@ def _consolidar(paths, projecoes, ultimo_mes, ids_fechados=None, conflitos=None)
     return (vendas, titulos, ultimas, primeiras, assinaturas), weight + len(assinaturas) * 128
 
 
+@contextmanager
+def _fixar_leitura_bancos(paths, habilitado):
+    """Pin all read transactions before consuming rows from any database.
+
+    WAL writers can continue. Connections live only through projection building;
+    neither the result cache nor later catalog work retains a database lock.
+    """
+    conexoes = {}
+    try:
+        if habilitado:
+            for path in paths:
+                conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
+                conexoes[path] = conn
+                conn.execute("BEGIN")
+                conn.execute("SELECT 1 FROM vendas LIMIT 1").fetchone()
+        yield conexoes
+    finally:
+        for conn in conexoes.values():
+            conn.close()
+
+
 def ler_historico_vendas(*, client_id, loja, store_id, db_paths, meses, fim_periodo,
                         filtro_sql, filtro_params, normalizar_sku, titulo_valido,
                         normalizacao_token=None, snapshot=None, planejamento=None):
     """Return independent result maps while keeping immutable projections private."""
+    if isinstance(snapshot, dict):
+        snapshot.pop("historico_vendas", None)
     paths = tuple(str(path) for path in db_paths if path and os.path.exists(path))
     revisoes = tuple(_revisao_banco(path) for path in paths)
+    habilitado = isinstance(snapshot, dict) and snapshot.get("permitir_snapshot_vendas") is True
+    with _fixar_leitura_bancos(paths, habilitado) as conexoes:
+        return _ler_historico_fixado(
+            client_id=client_id, loja=loja, store_id=store_id, paths=paths, revisoes=revisoes,
+            meses=meses, fim_periodo=fim_periodo, filtro_sql=filtro_sql, filtro_params=filtro_params,
+            normalizar_sku=normalizar_sku, titulo_valido=titulo_valido, normalizacao_token=normalizacao_token,
+            snapshot=snapshot, planejamento=planejamento, conexoes=conexoes, snapshot_coerente=habilitado,
+        )
+
+
+def _ler_historico_fixado(*, client_id, loja, store_id, paths, revisoes, meses, fim_periodo,
+                         filtro_sql, filtro_params, normalizar_sku, titulo_valido,
+                         normalizacao_token, snapshot, planejamento, conexoes, snapshot_coerente):
+    # A commit between revision capture and BEGIN can make an otherwise valid
+    # memo older than the pinned transaction. In that case read every projection
+    # from the pinned connections and do not label it with the old revision.
+    usar_cache = True
+    if snapshot_coerente:
+        from backend.services.source_file_revision import _RevisionBusy
+        try:
+            usar_cache = revisoes == tuple(_revisao_banco(path) for path in paths)
+        except (OSError, _RevisionBusy):
+            usar_cache = False
     refs = _meses_referencia(fim_periodo[:7], 13)
     inicio = refs[0] + "-01"
     params = tuple(filtro_params)
@@ -392,25 +442,27 @@ def ler_historico_vendas(*, client_id, loja, store_id, db_paths, meses, fim_peri
     def construir():
         if provas:
             persistido = _ler_meses_confirmados(paths, revisoes, scope, client_id, loja, store_id, provas, inicio, fim_periodo,
-                                               filtro_sql, params, normalizar_sku, titulo_valido)
+                                               filtro_sql, params, normalizar_sku, titulo_valido,
+                                               conexoes=conexoes, usar_cache=usar_cache)
             if persistido is not None:
                 return persistido
         projecoes = []
         for path, revision in zip(paths, revisoes):
             projection_key = (scope, chave_arquivo(path), fim_periodo)
+            construir_projecao = lambda path=path: _ler_projecao(
+                path, inicio, fim_periodo, filtro_sql, params, normalizar_sku, titulo_valido,
+                **({"conexao": conexoes[path]} if path in conexoes else {}),
+            )
             projecoes.append(_PROJECOES.obter(
-                projection_key, revision,
-                lambda path=path: _ler_projecao(path, inicio, fim_periodo, filtro_sql, params, normalizar_sku, titulo_valido),
+                projection_key, revision, construir_projecao,
                 lambda path=path, revision=revision: _revisao_banco(path) == revision,
-            ))
+            ) if usar_cache else construir_projecao()[0])
         return _consolidar(paths, projecoes, fim_periodo[:7])
 
     vendas, titulos, ultimas, primeiras, assinaturas = _CONSOLIDADOS.obter(
         key, revisoes, construir,
         lambda: tuple(_revisao_banco(path) for path in paths) == revisoes,
-    )
-    if isinstance(snapshot, dict):
-        snapshot["historico_vendas"] = _LeituraHistorico(scope[:5], paths, revisoes, assinaturas)
+    ) if usar_cache else construir()[0]
     if vendas[meses] is None:
         raise ValueError("Quantidade de venda inválida no período selecionado.")
     if isinstance(planejamento, dict):
@@ -421,10 +473,12 @@ def ler_historico_vendas(*, client_id, loja, store_id, db_paths, meses, fim_peri
                   "primeira_venda": primeiras.get(sku, "")}
             for sku, item in vendas[13].items()
         })
+    if isinstance(snapshot, dict):
+        snapshot["historico_vendas"] = _LeituraHistorico(scope[:5], paths, revisoes, assinaturas, snapshot_coerente)
     return copy.deepcopy(vendas[meses]), copy.deepcopy(titulos), dict(ultimas)
 
 
-def _ler_meses_confirmados(paths, revisoes, scope, client_id, loja, store_id, provas, inicio, fim, sql, params, normalizar, titulo):
+def _ler_meses_confirmados(paths, revisoes, scope, client_id, loja, store_id, provas, inicio, fim, sql, params, normalizar, titulo, *, conexoes=None, usar_cache=True):
     from backend.services import medias_compras_fechamento as mensal
     try:
         chave, arquivos = mensal.inventario(client_id, loja, store_id, paths, provas, filtro=sql, params=params, provas_checadas=True)
@@ -437,12 +491,15 @@ def _ler_meses_confirmados(paths, revisoes, scope, client_id, loja, store_id, pr
         somas = {}
         for path in paths:
             tokens = arquivos[str(Path(path).absolute())]
-            conn = sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro", uri=True)
+            fixada = (conexoes or {}).get(path)
+            conn = fixada if fixada is not None else sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro", uri=True)
             try:
-                conn.execute("BEGIN")
+                if fixada is None:
+                    conn.execute("BEGIN")
                 resumos = mensal.resumos_confirmados(conn, chave, tokens, inicio[:7])
             finally:
-                conn.close()
+                if fixada is None:
+                    conn.close()
             if resumos is None:
                 return None
             por_banco[path] = (tokens, resumos)
@@ -483,12 +540,13 @@ def _ler_meses_confirmados(paths, revisoes, scope, client_id, loja, store_id, pr
                 tokens = {m: recibos[m] for m in sorted(meses)}
                 resumos = {m: dados[m] for m in tokens}
                 k = (scope, chave_arquivo(path), fim, tuple(tokens.items()))
+                construir_projecao = lambda: _ler_projecao(
+                    path, inicio, fim, sql, params, normalizar, titulo, fechamento=(chave, tokens, resumos),
+                    **({"conexao": conexoes[path]} if path in (conexoes or {}) else {}),
+                )
                 projecoes.append(_PROJECOES.obter(
-                    k, revisao,
-                    lambda: _ler_projecao(path, inicio, fim, sql, params, normalizar, titulo,
-                                          fechamento=(chave, tokens, resumos)),
-                    lambda: _revisao_banco(path) == revisao,
-                ))
+                    k, revisao, construir_projecao, lambda: _revisao_banco(path) == revisao,
+                ) if usar_cache else construir_projecao()[0])
             resultado = _consolidar(paths, projecoes, fim[:7], ids_validos, conflitos)
             if not conflitos:
                 registrar_contagem("historico_meses_fechados_reusados", len(meses))

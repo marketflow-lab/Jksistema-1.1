@@ -40,8 +40,70 @@ function fixture(responses) {
 const meta = (state, version = 'one') => ({ estado: state, versao: version, stale: state !== 'ready', atualizando: state !== 'ready', gerado_em: '2026-10-16T12:00:00Z' });
 const waiting = { status: 202, body: { dados: null, _cache: meta('waiting') } };
 const viewOptions = { limiteMs: 300000, avisoAposMs: 30000, limiteRequisicaoMs: 15000, recuperarFontes: true };
+const executionA = 'a'.repeat(32), executionB = 'b'.repeat(32);
+const executionWaiting = id => ({ status: 202, body: { dados: null, _cache: { ...meta('waiting'), calculo_id: id } } });
+const executionSnapshot = (id, extra = {}) => ({ status: 200, body: { itens: [{ sku: 'snapshot' }], _cache: {
+  ...meta('ready', 'snapshot'), stale: true, completo: true, snapshot_vendas: true, calculo_id: id, ...extra } } });
+const snapshotOptions = { ...viewOptions, permitirSnapshotVendas: true };
 
 (async () => {
+  {
+    const f = fixture([executionWaiting(executionA), executionSnapshot(executionA)]), received = [];
+    const result = await f.run(f.api.acompanharResultado('/view?meses=6', { ...snapshotOptions, receber: value => received.push(value) }));
+    assert.strictEqual(result.atual, true);
+    assert.strictEqual(result.snapshot, true);
+    assert.strictEqual(result.meta.stale, true, 'snapshot must not claim that newer sales were included');
+    assert.strictEqual(result.dados._cache.snapshot_vendas, true);
+    assert.strictEqual(received.length, 1);
+    assert(!f.calls[0].url.includes('calculo_id'));
+    assert(f.calls[1].url.endsWith('&calculo_id=' + executionA));
+    assert.match(f.api.textoEstadoResultado(result.meta), /Cálculo concluído com as vendas disponíveis na leitura/);
+    assert.doesNotMatch(f.api.textoEstadoResultado(result.meta), /Dados atualizados em|Atualizando dados/);
+  }
+  for (const invalid of ['wrong', 'missing', 'old', 'incomplete', 'running', 'pending-sources']) {
+    const mismatch = executionSnapshot(invalid === 'wrong' ? executionB : invalid === 'missing' ? undefined : executionA,
+      invalid === 'incomplete' ? { completo: false } : invalid === 'running' ? { atualizando: true } : invalid === 'pending-sources' ? { pendente_fontes: true } : {});
+    const responses = invalid === 'old'
+      ? [executionWaiting(executionA), executionWaiting(executionB), mismatch, executionSnapshot(executionB)]
+      : [executionWaiting(executionA), mismatch, executionSnapshot(executionA)];
+    const states = [], f = fixture(responses);
+    const result = await f.run(f.api.acompanharResultado('/view', { ...snapshotOptions, estado: value => states.push(value) }));
+    assert.strictEqual(f.calls.length, responses.length, invalid + ' snapshot cannot release the current calculation');
+    assert.strictEqual(result.snapshot, true);
+    assert(!states.slice(0, -1).some(value => value?.snapshot_vendas), invalid + ' snapshot cannot report completion');
+  }
+  {
+    const f = fixture([executionSnapshot(executionA), executionWaiting(executionB), executionSnapshot(executionB)]);
+    const result = await f.run(f.api.acompanharResultado('/view', snapshotOptions));
+    assert.strictEqual(result.snapshot, true);
+    assert.strictEqual(f.calls.length, 3, 'a previous cached snapshot never releases a new load');
+    assert(!f.calls[0].url.includes('calculo_id'));
+    assert(!f.calls[1].url.includes('calculo_id'), 'an unrequested terminal snapshot cannot establish an execution');
+    assert(f.calls[2].url.endsWith('&calculo_id=' + executionB));
+    const next = await f.run(f.api.acompanharResultado('/view', { ...snapshotOptions, limiteMs: 1000 }));
+    assert.strictEqual(next.atual, false, 'execution receipt is scoped to one load, never reused by a later confirmation');
+    assert(f.calls.slice(3).every(call => !call.url.includes('calculo_id')));
+  }
+  {
+    const f = fixture([executionWaiting(executionA), executionSnapshot(executionA)]);
+    const result = await f.run(f.api.acompanharResultado('/list', { limiteMs: 2000 }));
+    assert.strictEqual(result.atual, false, 'list and legacy consumers do not opt into sales snapshots');
+    assert(f.calls.every(call => !call.url.includes('calculo_id')));
+  }
+  {
+    const f = fixture([executionWaiting('invalid'), executionSnapshot('invalid')]);
+    const result = await f.run(f.api.acompanharResultado('/view', { ...snapshotOptions, limiteMs: 2000 }));
+    assert.strictEqual(result.atual, false);
+    assert(f.calls.every(call => !call.url.includes('calculo_id')), 'only canonical calculation ids may be returned to the backend');
+  }
+  {
+    const f = fixture([executionWaiting(executionA), () => new Promise(() => {})]);
+    const controller = new AbortController();
+    f.after(2000, () => controller.abort());
+    await assert.rejects(f.run(f.api.acompanharResultado('/view', { ...snapshotOptions, signal: controller.signal })), error => error.name === 'AbortError');
+    assert.strictEqual(f.calls.length, 2);
+    assert.strictEqual(f.calls[1].options.signal.aborted, true);
+  }
   {
     const old = { itens: [{ sku: 'synthetic', compra_sugerida: 2 }], _cache: meta('refreshing') };
     const f = fixture([{ status: 200, body: old }, waiting, { status: 200, body: { itens: [{ sku: 'synthetic', compra_sugerida: 3 }], _cache: meta('ready', 'two') } }]);
@@ -164,6 +226,33 @@ const viewOptions = { limiteMs: 300000, avisoAposMs: 30000, limiteRequisicaoMs: 
     assert.strictEqual(result.atual, true);
     assert.strictEqual(result.dados.itens[0].sku, 'current');
     assert(f.calls[1].at >= (envelope === 'http' ? 5000 : 7000), 'source conflict respects server cooldown');
+  }
+  for (const envelope of ['http', 'metadata']) {
+    const error = { code: 'sources_changing', message: 'Synthetic conflict' };
+    const previous = { itens: [{ sku: 'previous' }], _cache: meta('refreshing', 'previous') };
+    const conflict = envelope === 'http' ? { status: 409, body: { detail: error } } :
+      { status: 200, body: { ...previous, _cache: { ...previous._cache, estado: 'error', atualizando: false, erro: error, retry_after_ms: 7000 } } };
+    const f = fixture([{ status: 200, body: previous }, conflict, waiting, conflict]);
+    const states = [], received = [];
+    const result = await f.run(f.api.acompanharResultado('/view', { ...viewOptions,
+      receber: value => received.push(value), estado: (value, pending, tracking) => states.push({ value, pending, tracking }) }));
+    assert.strictEqual(f.calls.length, 4, 'a second source conflict stops even after an intervening calculation');
+    assert.strictEqual(result.atual, false);
+    assert.strictEqual(result.dados.itens[0].sku, 'previous', 'the authorized previous result remains available');
+    assert.strictEqual(received.length, 1, 'conflicts never paint an empty view');
+    assert.strictEqual(result.meta.erro.code, 'sources_changing');
+    assert.strictEqual(states.at(-1).pending, false);
+    assert.strictEqual(states.at(-1).tracking, false, 'terminal conflict must not promise continued monitoring');
+    assert.match(f.api.textoEstadoResultado(result.meta), /sincronização.*Selecione a loja ou o período/);
+    assert(f.calls.at(-1).at < 30000, 'known repeated conflicts do not consume the five-minute monitoring budget');
+  }
+  {
+    const f = fixture([{ status: 409, body: { detail: { code: 'sources_changing' } } }]);
+    const result = await f.run(f.api.acompanharResultado('/view', viewOptions));
+    assert.strictEqual(f.calls.length, 2);
+    assert.strictEqual(result.dados, null, 'first-load conflicts do not invent a dataset');
+    assert.strictEqual(result.atual, false);
+    assert.strictEqual(result.meta.atualizando, false);
   }
   {
     const f = fixture([{ status: 409, body: { detail: { code: 'sources_changing', message: 'Legacy conflict' } } }]);

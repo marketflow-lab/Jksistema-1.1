@@ -14,6 +14,7 @@
 
         function obterMensagemVisaoVazia() {
             if (situacaoVisao === 'pronto') return '';
+            if (situacaoVisao === 'sincronizando') return 'Os dados de vendas continuam mudando durante a sincronização. Selecione a loja ou o período para tentar novamente.';
             if (situacaoVisao === 'erro') return 'Não foi possível carregar as médias. Selecione o período ou a loja para tentar novamente.';
             if (situacaoVisao === 'pendente') return 'O carregamento continua pendente. Selecione o período ou a loja para acompanhar novamente.';
             return situacaoVisao === 'demorando' ? 'Calculando as médias. Continuamos acompanhando o resultado...' : 'Carregando médias de vendas e estoque...';
@@ -57,7 +58,7 @@
                 if (comprasSugeridasEditadas.has(sku)) item.compra_sugerida = comprasSugeridasEditadas.get(sku);
             }
             escopoVisaoExibida = escopo;
-            situacaoVisao = !metaVisaoExibida || (metaVisaoExibida.estado === 'ready' && !metaVisaoExibida.stale && !metaVisaoExibida.atualizando && metaVisaoExibida.completo !== false) ? 'pronto' : 'carregando';
+            situacaoVisao = !metaVisaoExibida || (metaVisaoExibida.estado === 'ready' && (!metaVisaoExibida.stale || metaVisaoExibida.snapshot_vendas) && !metaVisaoExibida.atualizando && metaVisaoExibida.completo !== false) ? 'pronto' : 'carregando';
             renderAbaAtual();
             return true;
         }
@@ -117,7 +118,7 @@
                 try {
                     return await modules.resultados.acompanharResultado(url, {
                         headers, signal: tarefa.signal, ativa,
-                        limiteMs: 5 * 60 * 1000, avisoAposMs: 30000, limiteRequisicaoMs: 15000, recuperarFontes: true,
+                        limiteMs: 5 * 60 * 1000, avisoAposMs: 30000, limiteRequisicaoMs: 15000, recuperarFontes: true, permitirSnapshotVendas: true,
                         receber: data => { if (ativa()) aplicarResultado(data, escopo, geracao); },
                         indisponivel: meta => {
                             if (!ativa()) return;
@@ -135,8 +136,8 @@
                         },
                         estado: (meta, pendente, acompanhando) => {
                             if (!ativa()) return;
-                            const pronta = meta?.estado === 'ready' && !meta.stale && !meta.atualizando && meta.completo !== false;
-                            atualizarSituacaoVisao(pronta ? 'pronto' : pendente ? (acompanhando ? 'demorando' : 'pendente') : meta?.erro && !meta.atualizando ? 'erro' : 'carregando');
+                            const pronta = meta?.estado === 'ready' && (!meta.stale || meta.snapshot_vendas) && !meta.atualizando && meta.completo !== false;
+                            atualizarSituacaoVisao(pronta ? 'pronto' : pendente ? (acompanhando ? 'demorando' : 'pendente') : meta?.erro && !meta.atualizando ? (meta.erro.code === 'sources_changing' ? 'sincronizando' : 'erro') : 'carregando');
                             const texto = modules.resultados.textoEstadoResultado(meta, pendente, acompanhando);
                             ultimoStatus = texto;
                             setStatus(atualizacaoAdiada ? texto + ' A tabela será atualizada ao concluir a edição.' : texto);
