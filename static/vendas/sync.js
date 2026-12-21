@@ -594,19 +594,29 @@ let confirmandoAutomacaoVendas = false;
 let automacaoVendasConfirmada = null;
 let clienteAutomacaoVendasConfirmada = null;
 
-function lojasDoControleAutomacaoVendas() {
+function lojasDoControleAutomacaoVendas(selecao = lojaSelecionada) {
     const lojas = Array.isArray(lojasDisponiveis) ? lojasDisponiveis : [];
-    const selecionadas = lojaSelecionada === '__todas'
-        ? lojas : lojas.filter(loja => mesmaLoja(loja?.nome, lojaSelecionada));
-    if ((lojaSelecionada !== '__todas' && selecionadas.length !== 1)
+    const selecionadas = selecao === '__todas'
+        ? lojas : lojas.filter(loja => mesmaLoja(loja?.nome, selecao));
+    if ((selecao !== '__todas' && selecionadas.length !== 1)
         || selecionadas.some(loja => !String(loja?.store_id || '').trim())) return [];
     return [...new Map(selecionadas.map(loja => [String(loja.store_id), loja])).values()];
+}
+
+function automacaoAtivaNaLoja(loja) {
+    return automacaoVendasConfirmada?.lojas.some(
+        plano => String(plano.store_id) === String(loja.store_id) && plano.habilitado === true
+    );
 }
 
 function atualizarControleAutomacaoVendas(data = null) {
     const checkbox = document.getElementById('syncAutomatico');
     if (!checkbox) return;
-    const anterior = [checkbox.checked, checkbox.indeterminate, checkbox.disabled, checkbox.title].join('|');
+    const rotulo = document.getElementById('syncAutomaticoRotulo');
+    const ativarTodas = document.getElementById('syncAtivarTodas');
+    const estado = () => [checkbox.checked, checkbox.indeterminate, checkbox.disabled, checkbox.title,
+        rotulo?.textContent, ativarTodas?.hidden].join('|');
+    const anterior = estado();
     if (!configurandoAutomacaoVendas && Array.isArray(data?.automacao?.lojas)) {
         automacaoVendasConfirmada = data.automacao;
         clienteAutomacaoVendasConfirmada = obterClientId();
@@ -614,27 +624,35 @@ function atualizarControleAutomacaoVendas(data = null) {
     const confirmado = automacaoVendasConfirmada !== null
         && clienteAutomacaoVendasConfirmada === obterClientId();
     const lojas = lojasDoControleAutomacaoVendas();
-    const habilitadas = confirmado ? lojas.filter(loja => automacaoVendasConfirmada.lojas.some(
-        plano => String(plano.store_id) === String(loja.store_id) && plano.habilitado === true
-    )).length : 0;
+    const todas = lojasDoControleAutomacaoVendas('__todas');
+    const habilitadas = confirmado ? lojas.filter(automacaoAtivaNaLoja).length : 0;
+    const totalAtivas = confirmado ? todas.filter(automacaoAtivaNaLoja).length : 0;
+    if (rotulo) rotulo.textContent = lojaSelecionada === '__todas'
+        ? 'Atualizar automaticamente em todas as lojas' : 'Atualizar automaticamente nesta loja';
     checkbox.checked = lojas.length > 0 && habilitadas === lojas.length;
     checkbox.indeterminate = habilitadas > 0 && habilitadas < lojas.length;
     checkbox.disabled = !confirmado || !lojas.length || configurandoAutomacaoVendas || confirmandoAutomacaoVendas || Boolean(syncController);
-    checkbox.title = !confirmado ? 'Consultando a configuração salva.'
-        : checkbox.indeterminate ? `Atualização automática ativada em ${habilitadas} de ${lojas.length} lojas.`
-            : checkbox.checked ? 'Atualização automática ativada para a seleção.' : 'Atualização automática desativada para a seleção.';
-    if (anterior !== [checkbox.checked, checkbox.indeterminate, checkbox.disabled, checkbox.title].join('|')) {
+    checkbox.title = confirmado && todas.length
+        ? `Download automático de vendas ativo em ${totalAtivas} de ${todas.length} lojas.`
+        : 'Consultando a configuração salva.';
+    if (ativarTodas) {
+        ativarTodas.hidden = !confirmado || lojaSelecionada === '__todas' || todas.length < 2 || totalAtivas === todas.length;
+        ativarTodas.disabled = checkbox.disabled || ativarTodas.hidden;
+    }
+    if (anterior !== estado()) {
         window.JKVendasNova?.refresh?.();
     }
 }
 
-async function alterarAutomacaoVendas() {
+async function alterarAutomacaoVendas(ativarTodas = false) {
     const checkbox = document.getElementById('syncAutomatico');
-    const habilitar = Boolean(checkbox?.checked);
-    const lojas = lojasDoControleAutomacaoVendas().map(loja => ({ nome: loja.nome, store_id: String(loja.store_id) }));
+    const habilitar = ativarTodas || Boolean(checkbox?.checked);
+    const lojas = lojasDoControleAutomacaoVendas(ativarTodas ? '__todas' : lojaSelecionada)
+        .filter(loja => !habilitar || !automacaoAtivaNaLoja(loja))
+        .map(loja => ({ nome: loja.nome, store_id: String(loja.store_id) }));
     const cliente = obterClientId();
     if (!cliente || cliente !== clienteAutomacaoVendasConfirmada || !automacaoVendasConfirmada
-        || !lojas.length || configurandoAutomacaoVendas || syncController) {
+        || !lojas.length || configurandoAutomacaoVendas || confirmandoAutomacaoVendas || syncController) {
         atualizarControleAutomacaoVendas();
         return;
     }
@@ -710,7 +728,8 @@ async function alterarAutomacaoVendas() {
     }
 }
 
-document.getElementById('syncAutomatico')?.addEventListener('change', alterarAutomacaoVendas);
+document.getElementById('syncAutomatico')?.addEventListener('change', () => alterarAutomacaoVendas());
+document.getElementById('syncAtivarTodas')?.addEventListener('click', () => alterarAutomacaoVendas(true));
 
 function pedidoSyncVendasConfirmado(job, pedido) {
     const mesmaIdentidade = pedido.store_id

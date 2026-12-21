@@ -19,7 +19,7 @@
     <script src="/comentarios-sku.js?v=1"></script>
     <link rel="stylesheet" href="/vendas/styles.css?v=20261020-vendas-status-compacto-v2">
     <link rel="stylesheet" href="/vendas/visual-novo.css?v=20261020-vendas-status-compacto-v2">
-    <link rel="stylesheet" href="/vendas/layout-imagens.css?v=20261112-sync-status-linha-v1">
+    <link rel="stylesheet" href="/vendas/layout-imagens.css?v=20261214-automacao-lojas-v1">
     <link rel="stylesheet" href="/vendas/visual-petroleo.css?v=20261111-estilo-medias-v4">
     <link rel="stylesheet" href="/vendas/grafico-loading.css?v=20261117-trend-translucido-v1">
 </head>
@@ -84,12 +84,13 @@
                 </label>
                 <label class="sync-toggle" title="A alteração é salva imediatamente para a seleção; continua enquanto o serviço do sistema estiver funcionando.">
                     <input type="checkbox" id="syncAutomatico" style="cursor:pointer;" disabled>
-                    <span>Atualizar automaticamente</span>
+                    <span id="syncAutomaticoRotulo">Atualizar automaticamente em todas as lojas</span>
                 </label>
+                <button id="syncAtivarTodas" type="button" title="Ativar o download automático de vendas nas lojas restantes" hidden disabled>Ativar em todas</button>
             </div>
             <div class="sync-actions">
                 <button id="btnSync" class="back-btn icon-sync-btn" style="background:#28a745;" title="Atualizar período" aria-label="Atualizar período">&#x1F504;</button>
-                <button id="btnCancel" class="back-btn icon-sync-btn" style="background:#dc3545;" title="Pausar sincronização e atualização automática de todas as lojas" aria-label="Pausar sincronização e atualização automática de todas as lojas" disabled>&#x23F9;</button>
+                <button id="btnCancel" class="back-btn icon-sync-btn" style="background:#dc3545;" title="Pausar sincronização e atualização automática de todas as lojas" aria-label="Pausar sincronização e atualização automática de todas as lojas" disabled>&#x23F9; Pausar todas</button>
             </div>
             </div>
         </div>
@@ -328,7 +329,7 @@
 
     <script src="/vendas/runtime.js?v=20261207-progresso"></script>
     <script src="/vendas/periodo-cache.js?v=20261207-progresso"></script>
-    <script src="/vendas/sync.js?v=20261116-automacao-salva-v1"></script>
+    <script src="/vendas/sync.js?v=20261214-automacao-lojas-v1"></script>
     <script src="/vendas/dados-render.js?v=20261030-resumo-salvo-v1"></script>
   <script src="/vendas/periodos-completos.js?v=20260827-vendas-previsao-mes-atual-v1"></script>
   <script src="/vendas/grafico.js?v=20261112-periodo-grafico-v1"></script>
@@ -339,7 +340,7 @@
     <script src="/vendas/visual-novo-bridge.js?v=20261027-cache-persistente-v1"></script>
     <script src="/vendas/grafico-loading.js?v=20261117-trend-translucido-v1"></script>
     <script src="/vendas/visual-novo-fotos.js?v=20261015-vendas-fotos-cadastro-v2"></script>
-    <script src="/vendas/visual-novo.js?v=20261117-trend-translucido-v1"></script>
+    <script src="/vendas/visual-novo.js?v=20261214-automacao-lojas-v1"></script>
     <script src="/vendas/init.js?v=20261027-cache-servidor-v2"></script>
     <script src="/ia-sidebar.js?v=20260828-cadastro-fotos-lojas-v1"></script>
 </body>

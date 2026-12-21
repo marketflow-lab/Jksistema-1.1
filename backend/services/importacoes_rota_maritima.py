@@ -71,8 +71,7 @@ def _resolver_porto(texto: str | None) -> _Porto | None:
     return next(iter(candidatos)) if candidatos and len(candidatos) == 1 else None
 
 
-def comparar_destino_ais(destino_ais: str | None, porto_destino: str) -> dict:
-    """Compara o porto informado no AIS com o POD pela identidade no catálogo."""
+def _resolver_destinos(destino_ais: str | None, porto_destino: str) -> tuple[_Porto | None, _Porto | None]:
     if isinstance(destino_ais, str) and len(destino_ais) <= 150:
         texto = destino_ais.replace("→", ">")
         if "<" not in texto and "↔" not in texto and texto.count(">") <= 1:
@@ -86,8 +85,10 @@ def comparar_destino_ais(destino_ais: str | None, porto_destino: str) -> dict:
         porto_destino = re.sub(
             r"(?:[,/-]\s*BRASIL|\(\s*BRASIL\s*\))\s*$", " BR", porto_destino, flags=re.I
         )
-    ais = _resolver_porto(destino_ais)
-    jk = _resolver_porto(porto_destino)
+    return _resolver_porto(destino_ais), _resolver_porto(porto_destino)
+
+
+def _comparar_portos(ais: _Porto | None, jk: _Porto | None) -> dict:
     status = "indeterminado"
     if ais is not None and jk is not None:
         status = "mesmo_porto" if ais.codigo == jk.codigo else "portos_distintos"
@@ -96,6 +97,27 @@ def comparar_destino_ais(destino_ais: str | None, porto_destino: str) -> dict:
         "porto_ais": {"nome": ais.nome, "codigo": ais.codigo} if ais else None,
         "porto_jk": {"nome": jk.nome, "codigo": jk.codigo} if jk else None,
     }
+
+
+def comparar_destino_ais(destino_ais: str | None, porto_destino: str) -> dict:
+    """Compara o porto informado no AIS com o POD pela identidade no catálogo."""
+    return _comparar_portos(*_resolver_destinos(destino_ais, porto_destino))
+
+
+def incluir_destino_mapa(mapa: dict, porto_destino: str) -> dict:
+    destino_ais = (mapa.get("viagem") or {}).get("destino")
+    ais, jk = _resolver_destinos(destino_ais, porto_destino)
+    resultado = {**mapa, "comparacao_destino": _comparar_portos(ais, jk)}
+    porto = jk if porto_destino.strip() else ais
+    if porto:
+        try:
+            trecho = _trecho_ate_destino(mapa, porto)
+        except (OSError, ValueError):
+            # A ausência da rede local não impede a consulta das posições.
+            trecho = None
+        if trecho:
+            resultado["trecho_destino"] = trecho
+    return resultado
 
 
 def _vetor_unitario(latitude: float, longitude: float) -> tuple[float, float, float]:
@@ -185,17 +207,18 @@ def _passagem_navio(coordenada: _Coordenada) -> _Passagem:
 
 
 def _caminho_pelo_navio(
-    partida: int, chegada: int, pontos_navio: tuple[_Coordenada, ...]
+    partida: int | None, chegada: int, pontos_navio: tuple[_Coordenada, ...]
 ) -> tuple[list[_Coordenada], int | None]:
     coordenadas = _rede().coordenadas
-    passagens = [
-        _Passagem(coordenadas[partida], ((partida, 0),)),
-        *(_passagem_navio(coordenada) for coordenada in pontos_navio),
-        _Passagem(coordenadas[chegada], ((chegada, 0),)),
-    ]
+    passagens = [_passagem_navio(coordenada) for coordenada in pontos_navio]
+    if partida is not None:
+        passagens.insert(0, _Passagem(coordenadas[partida], ((partida, 0),)))
+    passagens.append(_Passagem(coordenadas[chegada], ((chegada, 0),)))
     pontos = [passagens[0].coordenada]
     indice_ultima_posicao = None
     for etapa, (inicio, fim) in enumerate(zip(passagens, passagens[1:]), start=1):
+        if etapa == len(passagens) - 1:
+            indice_ultima_posicao = len(pontos) - 1
         # Dois pontos na mesma aresta podem ser ligados pela própria passagem.
         # Desviar até um vértice e retornar desenharia uma volta artificial.
         nos_inicio = {no for no, _ in inicio.conexoes}
@@ -209,9 +232,50 @@ def _caminho_pelo_navio(
         for coordenada in (*trecho, fim.coordenada):
             if coordenada != pontos[-1]:
                 pontos.append(coordenada)
-        if etapa == len(pontos_navio):
-            indice_ultima_posicao = len(pontos) - 1
     return pontos, indice_ultima_posicao
+
+
+def _distancia_mn(a: _Coordenada, b: _Coordenada) -> float:
+    corda = math.dist(_vetor_unitario(*a), _vetor_unitario(*b))
+    return 2 * _RAIO_TERRA_MN * math.asin(min(1.0, corda / 2))
+
+
+def _trecho_ate_destino(mapa: dict, porto: _Porto) -> dict | None:
+    """Usa o mesmo trecho final do mapa, inclusive se o porto de origem for desconhecido."""
+    campo = "posicao_estimada" if mapa.get("posicao_estimada") else "posicao"
+    posicao = mapa.get(campo)
+    if not posicao or not posicao.get("atualizada_em_utc"):
+        return None
+    chegada = _no_proximo(porto)
+    if chegada is None:
+        return None
+    atual = (posicao["latitude"], posicao["longitude"])
+    destino = (porto.latitude, porto.longitude)
+    anterior = None
+    if posicao.get("velocidade_nos") is None:
+        if campo == "posicao_estimada":
+            anterior = mapa.get("posicao")
+        elif len(mapa.get("trajeto", [])) >= 2:
+            # O último elemento da trilha já é a posição confirmada atual.
+            anterior = mapa["trajeto"][-2]
+    vias = ((anterior["latitude"], anterior["longitude"]), atual) if anterior else (atual,)
+    pontos, indice = _caminho_pelo_navio(None, chegada, vias)
+    if indice is None:
+        return None
+    # A rede termina em um nó próximo ao porto. Na aproximação final, evite
+    # mandar o navio de volta ao nó quando já está mais perto do cais.
+    aproximacao = _distancia_mn(pontos[-1], destino)
+    direta = _distancia_mn(atual, destino)
+    restante = direta if direta <= aproximacao else aproximacao + sum(
+        _distancia_mn(a, b) for a, b in zip(pontos[indice:], pontos[indice + 1:])
+    )
+    trecho = {"referencia": campo, "distancia_mn": restante}
+    if anterior:
+        trecho["inicio_media_utc"] = anterior["atualizada_em_utc"]
+        trecho["percurso_anterior_mn"] = sum(
+            _distancia_mn(a, b) for a, b in zip(pontos[:indice], pontos[1:indice + 1])
+        )
+    return trecho
 
 
 def calcular_rota_maritima(

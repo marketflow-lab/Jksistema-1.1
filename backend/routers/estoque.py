@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from fastapi import APIRouter
 
+from backend.routers.estoque_cbs import router as estoque_cbs_router
 from backend.services import estoque as estoque_service
 
 
@@ -44,4 +45,5 @@ def create_estoque_router() -> APIRouter:
             name=spec.endpoint_name,
         )
 
+    estoque_router.include_router(estoque_cbs_router)
     return estoque_router

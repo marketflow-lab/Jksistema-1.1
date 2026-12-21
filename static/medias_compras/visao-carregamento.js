@@ -2,7 +2,7 @@
     'use strict';
 
     const app = global.JKMedias;
-    app.defineModule('visao-carregamento', ['core', 'state', 'api', 'resultados'], ({ modules }) => {
+    app.defineModule('visao-carregamento', ['core', 'state', 'api', 'resultados', 'filtros'], ({ modules }) => {
         let escopoVisaoExibida = '';
         let escopoConsulta = '';
         let atualizacaoAdiada = null;
@@ -81,6 +81,7 @@
             atualizarControlesPlanejamento();
             if (abaAtual === 'listas_pedidos') { cancelarCarregamentoVisao(); return; }
             if (app.state.inicializacaoMediasPendente) return;
+            const cargaOcultos = modules.filtros.carregarSkusOcultosServidor();
             const lojaSolicitada = lojaSelecionada;
             const params = new URLSearchParams({
                 meses: String(periodoAtual),
@@ -116,6 +117,8 @@
                 const ativa = () => tarefa.ativa() && geracao === geracaoCarregamentoVisao;
                 atualizarSituacaoVisao('carregando');
                 try {
+                    await cargaOcultos;
+                    if (!ativa()) return;
                     return await modules.resultados.acompanharResultado(url, {
                         headers, signal: tarefa.signal, ativa,
                         limiteMs: 5 * 60 * 1000, avisoAposMs: 30000, limiteRequisicaoMs: 15000, recuperarFontes: true, permitirSnapshotVendas: true,
@@ -147,6 +150,7 @@
                     if (ativa()) {
                         situacaoVisao = 'erro';
                         if ([401, 403, 404].includes(erro.status)) {
+                            modules.filtros.limparSkusOcultos();
                             itensVisaoAtual = [];
                             colunasMesesAtuais = [];
                             atualizacaoAdiada = null;
@@ -165,14 +169,19 @@
 
         async function confirmarVisaoAtualizada() {
             if (document.querySelector('#tblResultado .compra-sugerida-input')) throw new Error('Conclua a edição da sugestão antes de gerar o pedido.');
+            const loja = storeIdSelecionado;
             const resultado = await carregarVisao(periodoAtual);
+            if (loja !== storeIdSelecionado) throw new Error('A loja mudou. Gere a lista novamente.');
             if (!resultado?.atual) throw new Error('A atualização dos dados ainda está pendente. Aguarde antes de gerar o pedido.');
+            const aviso = modules.filtros.mensagemSkusOcultos();
+            if (aviso) throw new Error(aviso);
             return true;
         }
 
         global.addEventListener('pagehide', cancelarCarregamentoVisao);
         modules.resultados.aoMudarSessao(() => {
             cancelarCarregamentoVisao();
+            modules.filtros.limparSkusOcultos();
             itensVisaoAtual = [];
             colunasMesesAtuais = [];
             metaVisaoExibida = null;

@@ -13,7 +13,7 @@ from backend.services.importacoes_programacao_yang_ming import buscar_programaca
 from backend.services.importacoes_rota_maritima import (
     MAX_PONTOS_NAVIO,
     calcular_rota_maritima,
-    comparar_destino_ais,
+    incluir_destino_mapa,
 )
 from backend.services.importacoes_tracking import (
     ErroRastreamentoNavio,
@@ -38,8 +38,7 @@ def create_importacoes_router(_legacy_module: ModuleType | None = None) -> APIRo
                 posicao = rastrear_posicao_mais_recente(imo=imo, mmsi=mmsi)
                 if porto_destino is None:
                     return posicao
-                destino_ais = (posicao.get("viagem") or {}).get("destino")
-                return {**posicao, "comparacao_destino": comparar_destino_ais(destino_ais, porto_destino)}
+                return incluir_destino_mapa(posicao, porto_destino)
             return rastrear_navio_datalastic(imo=imo, mmsi=mmsi)
         except ErroRastreamentoNavio as exc:
             raise HTTPException(

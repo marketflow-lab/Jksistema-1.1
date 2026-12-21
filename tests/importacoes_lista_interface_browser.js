@@ -179,6 +179,8 @@ async function installRoutes(page, state) {
         return json(route, {
           provider: { nome: 'AIS sintético' },
           navio: { nome: 'Navio sintético', mmsi: mmsiFoto, imo: fotoNavio.imo },
+          comparacao_destino: { porto_jk: { nome: 'Santos', codigo: 'BRSSZ' } },
+          trecho_destino: { referencia: 'posicao_estimada', distancia_mn: 496 },
           posicao: { latitude: -23.95, longitude: -46.31, atualizada_em_utc: '2026-08-26T14:00:00Z' },
           trajeto: [
             { latitude: -23.59, longitude: -46.18, atualizada_em_utc: '2026-08-26T02:59:59Z' },
@@ -186,7 +188,8 @@ async function installRoutes(page, state) {
           ],
           posicao_estimada: {
             provider: { id: 'wingo', nome: 'Wingo Marine' },
-            latitude: -20.1, longitude: -43.2, atualizada_em_utc: '2026-08-26T15:00:00Z', raio_metros: 1800,
+            velocidade_nos: 15.5,
+            latitude: -20.1, longitude: -43.2, atualizada_em_utc: '2026-09-05T01:53:00Z', raio_metros: 1800,
           },
         });
       }
@@ -386,9 +389,19 @@ async function testFotoEMapaAis(page, state) {
   await page.locator('#btnModalConfirmar').click();
   await page.locator('#modalEmbarque').waitFor({ state: 'hidden' });
   assert.strictEqual(await embarque.locator('figcaption').innerText(), 'Imagem ilustrativa');
+  await page.clock.setFixedTime(new Date('2026-09-05T07:22:00Z'));
   await embarque.getByRole('button', { name: 'Ver mapa AIS', exact: true }).click();
 
   const painelPosicao = page.locator('#embarquePosicaoApi');
+  const chegada = painelPosicao.locator('[data-chegada-calculada]');
+  await chegada.waitFor();
+  assert.match(await chegada.innerText(), /Previsão de chegada · Santos/);
+  assert.deepStrictEqual(await chegada.locator('.posicao-api-valor').allTextContents(), [
+    '06/09/2026, 06:53', '1 dia, 2h 31min', '496 milhas náuticas', '15,5 nós',
+  ]);
+  if (previewDirectory) {
+    await chegada.screenshot({ path: path.join(previewDirectory, 'chegada-calculada.png') });
+  }
   if (leafletDirectory) {
     const mapa = painelPosicao.locator('.leaflet-container');
     const areaEstimada = mapa.locator('path[stroke-dasharray="6 4"]');
@@ -403,8 +416,8 @@ async function testFotoEMapaAis(page, state) {
     await linhaHistorico.waitFor({ state: 'attached' });
     await posicaoConfirmada.waitFor();
     await posicaoEstimada.waitFor();
-    assert.match(await posicaoConfirmada.innerText(), /^Navio sintético\s+há [\d.]+ minutos$/);
-    assert.match(await posicaoEstimada.innerText(), /^Navio sintético\s+há [\d.]+ minutos$/);
+    assert.match(await posicaoConfirmada.innerText(), /^Navio sintético\s+há 9 dias, 17h 22min$/);
+    assert.match(await posicaoEstimada.innerText(), /^Navio sintético\s+há 5h 29min$/);
     assert.strictEqual(await linhaPercorrida.getAttribute('stroke'), '#37dec5');
     assert.strictEqual(await linhaPercorrida.getAttribute('stroke-dasharray'), null);
     assert.strictEqual(await linhaRota.getAttribute('stroke-dasharray'), '6 5');
@@ -525,6 +538,7 @@ async function testFotoEMapaAis(page, state) {
   await painelPosicao.getByRole('link', { name: 'Abrir mapa público do navio' }).waitFor();
   assert.match(await painelPosicao.innerText(), /Rota marítima estimada/);
   assert.match(await painelPosicao.innerText(), /sem confirmação/);
+  assert.strictEqual(await chegada.count(), 0, 'A projeção anterior some quando não há posição confirmada.');
   assert.strictEqual(await painelPosicao.locator('figure').count(), 0);
   assert(await fotoDetalhe.locator('img[alt="Foto do navio IMO ' + fotoNavio.imo + '"]').isVisible());
   if (leafletDirectory) {

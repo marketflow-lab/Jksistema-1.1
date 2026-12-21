@@ -132,6 +132,7 @@ const makeHelpers = new Function(
         consultarPortaisRastreamentoCarga,
         montarRastreamentoCargaPopoverHtml,
         montarPosicaoNavioApiHtml,
+        calcularChegadaMapaAis,
         mostrarMapaAis,
         mostrarProgramacaoMapaAis,
         normalizarRotaEstimadaAis,
@@ -329,6 +330,37 @@ const dadosComEstimativa = {
         raio_metros: 1234,
     },
 };
+{
+    const agora = Date.parse('2026-08-26T17:00:00Z');
+    const viagem = { porto_destino: 'Santos', etd: '26/08/2026' };
+    const dados = {
+        ...dadosComEstimativa,
+        comparacao_destino: { porto_jk: { nome: 'Santos' }, porto_ais: { nome: 'Rio de Janeiro' } },
+        trecho_destino: { referencia: 'posicao_estimada', distancia_mn: 240, percurso_anterior_mn: 12,
+            inicio_media_utc: dadosPosicaoAis.posicao.atualizada_em_utc },
+    };
+    const calcular = (campos, ajustes = {}) => helpers.calcularChegadaMapaAis({
+        ...dados, posicao_estimada: { ...dados.posicao_estimada, ...campos }, ...ajustes,
+    }, viagem, agora);
+    const media = calcular({});
+    assert.strictEqual(media.velocidade, 12, 'Usa o percurso do intervalo, sem reutilizar os nós do AIS mais antigo.');
+    assert.strictEqual(media.media, true);
+    assert.strictEqual(media.chegada, Date.parse('2026-08-27T11:00:00Z'));
+    assert.strictEqual(media.minutos, 18 * 60);
+    assert.strictEqual(calcular({ velocidade_nos: 20 }).chegada, Date.parse('2026-08-27T03:00:00Z'));
+    assert.strictEqual(calcular({ velocidade_nos: 0 }).chegada, undefined);
+    assert.strictEqual(calcular({ status_navegacao: 'Atracado' }).chegada, undefined);
+    assert.strictEqual(calcular({}, { trecho_destino: null }).chegada, undefined);
+    assert.strictEqual(calcular({}, { trecho_destino: { ...dados.trecho_destino, referencia: 'posicao' } }).chegada, undefined);
+    assert.strictEqual(calcular({}, { trecho_destino: { ...dados.trecho_destino, percurso_anterior_mn: 0.1 } }).chegada, undefined);
+    assert.strictEqual(helpers.calcularChegadaMapaAis(dados, { ...viagem, etd: '27/08/2026' }, agora).chegada, undefined);
+    assert.strictEqual(helpers.calcularChegadaMapaAis(dados, viagem, media.chegada + 1).chegada, undefined);
+    const confirmado = helpers.calcularChegadaMapaAis({
+        ...dados, posicao_estimada: null, trecho_destino: { referencia: 'posicao', distancia_mn: 172 },
+    }, {}, agora);
+    assert.strictEqual(confirmado.destino, 'Rio de Janeiro');
+    assert.strictEqual(confirmado.chegada, Date.parse('2026-08-27T00:00:00Z'));
+}
 const rotaEntrePortos = {
     origem: { nome: 'Porto de origem', latitude: -25, longitude: 170 },
     destino: { nome: 'Porto de destino', latitude: -23, longitude: -175 },

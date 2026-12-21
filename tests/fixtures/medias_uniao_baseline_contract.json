@@ -4,6 +4,7 @@
     "MediasComprasRequest": "c38c7cd93d089ba1aa3f94deb54dbb9ce82dc1240c101348e4fc1e88f0bcd7c7",
     "ListaCompraRequest": "6347605587c378e962cd1b4de353816686ce9b856f77d4fd4410d3d1be2d16cf",
     "ListaPedidoUpdateRequest": "b6360dbe78256d44c8636246986264a5d2d66bc20aa91f3b713517a57645cf6a",
+    "ListaPedidoPrecoSku": "b36aa9307e0406ad3109cffbcd31e6f4097759166b1b502675a310a4d57738f5",
     "ListaPedidoStatusRequest": "7b376f623574517734cff36b9529c8fda7d95eed2739bf823313c600d5928b26",
     "ListaPedidoAddSkuRequest": "3ba1702d8e59c01bca82a214202cf89d2bfa82c21411d0f8aef61ec30b1bf7c0",
     "ListaPedidoSkuAprovacaoRequest": "af1cb3288979fec7bf919fe8dab48e8a668ddf9d49ffe3942a4f3008eeaf05ec",
@@ -13,6 +14,12 @@
   },
   "routes_sha256": "cf1aee33b4df3491d3199eb8e2d92c55d3a4981b11f020bba2e802e6f508c7b9",
   "additive_fields": {
+    "ListaPedidoUpdateRequest": {
+      "preco_sku": {
+        "anyOf": [{"$ref": "#/$defs/ListaPedidoPrecoSku"}, {"type": "null"}],
+        "default": null
+      }
+    },
     "ListaCompraRequest": {
       "ciclo_compra_dias": {
         "anyOf": [

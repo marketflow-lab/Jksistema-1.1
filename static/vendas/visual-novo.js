@@ -102,9 +102,9 @@
                 <div class="vn-filter-field"><span>Período</span><button type="button" class="vn-filter-button" id="vnPeriod" aria-haspopup="dialog">${icon('calendar')}<span id="vnPeriodLabel">Selecionar período</span>${icon('down')}</button></div>
                 <label class="vn-filter-field"><span>Loja</span><span class="vn-select-wrap">${icon('store')}<select id="vnStore" aria-label="Loja"></select></span></label>
                 <label class="vn-filter-field"><span>Loja virtual</span><span class="vn-select-wrap">${icon('channel')}<select id="vnUnit" aria-label="Loja virtual"></select></span></label>
-                <div class="vn-sync-actions"><button type="button" id="vnSync" class="vn-btn vn-btn-primary">${icon('refresh')}Sincronizar</button><button type="button" id="vnPause" class="vn-btn vn-btn-pause" title="Pausar sincronização e atualização automática de todas as lojas">${icon('pause')}Pausar</button></div>
+                <div class="vn-sync-actions"><button type="button" id="vnSync" class="vn-btn vn-btn-primary">${icon('refresh')}Sincronizar</button><button type="button" id="vnPause" class="vn-btn vn-btn-pause" title="Pausar sincronização e atualização automática de todas as lojas">${icon('pause')}Pausar todas</button></div>
             </section>
-            <section class="vn-rangebar" aria-label="Atalhos e opções do período"><div class="vn-control-group"><span class="vn-control-label">Período rápido</span>${segmented('Período rápido', [['3m', '3 meses', 'data-vn-period'], ['6m', '6 meses', 'data-vn-period'], ['1a', '1 ano', 'data-vn-period'], ['2a', '2 anos', 'data-vn-period'], ['max', 'Tudo', 'data-vn-period']])}</div><div class="vn-sync-options"><label><input type="checkbox" id="vnForce">Re-sincronizar</label><label><input type="checkbox" id="vnAuto">Atualizar automaticamente</label></div></section>
+            <section class="vn-rangebar" aria-label="Atalhos e opções do período"><div class="vn-control-group"><span class="vn-control-label">Período rápido</span>${segmented('Período rápido', [['3m', '3 meses', 'data-vn-period'], ['6m', '6 meses', 'data-vn-period'], ['1a', '1 ano', 'data-vn-period'], ['2a', '2 anos', 'data-vn-period'], ['max', 'Tudo', 'data-vn-period']])}</div><div class="vn-sync-options"><label><input type="checkbox" id="vnForce">Re-sincronizar</label><label><input type="checkbox" id="vnAuto"><span id="vnAutoLabel"></span></label><button type="button" id="vnAutoAll" class="vn-btn" title="Ativar o download automático de vendas nas lojas restantes" hidden disabled>Ativar em todas</button></div></section>
             <div class="vn-status vendas-sync-bar" role="status" aria-live="polite"><span id="vnLoading" class="vn-loading" hidden></span><div id="vnStatus"></div><div id="vnPersistentStatus"></div><div id="vnActionStatus"></div><div id="vnReadError" role="alert"></div><button type="button" id="vnReadRetry" class="vn-btn" hidden>Tentar carregar dados novamente</button><div id="vnCompositionWarning"></div></div>
             <section class="vn-kpis" aria-label="Indicadores do período">
                 <article class="vn-kpi vn-kpi-primary"><h2>${icon('money')}Valor líquido</h2><div class="vn-kpi-value" id="vnNet">—</div><p id="vnGross">Bruto —</p></article>
@@ -161,6 +161,7 @@
                 case 'vnBack': return hide();
                 case 'vnSync': return call('sync');
                 case 'vnPause': return call('cancel');
+                case 'vnAutoAll': return document.getElementById('syncAtivarTodas')?.click();
                 case 'vnPeriod': return openPeriod();
                 case 'vnViewAll': return switchTab('products', true);
                 case 'vnClearProducts': return clearProducts();
@@ -375,6 +376,10 @@
         find('vnAuto').indeterminate = Boolean(automatico?.indeterminate);
         find('vnAuto').disabled = !automatico || automatico.disabled;
         find('vnAuto').title = automatico?.title || '';
+        text('vnAutoLabel', document.getElementById('syncAutomaticoRotulo')?.textContent || 'Atualizar automaticamente');
+        const ativarTodas = document.getElementById('syncAtivarTodas');
+        find('vnAutoAll').hidden = !ativarTodas || ativarTodas.hidden;
+        find('vnAutoAll').disabled = !ativarTodas || ativarTodas.disabled;
         find('vnLoading').hidden = !(snapshot.loading || snapshot.updating || snapshot.graphUpdating);
         text('vnReadError', snapshot.loadError || '');
         find('vnReadRetry').hidden = !snapshot.loadError;

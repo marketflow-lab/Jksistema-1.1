@@ -164,6 +164,7 @@
             .estoque-page .container * { transition:none; }
         }
     </style>
+    <link rel="stylesheet" href="/estoque-cbs.css?v=2">
     <script src="/auth.js?v=20260828-cadastro-fotos-lojas-v1"></script>
     <script src="/ncm-sync.js"></script>
     <script src="/global-status.js"></script>
@@ -187,9 +188,10 @@
     <div class="tabs" role="tablist" aria-label="Visões de estoque">
         <button id="tabAtual" class="tab-btn active" type="button" role="tab" tabindex="0" aria-selected="true" aria-controls="abaAtual">Estoque atual</button>
         <button id="tabHistorico" class="tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="abaHistorico">Histórico de estoque</button>
+        <button id="tabCbs" class="tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="abaCbs">Crédito CBS — Estoque 2026</button>
     </div>
 
-    <div class="store-scope"><div class="loja-group" id="lojaBotoes" aria-label="Selecionar loja"></div></div>
+    <div class="store-scope" id="estoqueLojasEscopo"><div class="loja-group" id="lojaBotoes" aria-label="Selecionar loja"></div></div>
     <div id="status" class="status-bar" role="status" aria-live="polite"></div>
 
     <section id="abaAtual" class="aba-conteudo" role="tabpanel" aria-labelledby="tabAtual">
@@ -242,8 +244,154 @@
         <div class="summary" id="historicoResumo"></div>
         <div class="inventory-panel"><div class="table-wrapper" tabindex="0" role="region" aria-label="Histórico de estoque, com rolagem horizontal"><table class="history-table" aria-label="Histórico de estoque"><thead id="historicoTHead"></thead><tbody id="historicoTBody"></tbody></table></div></div>
     </section>
+
+    <section id="abaCbs" class="aba-conteudo hidden cbs-page" role="tabpanel" aria-labelledby="tabCbs">
+        <form id="cbsParametros" class="cbs-panel">
+            <div class="cbs-entrada">
+                <label>Empresa <select id="cbsEmpresa" required disabled></select></label>
+                <div class="cbs-actions">
+                    <button id="cbsIniciar" class="back-btn sync-btn" type="submit" disabled>Iniciar consulta</button>
+                    <button id="cbsAtualizar" class="back-btn" type="button">Atualizar dados</button>
+                </div>
+            </div>
+            <p class="history-help"><span id="cbsModoAjuda"></span> <span id="cbsPeriodoAjuda"></span></p>
+            <p id="cbsFiscalInfo" class="history-help cbs-fiscal-hint" hidden><span id="cbsFiscalAjuda"></span> <button id="cbsRevisarFiscal" type="button" class="cbs-text-button">Revisar dados fiscais</button></p>
+            <details id="cbsOpcoes" class="cbs-config">
+                <summary>Opções da consulta</summary>
+                <div class="cbs-control-grid">
+                    <label>Modalidade
+                        <select id="cbsModo">
+                            <option value="atual">Simulação do estoque atual</option>
+                            <option value="inventario_2026" disabled>Apuração preliminar do inventário de 31/12/2026</option>
+                            <option value="definitivo" disabled>Apuração fiscal definitiva</option>
+                        </select>
+                    </label>
+                    <label>Compras a partir de <input id="cbsInicio" type="date" min="2002-01-01" required></label>
+                    <label>Compras até <input id="cbsFim" type="date" required></label>
+                </div>
+                <p id="cbsDisponibilidade" class="history-help"></p>
+                <p class="history-help">O período filtra a emissão das notas no Bling. A data da operação identifica a compra mais recente.</p>
+                <div id="cbsDocumentos" class="cbs-control-grid" hidden>
+                    <label>Inventário de 31/12/2026 (JSON) <input id="cbsInventario" type="file" accept=".json,application/json" aria-describedby="cbsInventarioAjuda"></label>
+                </div>
+                <p id="cbsInventarioAjuda" class="history-help" hidden>Informe o CNPJ, a fonte e os itens do inventário de 31/12/2026. <button id="cbsModelo" class="page-btn" type="button">Baixar modelo JSON</button></p>
+                <details id="cbsDadosFiscais" class="cbs-config">
+                    <summary>Dados fiscais e tributos recuperáveis</summary>
+                    <div class="cbs-control-grid">
+                        <label>Regime da empresa
+                            <select id="cbsRegime">
+                                <option value="desconhecido">Não informado</option>
+                                <option value="lucro_presumido">Lucro Presumido</option>
+                                <option value="lucro_real">Lucro Real</option>
+                                <option value="simples">Simples Nacional tradicional</option>
+                                <option value="simples_hibrido">Simples Nacional com IBS e CBS no regime regular</option>
+                            </select>
+                        </label>
+                        <label>Regime de PIS e Cofins em 2026
+                            <select id="cbsPisCofins">
+                                <option value="desconhecido">Não informado</option>
+                                <option value="cumulativo">Cumulativo</option>
+                                <option value="nao_cumulativo">Não cumulativo</option>
+                                <option value="simples">Simples Nacional</option>
+                            </select>
+                        </label>
+                        <label>CBS no regime regular em 2027
+                            <select id="cbsRegular">
+                                <option value="">Não informado</option>
+                                <option value="true">Sim</option>
+                                <option value="false">Não</option>
+                            </select>
+                        </label>
+                    </div>
+                    <label class="cbs-check-label"><input id="cbsRecuperaveisConfirmados" type="checkbox"> Informar tributos recuperáveis para esta empresa</label>
+                    <fieldset id="cbsRecuperaveis" class="cbs-checks" disabled>
+                        <legend>Tributos recuperáveis na aquisição</legend>
+                        <label><input type="checkbox" value="ICMS"> ICMS</label>
+                        <label><input type="checkbox" value="ICMS_ST"> ICMS-ST</label>
+                        <label><input type="checkbox" value="IPI"> IPI</label>
+                        <label><input type="checkbox" value="PIS"> PIS</label>
+                        <label><input type="checkbox" value="COFINS"> Cofins</label>
+                        <label><input type="checkbox" value="II"> II</label>
+                        <label><input type="checkbox" value="FCP"> FCP</label>
+                        <label><input type="checkbox" value="FCP_ST"> FCP-ST</label>
+                    </fieldset>
+                </details>
+                <details class="cbs-config">
+                    <summary>Ajustes por aquisição</summary>
+                    <label class="cbs-adjustment">Ajustes por aquisição (JSON) <input id="cbsAjustes" type="file" accept=".json,application/json" aria-describedby="cbsAjustesAjuda"></label>
+                    <p id="cbsAjustesAjuda" class="history-help">Use a chave da NF-e e o número do item para indicar o SKU interno, a conversão de quantidade ou os tributos específicos da compra. <button id="cbsModeloAjustes" class="page-btn" type="button">Baixar modelo de ajustes</button></p>
+                </details>
+                <p class="history-help cbs-sources">Referências <a href="https://www.planalto.gov.br/ccivil_03/leis/lcp/lcp214compilado.htm#art381" target="_blank" rel="noopener noreferrer">LC 214/2025, arts. 381 a 383</a> e <a href="https://www.planalto.gov.br/ccivil_03/_ato2023-2026/2026/decreto/d12955.htm#art605" target="_blank" rel="noopener noreferrer">Decreto 12.955/2026, arts. 605 a 613</a>.</p>
+            </details>
+        </form>
+        <details id="cbsConexoes" class="cbs-panel cbs-config" hidden>
+            <summary id="cbsConexoesTitulo">Conexões do Bling</summary>
+            <ul id="cbsConexoesItens" class="cbs-issues"></ul>
+        </details>
+        <div id="cbsStatus" class="status-bar" role="status" aria-live="polite"></div>
+        <section id="cbsResultados" class="cbs-results" aria-label="Resultados da empresa" hidden>
+            <div class="cbs-panel">
+                <div class="cbs-job">
+                    <label>Consulta <select id="cbsConsulta"></select></label>
+                    <div class="cbs-actions">
+                        <button id="cbsInterromper" class="back-btn" type="button" hidden>Interromper</button>
+                        <button id="cbsRetomar" class="back-btn" type="button" hidden>Retomar</button>
+                        <button id="cbsExportar" class="back-btn" type="button" disabled>Exportar CSV</button>
+                    </div>
+                </div>
+                <div id="cbsProgresso" class="cbs-progress">
+                    <progress id="cbsBarra" max="100" aria-label="Progresso da consulta"></progress>
+                    <span id="cbsProgressoTexto"></span>
+                </div>
+                <p id="cbsResultadoAjuda" class="history-help"></p>
+                <p id="cbsCreditoAjuda" class="history-help cbs-fiscal-hint" hidden></p>
+                <p id="cbsFonteFull" class="history-help" hidden></p>
+                <ul id="cbsPendencias" class="cbs-issues" aria-label="Pendências da consulta" hidden></ul>
+            </div>
+            <div id="cbsIndicadores" class="summary cbs-metrics" aria-label="Indicadores da empresa"></div>
+            <div id="cbsRelatorio" class="inventory-panel" hidden>
+                <div class="inventory-panel-header"><h2>Relatório por SKU</h2></div>
+                <div class="cbs-control-grid cbs-filters" aria-label="Filtros do relatório">
+                    <label>SKU <input id="cbsFiltroSku" type="search" autocomplete="off"></label>
+                    <label>NCM <input id="cbsFiltroNcm" type="search" inputmode="numeric" autocomplete="off"></label>
+                    <label>Classificação monofásica <select id="cbsFiltroMono"><option value="">Todas</option></select></label>
+                    <label>Situação fiscal <select id="cbsFiltroFiscal"><option value="">Todas</option></select></label>
+                    <label>Situação documental <select id="cbsFiltroDocumento"><option value="">Todas</option></select></label>
+                </div>
+                <div id="cbsTabelaRolagem" class="table-wrapper" tabindex="0" role="region" aria-label="Relatório por SKU, com rolagem horizontal">
+                    <table class="cbs-table">
+                        <thead><tr>
+                            <th scope="col">SKU</th><th scope="col">Descrição</th><th scope="col">NCM</th><th scope="col">Classificação</th>
+                            <th scope="col">Próprio</th><th scope="col">Full</th><th scope="col">Total</th><th scope="col">Última NF-e</th>
+                            <th scope="col">Custo unitário</th><th scope="col">Estoque estimado</th><th scope="col">Crédito potencial</th>
+                            <th scope="col">Situação fiscal</th><th scope="col">Documento</th><th scope="col">Conferência</th>
+                        </tr></thead>
+                        <tbody id="cbsLinhas"></tbody>
+                    </table>
+                </div>
+                <p id="cbsSemLinhas" class="cbs-empty" hidden></p>
+                <div id="cbsPaginacao" class="paginacao cbs-pagination" hidden>
+                    <button id="cbsAnterior" class="page-btn" type="button">Anterior</button>
+                    <span id="cbsPaginaInfo" class="page-info" role="status"></span>
+                    <button id="cbsProxima" class="page-btn" type="button">Próxima</button>
+                </div>
+            </div>
+        </section>
+        <dialog id="cbsDetalhe" class="cbs-detail" aria-labelledby="cbsDetalheTitulo">
+            <div class="cbs-detail-heading">
+                <h2 id="cbsDetalheTitulo"></h2>
+                <form method="dialog"><button class="back-btn" type="submit">Fechar</button></form>
+            </div>
+            <dl id="cbsDetalheCampos"></dl>
+            <section id="cbsMemoria" class="cbs-memory" aria-labelledby="cbsMemoriaTitulo" hidden>
+                <h3 id="cbsMemoriaTitulo">Memória de cálculo</h3>
+                <dl id="cbsMemoriaCampos"></dl>
+            </section>
+        </dialog>
+    </section>
 </div>
 
+<script src="/estoque-cbs.js?v=3"></script>
 <script>
     const tHead = document.getElementById('tHead');
     const tBody = document.getElementById('tBody');
@@ -261,6 +409,14 @@
     const tabHistorico = document.getElementById('tabHistorico');
     const abaAtual = document.getElementById('abaAtual');
     const abaHistorico = document.getElementById('abaHistorico');
+    const abaCbs = document.getElementById('abaCbs');
+    const tabCbs = document.getElementById('tabCbs');
+    const estoqueLojasEscopo = document.getElementById('estoqueLojasEscopo');
+    const estoqueAbas = [
+        { nome: 'atual', tab: tabAtual, painel: abaAtual },
+        { nome: 'historico', tab: tabHistorico, painel: abaHistorico },
+        { nome: 'cbs', tab: tabCbs, painel: abaCbs },
+    ];
     const histDataInicio = document.getElementById('histDataInicio');
     const histDataFim = document.getElementById('histDataFim');
     const histIntervalo = document.getElementById('histIntervalo');
@@ -661,25 +817,30 @@
     function navegarTabsPorTeclado(event) {
         const teclas = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
         if (!teclas.includes(event.key)) return;
-        const tabs = [tabAtual, tabHistorico];
-        const indiceAtual = Math.max(0, tabs.indexOf(event.currentTarget));
-        const indiceDestino = indiceTabDestinoPorTecla(event.key, indiceAtual, tabs.length);
+        const indiceAtual = estoqueAbas.findIndex(aba => aba.tab === event.currentTarget);
+        const destino = estoqueAbas[indiceTabDestinoPorTecla(event.key, indiceAtual, estoqueAbas.length)];
         event.preventDefault();
-        tabs[indiceDestino].focus();
-        mudarAba(tabs[indiceDestino] === tabHistorico ? 'historico' : 'atual');
+        destino.tab.focus();
+        mudarAba(destino.nome);
     }
 
     function mudarAba(nome) {
-        abaAtiva = nome === 'historico' ? 'historico' : 'atual';
+        const anterior = abaAtiva;
+        abaAtiva = nome;
         const historicoAtivo = abaAtiva === 'historico';
-        tabAtual.classList.toggle('active', !historicoAtivo);
-        tabHistorico.classList.toggle('active', historicoAtivo);
-        tabAtual.setAttribute('aria-selected', String(!historicoAtivo));
-        tabHistorico.setAttribute('aria-selected', String(historicoAtivo));
-        tabAtual.tabIndex = historicoAtivo ? -1 : 0;
-        tabHistorico.tabIndex = historicoAtivo ? 0 : -1;
-        abaAtual.classList.toggle('hidden', historicoAtivo);
-        abaHistorico.classList.toggle('hidden', !historicoAtivo);
+        const cbsAtivo = abaAtiva === 'cbs';
+        for (const aba of estoqueAbas) {
+            const ativa = aba.nome === abaAtiva;
+            aba.tab.classList.toggle('active', ativa);
+            aba.tab.setAttribute('aria-selected', String(ativa));
+            aba.tab.tabIndex = ativa ? 0 : -1;
+            aba.painel.classList.toggle('hidden', !ativa);
+        }
+        estoqueLojasEscopo.hidden = cbsAtivo;
+        statusEl.hidden = cbsAtivo;
+        if (anterior !== abaAtiva && (cbsAtivo || anterior === 'cbs')) {
+            abaCbs.dispatchEvent(new CustomEvent('estoque:cbs-ativar', { detail: cbsAtivo }));
+        }
         if (!historicoAtivo) invalidarConsultaHistorico();
         if (historicoAtivo) {
             if (!lojaSelecionada || lojaSelecionada === '__todas') {
@@ -1833,6 +1994,8 @@
     tabHistorico.addEventListener('click', () => mudarAba('historico'));
     tabAtual.addEventListener('keydown', navegarTabsPorTeclado);
     tabHistorico.addEventListener('keydown', navegarTabsPorTeclado);
+    tabCbs.addEventListener('click', () => mudarAba('cbs'));
+    tabCbs.addEventListener('keydown', navegarTabsPorTeclado);
     btnHistoricoCarregar.addEventListener('click', () => carregarHistorico(true));
     btnHistoricoSync.addEventListener('click', () => sincronizarHistorico());
     histDataInicio.addEventListener('change', marcarFiltrosHistoricoAlterados);

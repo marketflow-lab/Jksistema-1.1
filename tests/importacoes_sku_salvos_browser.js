@@ -214,6 +214,9 @@ async function environment(browser, options = {}) {
             const match = pathname.match(/^\/api\/medias-compras\/listas-pedidos\/([AB])$/);
             if (match) {
                 const id = match[1];
+                if (options.editarPreco && route.request().method() === 'PUT') {
+                    return json(route, await options.editarPreco(id, route.request().postDataJSON()));
+                }
                 const kind = url.searchParams.get('somente_salvos') === 'true' ? 'saved'
                     : url.searchParams.get('cache_mode') === 'stale' ? 'background' : 'blocking';
                 const call = { id, kind, method: route.request().method() };
@@ -576,6 +579,107 @@ async function run(browser, name, options, check) {
                 await env.page.evaluate(() => ultimoValorUnitarioProduto));
             assert.strictEqual(await env.page.locator('#lblMlb1').textContent(), 'MLB9876543210');
             assert.notStrictEqual(await env.page.locator('#vMargemMlb1').textContent(), 'Margem: 99,00%');
+        });
+
+        const calculoAntigo = gate(), gravacao = gate(), recalculo = gate();
+        let gravacoes = 0;
+        await run(browser, 'valor em dólar salva enquanto o custo anterior está pendente e recalcula após o recibo', {
+            compact: async ({ id, saved }) => {
+                const dados = detalheCompacto(id, saved);
+                const valor = gravacoes ? 3 : 1.5;
+                Object.assign(dados.item, { Quantidade: 50, 'Valor unidade': valor, 'Valor total': valor * 50 });
+                dados.rateio.total_usd = valor * 50;
+                if (!saved) await (gravacoes ? recalculo : calculoAntigo).promise;
+                return dados;
+            },
+            editarPreco: async (id, { preco_sku }) => {
+                ++gravacoes;
+                await gravacao.promise;
+                return { success: true, preco_sku: { ...preco_sku, total_usd: 150 } };
+            },
+        }, async env => {
+            const { page, state } = env;
+            state.pending.push(calculoAntigo, gravacao, recalculo);
+            await open(env);
+            await visibleSaved(env, '50');
+            const consultas = () => state.calls.filter(call => call.kind === 'compact').length;
+            await page.locator('#vDolar').click();
+            const editor = page.locator('.kv.preco-usd input');
+            await editor.fill('3');
+            await editor.press('Enter');
+            await waitUntil(() => gravacoes === 1);
+            assert.strictEqual(await editor.count(), 0);
+            assert.strictEqual(await page.locator('#vDolar').textContent(), '$3.00');
+            assert.strictEqual(await page.locator('#vValorTotalDolar').textContent(), '$75.00');
+            assert.strictEqual(consultas(), 1);
+            gravacao.resolve();
+            await waitUntil(() => consultas() === 2);
+            calculoAntigo.resolve();
+            assert.strictEqual(await page.locator('#vValorTotalDolar').textContent(), '$150.00');
+            assert.match(await page.locator('#cacheSkuStatus').textContent(), /Preço salvo/);
+            recalculo.resolve();
+            await page.waitForFunction(() => contextoDetalheSku?.compactoConfirmado);
+            assert.strictEqual(await page.locator('#vDolar').textContent(), '$3.00');
+            assert.strictEqual(gravacoes, 1);
+        });
+
+        let precoAtual = 1.15;
+        const precosEnviados = [];
+        await run(browser, 'valor em dólar edita apenas o preço do SKU e atualiza totais e custo', {
+            compact: ({ id, saved }) => {
+                const dados = detalheCompacto(id, saved);
+                Object.assign(dados.item, { Quantidade: 30, 'Valor unidade': precoAtual, 'Valor total': precoAtual * 30 });
+                dados.rateio = { total_usd: precoAtual * 30, total_m3: 3, m3_completo: true, valor_por_m3: precoAtual * 10 };
+                dados.revisao = 'preco-' + precoAtual;
+                return dados;
+            },
+            editarPreco: (id, payload) => {
+                assert.strictEqual(id, 'A');
+                assert.deepStrictEqual(Object.keys(payload), ['preco_sku']);
+                const preco = payload.preco_sku;
+                assert.deepStrictEqual(preco, { sku: '001', store_id: 'store-A', valor_anterior_usd: precoAtual,
+                    valor_unitario_usd: preco.valor_unitario_usd });
+                precosEnviados.push(preco.valor_unitario_usd);
+                if (preco.valor_unitario_usd === 9) return { status: 409, body: { detail: 'O preço mudou.' } };
+                precoAtual = preco.valor_unitario_usd;
+                return { success: true, preco_sku: { ...preco, total_usd: precoAtual * 30 } };
+            },
+        }, async env => {
+            const { page } = env;
+            await open(env);
+            await page.waitForFunction(() => contextoDetalheSku?.compactoConfirmado);
+            const custo = await page.locator('#vValorUnitarioProduto').textContent();
+            const card = page.locator('[data-card-id="kv_valor_dolar"]');
+            const input = card.locator('input');
+            await card.click();
+            assert.strictEqual(await input.inputValue(), '1.15');
+            await input.fill('8.10');
+            await input.press('Escape');
+            await card.press('Enter');
+            await input.fill('-3');
+            await input.press('Enter');
+            assert.deepStrictEqual(precosEnviados, []);
+            await input.fill('2,45');
+            if (process.env.JK_SKU_PRICE_SCREENSHOT) {
+                await page.locator('.kv-grid').first().screenshot({ path: process.env.JK_SKU_PRICE_SCREENSHOT });
+            }
+            await input.press('Enter');
+            await page.waitForFunction(() => contextoDetalheSku?.compactoConfirmado
+                && contextoDetalheSku.dadosCompactos.item['Valor unidade'] === 2.45);
+            assert.strictEqual(await page.locator('#vValorTotalDolar').textContent(), '$73.50');
+            assert.match(await page.locator('#vValorTotalBrl').textContent(), /367,50/);
+            assert.notStrictEqual(await page.locator('#vValorUnitarioProduto').textContent(), custo);
+            await page.locator('#vDolar').click();
+            await input.fill('1.75');
+            await page.locator('#vQtd').click();
+            await page.waitForFunction(() => contextoDetalheSku?.compactoConfirmado
+                && contextoDetalheSku.dadosCompactos.item['Valor unidade'] === 1.75);
+            await card.click();
+            await input.fill('9');
+            await input.press('Enter');
+            await page.getByText('O preço mudou.', { exact: true }).waitFor();
+            assert.strictEqual(await page.locator('#vDolar').textContent(), '$1.75');
+            assert.deepStrictEqual(precosEnviados, [2.45, 1.75, 9]);
         });
 
         await run(browser, 'alterar proporção invalida a margem antiga e usa o novo custo simulado', opcoesFinanceiras({

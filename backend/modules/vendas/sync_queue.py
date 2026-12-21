@@ -1058,10 +1058,15 @@ class SyncQueue:
                         for row in pending
                     ):
                         continue
-                    begin = today
-                else:
-                    covered = self._confirmed_days(conn, plan["store_id"], str(start), today_iso, now)
-                    begin = start
+                    # Older jobs own their dates, but not the days between their
+                    # end and today. Recover that gap even while history runs.
+                    for row in pending:
+                        if row["data_inicio"] <= today_iso:
+                            end = _date(row["data_fim"])
+                            start = max(start, today if end >= today else end + dt.timedelta(days=1))
+                begin = start
+                if begin < today:
+                    covered = self._confirmed_days(conn, plan["store_id"], str(begin), today_iso, now)
                     while begin < today and str(begin) in covered:
                         begin += dt.timedelta(days=1)
                 scheduled.append(self._enqueue(conn, plan["store_id"], plan["loja"],

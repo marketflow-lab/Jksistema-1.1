@@ -1,4 +1,4 @@
-"""Regression coverage for OEM selection through the suggestion XLSX pipeline."""
+"""Regression coverage for store-scoped preferences and the suggestion XLSX pipeline."""
 
 import copy
 import csv
@@ -136,30 +136,89 @@ def _gerar(client="cliente-a", store="store-a"):
     return response, workbook.active
 
 
-def test_sugestao_exclui_skus_ocultos_e_reexibe_sem_esperar_persistencia(ambiente):
-    ambiente["configure"]("cliente-a", {})
-    common._salvar_preferencias_skus_ocultos_medias("cliente-a", "operador", ["002", "003"])
+PREFERENCIAS = "/api/medias-compras/preferencias-skus-ocultos"
+
+
+@pytest.fixture
+def cliente(ambiente):
+    ambiente.update(username="operador", client_id="cliente-a")
 
     def tenant_autenticado(request: Request):
-        request.state.username = "operador"
-        return "cliente-a"
+        request.state.username = ambiente["username"]
+        return ambiente["client_id"]
 
     app = FastAPI()
     app.include_router(create_medias_compras_router())
     app.dependency_overrides[common.get_tenant_id] = tenant_autenticado
+    with TestClient(app) as client:
+        yield client
+
+
+def test_ocultar_e_reexibir_por_loja_preserva_arquivo_antigo(ambiente, cliente):
+    legado = ambiente["root"] / "cliente-a" / "medias_compras_skus_ocultos_operador.json"
+    original = b'{"skus_ocultos":["001"]}'
+    legado.write_bytes(original)
+    loja_a = {"store_id": "store-a"}
+    loja_b = {"store_id": "store-b"}
+    assert cliente.get(PREFERENCIAS, params=loja_a).json()["skus_ocultos"] == []
+    resposta = cliente.put(PREFERENCIAS, params={"loja": "cliente-a store-a"},
+                           json={"skus_ocultos": [" 002 ", "002", "sku-a"]})
+    assert resposta.status_code == 200, resposta.text
+    assert resposta.json()["store_id"] == "store-a"
+    assert resposta.json()["skus_ocultos"] == ["002", "SKU-A"]
+    assert cliente.get(PREFERENCIAS, params=loja_b).json()["skus_ocultos"] == []
+    assert cliente.put(PREFERENCIAS, params=loja_b, json={"skus_ocultos": ["002"]}).is_success
+
+    ambiente["stores"]["cliente-a"][0]["nome"] = "Loja renomeada"
+    assert cliente.get(PREFERENCIAS, params=loja_a).json() == resposta.json()
+    assert cliente.put(PREFERENCIAS, params=loja_a, json={"skus_ocultos": []}).is_success
+    assert cliente.get(PREFERENCIAS, params=loja_a).json()["skus_ocultos"] == []
+    assert cliente.get(PREFERENCIAS, params=loja_b).json()["skus_ocultos"] == ["002"]
+    geral = cliente.get(PREFERENCIAS).json()
+    assert geral["store_id"] == "" and geral["skus_ocultos"] == []
+    assert cliente.put(PREFERENCIAS, json={"skus_ocultos": ["001"]}).status_code == 400
+    assert legado.read_bytes() == original
+
+
+def test_preferencias_exigem_loja_valida_e_isolam_identidade_autenticada(ambiente, cliente):
+    loja = {"store_id": "store-a"}
+    payload = {"skus_ocultos": ["001"]}
+    ambiente["username"] = "op+1"
+    assert cliente.put(PREFERENCIAS, params=loja, json=payload).is_success
+    ambiente["username"] = "op_1"  # Ambos os usuários tinham o mesmo nome de arquivo legado.
+    assert cliente.get(PREFERENCIAS, params={**loja, "username": "op+1"}).json()["skus_ocultos"] == []
+    ambiente.update(username="op+1", client_id="cliente-b")
+    assert cliente.get(PREFERENCIAS, params={**loja, "client_id": "cliente-a"}).json()["skus_ocultos"] == []
+    ambiente["client_id"] = "cliente-a"
+    for item in ambiente["stores"]["cliente-a"]:
+        item["nome"] = "Duplicada"
+    for invalida in ({"loja": "Duplicada"}, {"store_id": "inexistente"}):
+        assert cliente.get(PREFERENCIAS, params=invalida).status_code == 409
+        assert cliente.put(PREFERENCIAS, params=invalida, json=payload).status_code == 409
+    assert cliente.get(PREFERENCIAS, params=loja).json()["skus_ocultos"] == ["001"]
+    ambiente["username"] = ""
+    assert cliente.get(PREFERENCIAS, params=loja).status_code == 401
+    assert cliente.put(PREFERENCIAS, params=loja, json=payload).status_code == 401
+
+
+def test_sugestao_exclui_skus_ocultos_e_reexibe_sem_esperar_persistencia(ambiente, cliente):
+    ambiente["configure"]("cliente-a", {})
+    assert cliente.put(PREFERENCIAS, params={"store_id": "store-a"},
+                       json={"skus_ocultos": ["002", "003"]}).is_success
     rota = "/api/medias-compras/gerar-lista-sugestao"
     escopo = {"meses": 6, "loja": "cliente-a store-a", "store_id": "store-a"}
     quantidades = {"001": 7, "002": 9, "003": 3}
-    with TestClient(app) as client:
-        respostas = [
-            client.get(rota, params={**escopo, "quantidades_sugeridas": json.dumps(quantidades)}),
-            client.post(rota, json={**escopo, "hidden_skus": [" 002 ", "003"],
-                                   "quantidades_sugeridas": quantidades}),
-            client.post(rota, json={**escopo, "hidden_skus": [],
-                                   "quantidades_sugeridas": quantidades}),
-        ]
+    respostas = [
+        cliente.get(rota, params={**escopo, "quantidades_sugeridas": json.dumps(quantidades)}),
+        cliente.get(rota, params={"meses": 6, "store_id": "store-b", "quantidades_sugeridas": json.dumps(quantidades)}),
+        cliente.post(rota, json={**escopo, "hidden_skus": [" 002 ", "003"],
+                                 "quantidades_sugeridas": quantidades}),
+        cliente.post(rota, json={**escopo, "hidden_skus": [],
+                                 "quantidades_sugeridas": quantidades}),
+    ]
 
-    esperados = [[("001", 7)], [("001", 7)], [("001", 7), ("002", 9), ("003", 3)]]
+    todos = [("001", 7), ("002", 9), ("003", 3)]
+    esperados = [[("001", 7)], todos, [("001", 7)], todos]
     for resposta, esperado in zip(respostas, esperados, strict=True):
         assert resposta.status_code == 200, resposta.text
         dados = resposta.json()

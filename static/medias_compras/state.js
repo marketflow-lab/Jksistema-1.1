@@ -32,7 +32,13 @@
         const userScopeKey = temEscopoPersistenciaLarguras
             ? hashEscopoPreferencias('jk-medias-widths-v3\u0000' + clientIdAutenticado + '\u0000' + usernameNormalizado)
             : '';
-        const hidden = parseJsonLocalStorage('medias_compras_skus_ocultos_' + tenantKey, []);
+        function chaveSkusOcultos(storeId) {
+            const usuario = parseJsonLocalStorage('user_data', null);
+            const cliente = String(usuario?.client_id || '').trim();
+            const nome = String(usuario?.username || '').trim().toLowerCase();
+            if (!cliente || !nome || !storeId) return '';
+            return 'medias_compras_skus_ocultos_v2_' + hashEscopoPreferencias(JSON.stringify([cliente, nome, storeId]));
+        }
         const chaveLargurasColunas = userScopeKey
             ? 'medias_compras_larguras_colunas_v3_' + userScopeKey
             : '';
@@ -89,7 +95,6 @@
             tenantKey,
             userScopeKey,
             temEscopoPersistenciaLarguras,
-            LS_HIDDEN_SKUS_KEY: 'medias_compras_skus_ocultos_' + tenantKey,
             LS_PEDIDOS_COL_WIDTHS_KEY: 'medias_pedidos_larguras_colunas_' + tenantKey,
             CHAVES_COLUNAS_PEDIDOS: ['sku', 'foto', 'titulo', 'oem', 'cor_lado', 'link', 'quantidade', 'valor_unidade', 'valor_total', 'cbm', 'peso', 'embalagem', 'acoes'],
             LARGURAS_PADRAO_COLUNAS_PEDIDOS: {
@@ -109,7 +114,7 @@
             lojaSelecionada: '__todas',
             storeIdSelecionado: '',
             lojasDisponiveis: [],
-            skusOcultosSet: new Set((Array.isArray(hidden) ? hidden : []).map((sku) => String(sku || '').trim().toUpperCase()).filter(Boolean)),
+            skusOcultosSet: new Set(),
             itensVisaoAtual: [],
             comprasSugeridasEditadas: new Map(),
             colunasMesesAtuais: [],
@@ -127,7 +132,7 @@
         });
 
         const exposedNames = [
-            'LS_COL_WIDTHS_KEY', 'LS_COL_WIDTHS_LEGACY_KEY', 'PERFIL_LARGURAS_COLUNAS_SCHEMA', 'tenantKey', 'userScopeKey', 'temEscopoPersistenciaLarguras', 'LS_HIDDEN_SKUS_KEY', 'LS_PEDIDOS_COL_WIDTHS_KEY',
+            'LS_COL_WIDTHS_KEY', 'LS_COL_WIDTHS_LEGACY_KEY', 'PERFIL_LARGURAS_COLUNAS_SCHEMA', 'tenantKey', 'userScopeKey', 'temEscopoPersistenciaLarguras', 'LS_PEDIDOS_COL_WIDTHS_KEY',
             'CHAVES_COLUNAS_PEDIDOS', 'LARGURAS_PADRAO_COLUNAS_PEDIDOS', 'LARGURAS_MINIMAS_COLUNAS',
             'LARGURAS_PADRAO_COLUNAS', 'LARGURAS_MAXIMAS_COLUNAS', 'STATUS_LISTA_OPCOES',
             'largurasColunas', 'largurasColunasPedidos', 'chavesColunasAtuais', 'colElementsAtuais',
@@ -139,11 +144,11 @@
             'carregandoSkusPesquisaListas',
         ];
         const readonlyNames = [
-            'LS_COL_WIDTHS_KEY', 'LS_COL_WIDTHS_LEGACY_KEY', 'PERFIL_LARGURAS_COLUNAS_SCHEMA', 'tenantKey', 'userScopeKey', 'temEscopoPersistenciaLarguras', 'LS_HIDDEN_SKUS_KEY', 'LS_PEDIDOS_COL_WIDTHS_KEY',
+            'LS_COL_WIDTHS_KEY', 'LS_COL_WIDTHS_LEGACY_KEY', 'PERFIL_LARGURAS_COLUNAS_SCHEMA', 'tenantKey', 'userScopeKey', 'temEscopoPersistenciaLarguras', 'LS_PEDIDOS_COL_WIDTHS_KEY',
             'CHAVES_COLUNAS_PEDIDOS', 'LARGURAS_PADRAO_COLUNAS_PEDIDOS', 'LARGURAS_MINIMAS_COLUNAS',
             'LARGURAS_PADRAO_COLUNAS', 'LARGURAS_MAXIMAS_COLUNAS', 'STATUS_LISTA_OPCOES',
         ];
         app.exposeState(exposedNames, readonlyNames);
-        return { state };
+        return { state, chaveSkusOcultos };
     });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

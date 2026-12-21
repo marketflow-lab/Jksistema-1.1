@@ -435,13 +435,15 @@ def _consulta_mapa_com_posicao_wingo(monkeypatch, ajustes):
 
 
 def test_mapa_usa_estimativa_recente_sem_mudar_ponto_e_trilha_confirmados(monkeypatch):
-    mapa = _consulta_mapa_com_posicao_wingo(monkeypatch, {})
+    mapa = _consulta_mapa_com_posicao_wingo(monkeypatch, {"sog": 15.5})
 
     assert mapa["provider"]["id"] == "shiptrail"
     assert mapa["posicao"]["atualizada_em_utc"] == "2026-11-23T04:35:00+00:00"
     assert [ponto["atualizada_em_utc"] for ponto in mapa["trajeto"]] == ["2026-11-23T04:35:00+00:00"]
     estimada = mapa["posicao_estimada"]
     assert estimada["provider"]["id"] == "wingo"
+    assert estimada["velocidade_nos"] == 15.5
+    assert "velocidade_nos" not in mapa["posicao"]
     assert estimada["atualizada_em_utc"] == "2026-12-03T08:54:35.289000+00:00"
     assert (estimada["latitude"], estimada["longitude"], estimada["raio_metros"]) == (-18.27064, 59.03188, 700)
 
@@ -471,6 +473,14 @@ def test_mapa_descarta_estimativa_invalida_ou_anterior_ao_confirmado(monkeypatch
     assert "posicao_estimada" not in mapa
     assert mapa["provider"]["id"] == "shiptrail"
     assert len(mapa["trajeto"]) == 1
+
+
+def test_mapa_distingue_velocidade_zero_de_sinal_sem_velocidade(monkeypatch):
+    parada = _consulta_mapa_com_posicao_wingo(monkeypatch, {"sog": 0, "navStatus": 5})
+    assert parada["posicao_estimada"]["velocidade_nos"] == 0
+    assert parada["posicao_estimada"]["status_navegacao"] == "Atracado"
+    sem_velocidade = _consulta_mapa_com_posicao_wingo(monkeypatch, {"sog": 102.3})
+    assert "velocidade_nos" not in sem_velocidade["posicao_estimada"]
 
 
 def test_endpoint_mapa_aciona_selecao_ao_receber_identificadores(monkeypatch):

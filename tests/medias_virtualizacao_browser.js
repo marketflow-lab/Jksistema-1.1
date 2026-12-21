@@ -89,7 +89,7 @@ async function fixture(browser, count, { adiarFotos = false, respeitarCancelamen
     if (url.pathname.endsWith('/listas-pedidos')) return json({ listas: [] });
     if (url.pathname.endsWith('/preferencias-skus-ocultos')) {
       if (route.request().method() === 'PUT') savedHidden.push(route.request().postDataJSON());
-      return json({ skus_ocultos: [] });
+      return json({ store_id: url.searchParams.get('store_id'), skus_ocultos: [] });
     }
     if (url.pathname.endsWith('/visao')) {
       const months = Number(url.searchParams.get('meses') || 12);
@@ -188,7 +188,14 @@ async function testEdicaoEOcultacaoPreservamRolagem(browser) {
     const antesDeOcultar = await visibleAnchor(page);
     assert.strictEqual(antesDeOcultar.key, depoisDeEditar.key);
     const rolagemAntesDeOcultar = await obterRolagem();
+    let aviso;
+    page.once('dialog', dialog => {
+      aviso = dialog.message();
+      return dialog.accept();
+    });
     await ocultar.click();
+    assert.match(aviso, /4 un\. em estoque físico/);
+    assert.match(aviso, /5 un\..*pedidos/);
     await settle(page);
     const depoisDeOcultar = await visibleAnchor(page);
     assert.strictEqual(depoisDeOcultar.key, editado, 'ocultar o primeiro SKU visível mantém a posição na linha seguinte');
@@ -273,6 +280,7 @@ async function testLargeTable(browser, count) {
     await page.locator('#pesquisaSkuInput').fill(sku(count));
     await settle(page);
     assert.strictEqual(await page.locator(rowSelector).count(), 1, 'search reaches records absent from DOM');
+    page.once('dialog', dialog => dialog.accept());
     await page.locator(`${rowSelector} [data-jk-action="ocultar-sku"]`).click();
     await page.locator('#btnAbaOcultados').click();
     await settle(page);
@@ -290,6 +298,7 @@ async function testLargeTable(browser, count) {
     assert.deepStrictEqual(f.exports[0].hidden_skus, [], 'a restored SKU is included again');
 
     await page.locator('#pesquisaSkuInput').fill(sku(count));
+    page.once('dialog', dialog => dialog.accept());
     await page.locator(`${rowSelector} [data-jk-action="ocultar-sku"]`).click();
     await page.locator('[data-jk-action="baixar-sugestao"]').click();
     await page.waitForFunction(() => document.querySelector('#status').textContent.includes('gerada com sucesso'));

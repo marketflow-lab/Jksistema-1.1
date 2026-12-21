@@ -120,7 +120,7 @@ async function environment(browser, options = {}) {
       if (url.searchParams.get('somente_revisao') === 'true') return json(route, meta);
       ++state.calls.fiscal;
       return json(route, { ...meta, itens: lista.itens.map(item => ({ ...item, fiscal_pronto: true, fiscal: item.SKU === '001' ? fiscalSku : {} })),
-        rateio: { total_usd: 35, total_m3: 0.8, m3_completo: true, valor_por_m3: 50 } });
+        rateio: { total_usd: lista.total_usd ?? 35, total_m3: 0.8, m3_completo: true, valor_por_m3: 50 } });
     }
     if (pathname === '/api/impostos/produtos') {
       ++state.calls.fiscal;
@@ -242,9 +242,97 @@ async function waitUntil(predicate) {
   throw new Error('Condição sintética não atingida.');
 }
 
+async function testEdicaoPrecoNaLista(browser) {
+  const { context, page, state } = await environment(browser, { complete: true, needMargins: true, realCache: true });
+  const lista = state.lists.A;
+  lista.total_usd = 35;
+  lista.itens[0]['Valor total'] = 20;
+  state.savedLists.A = lista;
+  const recibo = gate();
+  await page.route('http://jk.test/api/medias-compras/listas-pedidos/A', async route => {
+    if (route.request().method() !== 'PUT') return route.fallback();
+    const payload = route.request().postDataJSON();
+    state.updates.push(payload);
+    if (state.updates.length === 1) await recibo.promise;
+    const valor = payload.preco_sku?.valor_unitario_usd;
+    if (valor === 9) return route.fulfill({ status: 409, json: { detail: 'O preço mudou.' } });
+    const total = valor * lista.itens[0].Quantidade;
+    Object.assign(lista.itens[0], { 'Valor unidade': valor, 'Valor total': total });
+    lista.total_usd = total + 15;
+    return route.fulfill({ json: { success: true, preco_sku: {
+      sku: '001', store_id: 'store-A', valor_unitario_usd: valor, total_usd: total,
+    } } });
+  });
+  const url = 'http://jk.test/importacoes_lista.html?lista_id=A';
+  await page.goto(url);
+  const linha = page.locator('#tbodyLista tr[data-sku="001"]');
+  const celula = linha.locator('td[data-col-key="valor_usd"]');
+  const preco = celula.locator('button[data-edit-preco-sku]');
+  const precoConfirmado = linha.locator('td[data-col-key="valor_usd"]:not([aria-busy]) button[data-edit-preco-sku]');
+  const editor = celula.getByRole('textbox');
+  const custo = linha.locator('[data-col-key="valor_unit_brl"]');
+  const vmle = page.locator('#resumoTopo .resumo-card').filter({ has: page.getByText('VMLE', { exact: true }) });
+  const conferirTotais = async (subtotal, geral) => {
+    assert.strictEqual(await linha.locator('[data-col-key="valor_total_usd"]').textContent(), subtotal);
+    assert.strictEqual(await page.locator('.totais-row [data-col-key="valor_total_usd"]').textContent(), geral);
+    assert.strictEqual(await page.locator('#totalGeral').textContent(), 'Total geral: ' + geral);
+    assert((await vmle.locator('.value').textContent()).startsWith(geral));
+  };
+  const pedido = (de, para) => ({ preco_sku: {
+    sku: '001', store_id: 'store-A', valor_anterior_usd: de, valor_unitario_usd: para,
+  } });
+
+  await waitUntil(() => state.calls.prefs === 1);
+  await custo.filter({ hasText: /R\$/ }).waitFor();
+  const custoInicial = await custo.textContent();
+  await preco.click();
+  await editor.fill('11');
+  state.prefs.resolve();
+  await page.waitForFunction(() => preferenciasColunasCarregadas);
+  assert(await editor.evaluate(input => input === document.activeElement), 'A preferência tardia não deve encerrar a edição.');
+  await editor.press('Escape');
+  await preco.filter({ hasText: '$10.00' }).waitFor();
+  assert.deepStrictEqual(state.updates, []);
+
+  await preco.click();
+  await editor.fill('12,50');
+  const consultasAntes = state.calls.detail;
+  await editor.press('Enter');
+  await waitUntil(() => state.updates.length > 0);
+  assert.strictEqual(await editor.count(), 0);
+  assert.strictEqual(await preco.textContent(), '$12.50');
+  assert.strictEqual(await celula.getAttribute('aria-busy'), 'true');
+  assert.strictEqual(state.calls.detail, consultasAntes);
+  assert.deepStrictEqual(state.updates, [pedido(10, 12.5)]);
+  await conferirTotais('$20.00', '$35.00');
+  assert.strictEqual(await custo.textContent(), custoInicial, 'O custo deve aguardar a confirmação do preço.');
+  recibo.resolve();
+  await precoConfirmado.filter({ hasText: '$12.50' }).waitFor();
+  await conferirTotais('$25.00', '$40.00');
+  await custo.filter({ hasText: /R\$/, hasNotText: custoInicial }).waitFor();
+
+  await preco.click();
+  await editor.fill('8.75');
+  await page.locator('#titulo').click();
+  await precoConfirmado.filter({ hasText: '$8.75' }).waitFor();
+  await conferirTotais('$17.50', '$32.50');
+  await preco.click();
+  await editor.fill('9');
+  await editor.press('Enter');
+  await page.getByText('O preço mudou.', { exact: true }).waitFor();
+  await preco.filter({ hasText: '$8.75' }).waitFor();
+  await conferirTotais('$17.50', '$32.50');
+  assert.deepStrictEqual(state.updates, [pedido(10, 12.5), pedido(12.5, 8.75), pedido(8.75, 9)]);
+  assert.strictEqual(page.url(), url, 'A edição na linha não deve abrir o detalhe do SKU.');
+  assert.deepStrictEqual(state.errors, []);
+  await context.close();
+}
+
 (async () => {
   const browser = await chromium.launch({ headless: true });
   try {
+    await testEdicaoPrecoNaLista(browser);
+    console.log('Importação: preço em dólar na lista, cancelamento, confirmação, totais, custo e conflito: OK');
     const first = await environment(browser, { holdCost: true, holdSupplier: true });
     const { page, state } = first;
     Object.assign(state.lists.A, { dolar_hoje: 5, 'Valor por M³': 50 });
@@ -600,6 +688,8 @@ async function waitUntil(predicate) {
     assert.strictEqual(Object.keys(allAds.state.patches[0].anuncios_loja).length, 8);
     assert.strictEqual(allAds.state.patches[0].variacoes_anuncios_loja.concorrente_8, '107');
     const sourceUrl = allAds.page.url();
+    // Uma nova aba não passa pelas rotas simuladas da página de origem.
+    await allAds.context.route('https://produto.mercadolivre.com.br/**', route => route.fulfill({ contentType: 'text/html', body: 'Anúncio de teste' }));
     const popupPromise = allAds.context.waitForEvent('page');
     await ownCell.locator('a').nth(7).click();
     const popup = await popupPromise;

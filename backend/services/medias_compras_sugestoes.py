@@ -758,7 +758,7 @@ def _api_medias_compras_gerar_lista_sugestao_sync(
     )
     quantidades_ajustadas = _normalizar_quantidades_sugeridas(quantidades_sugeridas)
     if hidden_skus is None and username:
-        preferencias = _carregar_preferencias_skus_ocultos_medias(client_id, username)
+        preferencias = _carregar_preferencias_skus_ocultos_medias(client_id, username, store_id=store_id)
         hidden_skus = preferencias.get("skus_ocultos")
     skus_ocultos = {sku.strip().upper() for sku in (hidden_skus or [])}
     quantidades_ajustadas_aplicadas = set()

@@ -10,6 +10,7 @@
     <link rel="stylesheet" href="/medias_compras/atualizacao-arquivo.css?v=20261029-v1">
     <script src="/medias_compras/atualizacao-arquivo.js?v=20261029-v1"></script>
     <script src="/medias_compras/importacoes-custo-simulado.js?v=20261112-sem-cubagem-v1"></script>
+    <script src="/medias_compras/importacoes-preco-sku.js?v=1"></script>
     <script src="/medias_compras/importacoes-cache-custos.js?v=20261112-margens-v2"></script>
     <script src="/medias_compras/importacoes-cache-margens.js?v=20261112-v1"></script>
     <script src="/medias_compras/importacoes-lista-carregamento.js?v=20261112-custos-20261110-v1"></script>
@@ -252,6 +253,32 @@
             max-width: 80px;
             text-align: center;
             appearance: textfield;
+        }
+        [data-edit-preco-sku] {
+            padding: 3px 0;
+            width: 100%;
+            background: transparent;
+            border: 0;
+            text-align: right;
+            color: inherit;
+            font: inherit;
+            text-decoration: underline dotted #76bfff;
+            text-underline-offset: 3px;
+            cursor: pointer;
+        }
+        [data-edit-preco-sku]:hover, [data-edit-preco-sku]:focus-visible { color: #86d4ff; }
+        td[aria-busy] [data-edit-preco-sku] { opacity: .7; cursor: progress; }
+        td[data-col-key="valor_usd"] input {
+            box-sizing: border-box;
+            width: 100%;
+            min-width: 0;
+            padding: 3px;
+            color: inherit;
+            font: inherit;
+            text-align: right;
+            background: #0a1425;
+            border: 1px solid #66bcff;
+            border-radius: 4px;
         }
         .proporcao-sku-input::-webkit-inner-spin-button,
         .proporcao-sku-input::-webkit-outer-spin-button {
@@ -996,6 +1023,7 @@
 
         let cotacaoDolarTopo = 0;
         let ultimaListaCarregada = null;
+        let gravacaoPrecoLista = null;
         let geracaoCarregamentoLista = 0;
         let contextoPersistenteLista = null;
         let requisicaoFaturamento = 0;
@@ -3166,7 +3194,7 @@
         function aplicarPreferenciasColunasPendentes() {
             const pendente = preferenciasColunasPendentes;
             if (!pendente || skuArrastadoIndex >= 0 || skuArrasteSalvando
-                || document.activeElement?.matches('.proporcao-sku-input')) return;
+                || gravacaoPrecoLista || document.activeElement?.matches('.proporcao-sku-input, td[data-col-key="valor_usd"] input')) return;
             preferenciasColunasPendentes = null;
             if (!carregamentoVigente(pendente.contexto) || pendente.revisao !== revisaoColunasLocal) return;
             _aplicarPreferenciasColunasNoEstado(pendente.data?.ordem_colunas, pendente.data?.larguras_colunas, pendente.data?.colunas_ocultas);
@@ -3451,6 +3479,7 @@
         }
 
         async function excluirSkuDaLista(sku, btn) {
+            if (gravacaoPrecoLista) return setErro('Aguarde a gravação do preço antes de excluir um SKU.');
             const listaId = getListaIdDaUrl();
             if (!listaId) {
                 setErro('Lista não informada.');
@@ -3654,10 +3683,16 @@
         let calculosUnitariosLista = {};
         let geracaoCalculoUnitario = 0;
 
-        function aplicarBaseCustosLista(dados) {
+        function aplicarBaseCustosLista(dados, restaurada = false) {
             if (!dados || String(dados.lista?.id) !== getListaIdDaUrl()
                 || String(dados.lista?.store_id) !== String(ultimaListaCarregada?.store_id)
                 || !Array.isArray(dados.itens)) return false;
+            // A base fiscal tem cache próprio e pode conter o preço anterior ao último PUT.
+            if (restaurada || dados.desatualizado) {
+                const precos = new Map(ultimosItensCarregados.map(item =>
+                    [chaveSkuCustoCadastro(item.SKU), Number(item['Valor unidade'] || 0)]));
+                if (dados.itens.some(item => precos.get(chaveSkuCustoCadastro(item.SKU)) !== Number(item['Valor unidade'] || 0))) return false;
+            }
             baseCustosLista = dados;
             fiscalCustoSkuLista = new Map(dados.itens.map(item => [chaveSkuCustoCadastro(item.SKU), item.fiscal || {}]));
             return true;
@@ -3678,13 +3713,13 @@
             consulta.promessa = (async () => {
                 try {
                     const vigente = () => carregamentoVigente(contexto) && String(ultimaListaCarregada.store_id || '') === storeId;
-                    const aplicar = async dados => {
-                        if (!vigente() || !aplicarBaseCustosLista(dados)) return;
+                    const aplicar = async (dados, restaurada) => {
+                        if (!vigente() || !aplicarBaseCustosLista(dados, restaurada)) return;
                         await atualizarCustosUnitariosVisiveis();
                     };
                     const dados = await window.JKImportacoesCacheCustos.consultarBase({
                         listaId: contexto.listaId, storeId, contexto: contexto.persistencia,
-                        vigente, headers: obterAuthHeaders(), aoRestaurar: aplicar,
+                        vigente, headers: obterAuthHeaders(), aoRestaurar: copia => aplicar(copia, true),
                     });
                     await aplicar(dados);
                     if (vigente() && dados.desatualizado) statusCacheLista('Valores salvos · Atualização dos custos pendente.');
@@ -3782,6 +3817,100 @@
             }));
         }
 
+        function totalItemUsd(item) {
+            return item.valor_total_informado === true ? Number(item['Valor total'] ?? 0)
+                : Number(item['Valor total'] || Number(item.Quantidade || 0) * Number(item['Valor unidade'] || 0));
+        }
+
+        function formatarPrecoSku(valor) {
+            return valor.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 6 });
+        }
+
+        function aplicarPrecoLista(item, salvo, tr) {
+            item['Valor unidade'] = salvo.valor_unitario_usd;
+            item['Valor total'] = salvo.total_usd;
+            item.valor_unitario_informado = true;
+            delete item.valor_total_informado;
+            delete item.analise_simulacao_importacao_sku;
+            for (const chave of ['Valor em dólar', 'Valor em dolar', 'Valor em d?lar', 'Valor unitário em dólar',
+                'Valor unitario em dolar', 'Valor unit?rio em d?lar', 'Valor unitario', 'Valor unitário']) {
+                if (chave in item) item[chave] = salvo.valor_unitario_usd;
+            }
+            for (const chave of ['Valor total em dólar', 'Valor total em dolar', 'Valor total em d?lar',
+                'Sub-total(USD)', 'Subtotal USD', 'Sub total', 'Subtotal']) {
+                if (chave in item) item[chave] = salvo.total_usd;
+            }
+            const total = ultimosItensCarregados.reduce((soma, linha) => soma + totalItemUsd(linha), 0);
+            ultimaListaCarregada.total_usd = total;
+            tr.querySelector('[data-edit-preco-sku]').textContent = formatarPrecoSku(salvo.valor_unitario_usd);
+            tr.querySelector('[data-col-key="valor_total_usd"]').textContent = formatarUSD(salvo.total_usd);
+            document.querySelector('#tbodyLista .totais-row [data-col-key="valor_total_usd"]').textContent = formatarUSD(total);
+            document.getElementById('totalGeral').textContent = 'Total geral: ' + formatarUSD(total);
+            baseCustosLista = null;
+            calculosUnitariosLista = {};
+            ultimaAnaliseCustoPosto = null;
+            assinaturaAnaliseCustoPosto = '';
+            renderResumoTopo(ultimaListaCarregada, ultimosItensCarregados);
+        }
+
+        function configurarPrecoLista(tr, item, lista) {
+            const exibicao = tr.querySelector('[data-edit-preco-sku]');
+            if (!exibicao) return;
+            const campo = exibicao.parentElement;
+            const sku = chaveSkuCustoCadastro(item.SKU);
+            const loja = String(lista.store_id || '').trim();
+            campo.onclick = evento => {
+                evento.stopPropagation();
+                if (gravacaoPrecoLista || skuArrasteSalvando) return;
+                const contexto = contextoCarregamentoAtual(getListaIdDaUrl());
+                const vigente = () => carregamentoVigente(contexto) && getListaIdDaUrl() === contexto.listaId
+                    && String(ultimaListaCarregada.store_id || '').trim() === loja && tr.isConnected;
+                window.JKImportacoesPrecoSku.editar({
+                    campo, exibicao, sku, loja, valor: Number(item['Valor unidade'] || 0), setErro,
+                    aoFechar: aplicarPreferenciasColunasPendentes,
+                    async salvar(preco) {
+                        if (!vigente() || !dadosListaVigentes(contexto) || skuArrasteSalvando) {
+                            setErro('A lista mudou. Confira o preço e tente novamente.');
+                            return;
+                        }
+                        gravacaoPrecoLista = contexto;
+                        const anterior = exibicao.textContent;
+                        exibicao.textContent = formatarPrecoSku(preco.valor_unitario_usd);
+                        statusCacheLista('Salvando preço…');
+                        try {
+                            const resp = await fetch('/api/medias-compras/listas-pedidos/' + encodeURIComponent(contexto.listaId), {
+                                method: 'PUT', headers: { ...obterAuthHeaders(), 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ preco_sku: preco }), signal: AbortSignal.timeout(AUXILIAR_TIMEOUT_MS),
+                            });
+                            const dados = await resp.json().catch(() => null);
+                            if (!vigente()) return;
+                            if ([401, 403].includes(resp.status)) {
+                                negarAcessoCacheLista();
+                                await window.JKCachePersistente?.invalidar(['importacoes']);
+                                return;
+                            }
+                            if (!resp.ok) throw new Error(dados?.detail?.message || dados?.detail || 'Não foi possível salvar o preço.');
+                            const salvo = window.JKImportacoesPrecoSku.confirmar(dados, preco);
+                            confirmarMutacaoLista(contexto, resp);
+                            if (dados.updated_at) ultimaListaCarregada.updated_at = dados.updated_at;
+                            aplicarPrecoLista(item, salvo, tr);
+                        } catch (erro) {
+                            if (vigente()) {
+                                exibicao.textContent = anterior;
+                                statusCacheLista('');
+                                setErro(erro.name === 'TimeoutError' ? 'Atualize a lista para conferir se o preço foi salvo.' : erro.message);
+                            }
+                            return;
+                        } finally {
+                            if (gravacaoPrecoLista === contexto) gravacaoPrecoLista = null;
+                        }
+                        statusCacheLista('Preço salvo. Atualizando custos e margens…');
+                        void carregarDetalheLista();
+                    },
+                });
+            };
+        }
+
         function renderItens(itens, lista) {
             const tbody = document.getElementById('tbodyLista');
             const totalGeralEl = document.getElementById('totalGeral');
@@ -3817,7 +3946,7 @@
                 const freteInternacionalItemBrl = (freteInternacionalItemUsd > 0 && dolarBase > 0)
                     ? (freteInternacionalItemUsd * dolarBase)
                     : 0;
-                const valorTotal = item.valor_total_informado === true ? Number(item['Valor total'] ?? 0) : Number(item['Valor total'] || (qtd * valorUnit));
+                const valorTotal = totalItemUsd(item);
                 const compraAprovada = itemComCompraAprovada(item);
                 totalGeral += valorTotal;
                 totalQuantidade += qtd;
@@ -3865,7 +3994,10 @@
                         : '<span class="foto-empty">Sem foto</span>'),
                     quantidade: formatarNumero(qtd),
                     m3: Number.isFinite(m3) ? formatarM3(m3) : textoM3Ausente(),
-                    valor_usd: formatarUSD(valorUnit),
+                    valor_usd: sku && !lista.unida_em_lista_id
+                        ? '<button type="button" data-edit-preco-sku title="Editar preço unitário em dólar">'
+                            + formatarPrecoSku(valorUnit) + '</button>'
+                        : formatarPrecoSku(valorUnit),
                     frete_internacional: formatarBRL(freteInternacionalItemBrl),
                     proporcao: sku
                         ? '<input type="number" class="resumo-select proporcao-sku-input" required min="0.01" max="100" step="0.01"'
@@ -3918,6 +4050,7 @@
                     return '<td data-col-key="' + escaparHtml(col.key) + '"' + klass + title + dataColuna + '>' + conteudo + '</td>';
                 }).join('');
 
+                configurarPrecoLista(tr, item, lista);
                 const campoProporcao = tr.querySelector('.proporcao-sku-input');
                 if (campoProporcao) configurarProporcaoSku(campoProporcao, listaIdAtual, sku);
 
@@ -3948,7 +4081,7 @@
                         ev.stopPropagation();
                     });
                     handleMover.addEventListener('dragstart', (ev) => {
-                        if (skuArrasteSalvando) {
+                        if (skuArrasteSalvando || gravacaoPrecoLista) {
                             ev.preventDefault();
                             return;
                         }
@@ -4080,8 +4213,11 @@
                 const itens = lista.itens;
                 const storeId = String(lista.store_id || '').trim();
                 const assinatura = await assinaturaCustosLista(lista);
-                while (aguardarEdicao && dadosVigentes() && (document.querySelector('#resumoTopo [data-editando="1"], #resumoTopo input:not(#resumoProporcaoPercentual), #tbodyLista .proporcao-sku-input:focus')
-                    || fornecedorResumoSalvando || skuArrastadoIndex >= 0 || skuArrasteSalvando || colunaArrastadaKey || colunaRedimensionando)) {
+                const emEdicao = () => document.querySelector('#resumoTopo [data-editando="1"], '
+                    + '#resumoTopo input:not(#resumoProporcaoPercentual), #tbodyLista .proporcao-sku-input:focus, '
+                    + '#tbodyLista td[data-col-key="valor_usd"] input')
+                    || fornecedorResumoSalvando || skuArrastadoIndex >= 0 || skuArrasteSalvando || colunaArrastadaKey || colunaRedimensionando;
+                while (aguardarEdicao && vigente() && (gravacaoPrecoLista || (dadosVigentes() && emEdicao()))) {
                     await new Promise(resolve => setTimeout(resolve, 120));
                 }
                 if (!podeAplicar()) return false;
@@ -4110,7 +4246,7 @@
                     const opcoes = { listaId, storeId, contexto: contextoPersistente };
                     const [baseSalva, resultados] = await Promise.all([cache.lerBase(opcoes), cache.restaurarCalculos(opcoes)]);
                     if (!podeAplicar()) return false;
-                    aplicarBaseCustosLista(baseSalva);
+                    aplicarBaseCustosLista(baseSalva, true);
                     calculosUnitariosLista = resultados || {};
                 }
                 const complemento = data.complementosLista;
@@ -4186,6 +4322,7 @@
 
         async function carregarDetalheLista({ propagarErro = false, reconsultas = 2,
             limite = Date.now() + ATUALIZACAO_LISTA_LIMITE_MS } = {}) {
+            if (gravacaoPrecoLista && carregamentoVigente(gravacaoPrecoLista) && gravacaoPrecoLista.listaId === getListaIdDaUrl()) return;
             return window.JKImportacoesListaCarregamento.carregar({
                 get persistencia() { return window.JKCachePersistente; },
                 iniciar: iniciarCarregamentoDetalheLista,
@@ -4281,6 +4418,7 @@
         });
         function negarAcessoCacheLista(mensagem) {
             geracaoCarregamentoLista++;
+            gravacaoPrecoLista = null;
             estadosAnaliseMargensAutomaticas.clear();
             ultimaListaCarregada = null;
             cacheMargensLista = {};

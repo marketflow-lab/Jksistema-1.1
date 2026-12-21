@@ -18,7 +18,7 @@ function element() {
 }
 
 function setup(options = {}) {
-    const elements = Object.fromEntries(['btnSync', 'btnCancel', 'forcarSync', 'syncAutomatico', 'status', 'syncPersistenteStatus'].map(id => [id, element()]));
+    const elements = Object.fromEntries(['btnSync', 'btnCancel', 'forcarSync', 'syncAutomatico', 'syncAutomaticoRotulo', 'syncAtivarTodas', 'status', 'syncPersistenteStatus'].map(id => [id, element()]));
     elements.syncAutomatico.disabled = true;
     const calls = [];
     const events = {};
@@ -136,6 +136,35 @@ function freezeState(value) {
     });
     assert.equal(activation.elements.syncAutomatico.checked, true);
     assert.equal(activation.elements.syncAutomatico.disabled, false);
+
+    for (const filtro of ['Loja A', '__todas']) {
+        const allStores = setup({ payload: mixedState, fetch: async () => {
+            const updated = savedState(true, true);
+            allStores.setPayload(updated);
+            return { ok: true, json: async () => ({ accepted: true, automatico: true, automacao: updated.automacao }) };
+        } });
+        allStores.context.lojaSelecionada = filtro;
+        allStores.context.aplicarEstadoMonitorSyncVendas(mixedState);
+        const { syncAutomatico, syncAutomaticoRotulo, syncAtivarTodas } = allStores.elements;
+        assert.equal(allStores.calls.length, 0);
+        if (filtro === '__todas') {
+            assert.match(syncAutomaticoRotulo.textContent, /todas as lojas/);
+            assert.equal(syncAtivarTodas.hidden, true);
+            syncAutomatico.checked = true;
+            await syncAutomatico.listeners.change();
+        } else {
+            assert.match(syncAutomaticoRotulo.textContent, /nesta loja/);
+            assert.equal(syncAtivarTodas.hidden, false);
+            assert.equal(syncAtivarTodas.disabled, false);
+            await syncAtivarTodas.listeners.click();
+        }
+        assert.equal(allStores.context.lojaSelecionada, filtro, 'ativar todas preserva a visualização');
+        assert.deepEqual(allStores.calls.map(call => call.body.store_id), ['id-b'], 'apenas a loja inativa deve registrar o download');
+        assert.equal(allStores.calls[0].body.automatico, true);
+        assert.equal(syncAtivarTodas.hidden, true);
+        assert.equal(syncAutomatico.checked, true);
+        assert.equal(syncAutomatico.indeterminate, false);
+    }
 
     const collecting = savedState(true, false);
     collecting.active = true;

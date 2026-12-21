@@ -2,12 +2,14 @@ import asyncio
 from copy import deepcopy
 from threading import Event
 
+import httpx
 import pandas as pd
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from backend.routers.medias_compras import create_medias_compras_router
+from backend.services import blocking_workers
 from backend.services import importacoes_sku_detalhe as service
 
 
@@ -143,6 +145,70 @@ def test_rota_compacta_salva_respeita_tenant_e_sku_exato(ambiente):
     assert client.get(f"{base}/1", params={"somente_salvos": "true"}).status_code == 404
     tenant[0] = "tenant-b"
     assert client.get(f"{base}/001").status_code == 404
+
+
+def test_preco_no_detalhe_grava_so_o_sku_da_lista_e_preserva_aprovacao(tmp_path, monkeypatch):
+    common = service.common
+    monkeypatch.setattr(common, "get_tenant_path", lambda tenant: str(tmp_path / tenant))
+    outro = _item("37", 10, 99)
+    alvo = {**_item("037", 30, 1.15), "Valor em dólar": 1.15, "Valor total em dólar": 34.5,
+            "valor_total_informado": True, "compra_aprovada": True, "analise_simulacao_importacao_sku": {"antiga": True}}
+    lista = {"id": "c63", "store_id": "loja-a", "itens": [alvo, outro]}
+    common._salvar_listas_pedidos("tenant-a", [lista, {**lista, "id": "outra"}])
+    app = FastAPI()
+    app.include_router(create_medias_compras_router())
+    app.dependency_overrides[common.get_tenant_id] = lambda: "tenant-a"
+    url = "/api/medias-compras/listas-pedidos/c63"
+    preco = {"sku": "037", "store_id": "loja-a", "valor_anterior_usd": 1.15, "valor_unitario_usd": 2.45}
+    with TestClient(app) as client:
+        assert client.put(url, json={"preco_sku": preco, "itens": []}).status_code == 422
+        assert client.put(url, json={"preco_sku": {**preco, "store_id": "outra"}}).status_code == 409
+        assert client.put(url, json={"preco_sku": {**preco, "valor_unitario_usd": -1}}).status_code == 422
+        resposta = client.put(url, json={"preco_sku": preco})
+        assert resposta.status_code == 200, resposta.text
+        assert resposta.json()["preco_sku"]["total_usd"] == 73.5
+        assert client.put(url, json={"preco_sku": {**preco, "valor_unitario_usd": 8}}).status_code == 409
+        salvo = client.get(url + "/skus/037?somente_salvos=true").json()["item"]
+        assert salvo["Valor unidade"] == salvo["Valor em dólar"] == 2.45
+        assert salvo["Valor total"] == salvo["Valor total em dólar"] == 73.5
+        assert salvo["compra_aprovada"] and salvo["valor_unitario_informado"]
+        assert "valor_total_informado" not in salvo and "analise_simulacao_importacao_sku" not in salvo
+    atual, outra = common._carregar_listas_pedidos("tenant-a")
+    assert atual["itens"][1] == outro and outra["itens"] == lista["itens"]
+
+
+def test_preco_persiste_enquanto_todas_as_vagas_de_calculo_estao_ocupadas(tmp_path, monkeypatch):
+    common = service.common
+    monkeypatch.setattr(common, "get_tenant_path", lambda tenant: str(tmp_path / tenant))
+    lista = {"id": "lista-a", "store_id": "loja-a", "itens": [_item("001", 4, 1.25)]}
+    common._salvar_listas_pedidos("tenant-a", [lista])
+    app = FastAPI()
+    app.include_router(create_medias_compras_router())
+    app.dependency_overrides[common.get_tenant_id] = lambda: "tenant-a"
+    preco = {"sku": "001", "store_id": "loja-a", "valor_anterior_usd": 1.25, "valor_unitario_usd": 2.5}
+    liberar = Event()
+
+    def calcular(inicio):
+        inicio.set()
+        assert liberar.wait(10)
+
+    async def conferir():
+        inicios = [Event() for _ in range(blocking_workers.HEAVY_WORKER_LIMIT)]
+        calculos = [asyncio.create_task(blocking_workers.run_heavy(calcular, inicio)) for inicio in inicios]
+        try:
+            assert all(await asyncio.gather(*(asyncio.to_thread(inicio.wait, 5) for inicio in inicios)))
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://jk.test") as client:
+                resposta = await asyncio.wait_for(
+                    client.put("/api/medias-compras/listas-pedidos/lista-a", json={"preco_sku": preco}), timeout=3,
+                )
+            assert resposta.status_code == 200, resposta.text
+            item = common._carregar_listas_pedidos("tenant-a")[0]["itens"][0]
+            assert item["Valor unidade"] == 2.5 and item["Valor total"] == 10
+        finally:
+            liberar.set()
+            await asyncio.gather(*calculos)
+
+    asyncio.run(conferir())
 
 
 def test_validacao_leve_da_margem_confere_fontes_sem_reprocessar_cadastro(ambiente, monkeypatch):

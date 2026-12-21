@@ -101,7 +101,10 @@ async function installRoutes(page) {
         : json(route, snapshot);
     }
     if (pathname === '/api/lojas') return json(route, stores);
-    if (pathname === '/api/medias-compras/preferencias-skus-ocultos') return json(route, { skus_ocultos: [] });
+    if (pathname === '/api/medias-compras/preferencias-skus-ocultos') {
+      const store_id = url.searchParams.get('store_id');
+      return json(route, { store_id, skus_ocultos: store_id === 'store-jk' ? ['002'] : [] });
+    }
     if (pathname === '/api/medias-compras/visao') {
       return json(route, { colunas_meses: [], itens: [{
         sku: '001', titulo_anuncio: 'Produto', vendas_mensais: {},
@@ -713,6 +716,7 @@ async function testInlineSuppliers(page, longSupplier) {
     await page.locator('#btnConfirmarListaCompra').click();
     await page.waitForFunction(() => !document.getElementById('modalListaCompra').classList.contains('open'));
     assert.strictEqual(state.creates.at(-1).payload.fornecedor_id, 'supplier-a');
+    assert.deepStrictEqual(state.creates.at(-1).payload.hidden_skus, ['002']);
     await page.locator('.lista-item').filter({ hasText: 'Lista fornecedor A' }).filter({ hasText: 'Fornecedor A' }).waitFor();
 
     state.fallback = true;
@@ -724,6 +728,7 @@ async function testInlineSuppliers(page, longSupplier) {
     await page.waitForFunction(() => !document.getElementById('modalListaCompra').classList.contains('open'));
     assert.strictEqual(state.creates.at(-1).method, 'GET');
     assert.strictEqual(state.creates.at(-1).payload.fornecedor_id, 'supplier-b');
+    assert.strictEqual(state.creates.at(-1).payload.hidden_skus, '002');
 
     state.suppliers = [];
     await openGeneration(page);

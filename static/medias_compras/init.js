@@ -54,7 +54,7 @@
             }
             renderBotoesLojas([]);
             app.state.inicializacaoMediasPendente = true;
-            Promise.allSettled([carregarSkusOcultosServidor(), carregarLojas()]).then(() => {
+            carregarLojas().then(() => {
                 app.state.inicializacaoMediasPendente = false;
                 return carregarVisao(periodoAtual);
             });

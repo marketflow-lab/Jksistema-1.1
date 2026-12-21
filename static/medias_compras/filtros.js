@@ -2,9 +2,11 @@
     'use strict';
 
     const app = global.JKMedias;
-    app.defineModule('filtros', ['core', 'state', 'api', 'tabela', 'listas'], (context) => {
+    app.defineModule('filtros', ['core', 'state', 'api', 'resultados', 'transito', 'tabela', 'listas'], (context) => {
         const fetch = context.modules.api.request;
         const obterAuthHeaders = context.modules.api.authHeaders;
+        const gravacoesPorLoja = new Map();
+        let preferencias = null;
 
         function atualizarBotoesPeriodo() {
             [3, 6, 12].forEach(m => {
@@ -75,8 +77,10 @@
                         renderEditorListaPedido();
                     }
                     renderBotoesLojas(lojasDisponiveis || []);
-                    if (abaAtual === 'listas_pedidos') carregarListasPedidos();
-                    else carregarVisao(periodoAtual);
+                    if (abaAtual === 'listas_pedidos') {
+                        carregarSkusOcultosServidor();
+                        carregarListasPedidos();
+                    } else carregarVisao(periodoAtual);
                 };
                 box.appendChild(btn);
             };
@@ -246,71 +250,143 @@
             return saida;
         }
 
-        async function salvarSkusOcultosServidor() {
+        function limparSkusOcultos() {
+            context.modules.api.cancelarTarefa('skus-ocultos');
+            preferencias = null;
+            skusOcultosSet = new Set();
+        }
+
+        function mensagemSkusOcultos() {
+            if (!lojaEspecificaSelecionada()) return 'Selecione uma loja para ocultar ou reexibir SKUs.';
+            if (preferencias?.carregando) return 'Carregando SKUs ocultos da loja...';
+            if (!preferencias?.prontas || preferencias.id !== storeIdSelecionado) {
+                return 'Não foi possível atualizar os SKUs ocultos. Selecione a loja novamente para tentar.';
+            }
+            return '';
+        }
+
+        function atualizarContadorOcultos() {
+            const botao = document.getElementById('btnAbaOcultados');
+            if (!botao) return;
+            botao.textContent = mensagemSkusOcultos() ? 'SKUs ocultos' : 'SKUs ocultos (' + numero(skusOcultosSet.size) + ')';
+        }
+
+        function registrarSkusConfirmados(escopo, skus) {
+            escopo.confirmados = skus;
+            if (!escopo.chave) return;
             try {
-                await fetch('/api/medias-compras/preferencias-skus-ocultos', {
-                    method: 'PUT',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        ...obterAuthHeaders()
-                    },
-                    body: JSON.stringify({
-                        skus_ocultos: Array.from(skusOcultosSet)
-                    })
-                });
+                localStorage.setItem(escopo.chave, JSON.stringify(skus));
             } catch (_e) {
-                // Mantém persistência local mesmo em falha momentânea de rede.
+                // O servidor continua sendo a fonte das preferências.
             }
         }
 
-        async function carregarSkusOcultosServidor() {
-            try {
-                const resp = await fetch('/api/medias-compras/preferencias-skus-ocultos', {
-                    method: 'GET',
-                    headers: { ...obterAuthHeaders() }
-                });
-                if (!resp.ok) return;
+        function carregarSkusOcultosServidor() {
+            const id = storeIdSelecionado;
+            const headers = obterAuthHeaders();
+            const sessao = context.modules.resultados.identidadeSessao(headers);
+            if (preferencias?.id === id && preferencias.sessao === sessao && (preferencias.carregando || preferencias.prontas)) {
+                return preferencias.carga;
+            }
+            if (!preferencias && !id) return;
+            limparSkusOcultos();
+            atualizarContadorOcultos();
+            if (!lojaEspecificaSelecionada()) return;
 
-                const data = await resp.json();
-                const skusServidor = normalizarListaSkusOcultos(data && data.skus_ocultos);
-                skusOcultosSet = new Set(skusServidor);
-
+            const params = new URLSearchParams({ loja: lojaSelecionada, store_id: id });
+            const url = '/api/medias-compras/preferencias-skus-ocultos?' + params;
+            const chave = context.modules.state.chaveSkusOcultos(id);
+            const escopo = { id, url, chave, sessao, carregando: true, prontas: false };
+            preferencias = escopo;
+            escopo.carga = context.modules.api.executarTarefa('skus-ocultos', url, async tarefa => {
                 try {
-                    localStorage.setItem(LS_HIDDEN_SKUS_KEY, JSON.stringify(Array.from(skusOcultosSet)));
-                } catch (_e) {
-                    // Persistência local complementar.
+                    // Ao voltar à loja, leia somente após o último salvamento dela.
+                    await gravacoesPorLoja.get(id);
+                    if (!tarefa.ativa()) return;
+                    const { resp, data } = await context.modules.resultados.consultarResultado(url, headers, tarefa.signal, 15000);
+                    if (!tarefa.ativa()) return;
+                    if (resp.status >= 500) throw new Error('Preferências indisponíveis.');
+                    if (!resp.ok || data?.store_id !== id || !Array.isArray(data.skus_ocultos)) return;
+                    const skus = normalizarListaSkusOcultos(data.skus_ocultos);
+                    registrarSkusConfirmados(escopo, skus);
+                    skusOcultosSet = new Set(skus);
+                    escopo.prontas = true;
+                } catch (erro) {
+                    if (!tarefa.ativa() || erro.name === 'SessionChangedError' || !chave) return;
+                    const cache = context.modules.core.parseJsonLocalStorage(chave, []);
+                    skusOcultosSet = new Set(normalizarListaSkusOcultos(cache));
+                } finally {
+                    escopo.carregando = false;
+                    if (tarefa.ativa()) atualizarContadorOcultos();
                 }
-            } catch (_e) {
-                // Se falhar no servidor, segue com fallback local.
+            });
+            return escopo.carga;
+        }
+
+        function salvarSkusOcultos(escopo) {
+            const skus = Array.from(skusOcultosSet);
+            const headers = obterAuthHeaders();
+            const anterior = gravacoesPorLoja.get(escopo.id);
+            const gravacao = Promise.resolve(anterior).then(async () => {
+                context.modules.resultados.exigirSessao(escopo.sessao);
+                const resp = await fetch(escopo.url, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json', ...headers },
+                    body: JSON.stringify({ skus_ocultos: skus }),
+                    signal: AbortSignal.timeout(15000)
+                });
+                if (!resp.ok) throw new Error('Falha ao salvar os SKUs ocultos.');
+                registrarSkusConfirmados(escopo, skus);
+            }).catch(() => {
+                if (preferencias !== escopo || gravacoesPorLoja.get(escopo.id) !== gravacao) return;
+                skusOcultosSet = new Set(escopo.confirmados);
+                context.modules.tabela.preservarRolagemPagina(renderAbaAtual);
+                setStatus('Não foi possível salvar os SKUs ocultos desta loja. Tente novamente.');
+            }).finally(() => {
+                if (gravacoesPorLoja.get(escopo.id) === gravacao) gravacoesPorLoja.delete(escopo.id);
+            });
+            gravacoesPorLoja.set(escopo.id, gravacao);
+        }
+
+        function confirmarOcultacaoSku(sku) {
+            const item = itensVisaoAtual.find(linha => normalizarSku(linha.sku) === sku);
+            if (!item) {
+                setStatus('O SKU saiu da tabela. Confira a loja e tente novamente.');
+                return false;
             }
-        }
-
-        function salvarSkusOcultos() {
-            skusOcultosSet = new Set(normalizarListaSkusOcultos(Array.from(skusOcultosSet)));
-            try {
-                localStorage.setItem(LS_HIDDEN_SKUS_KEY, JSON.stringify(Array.from(skusOcultosSet)));
-            } catch (_e) {
-                // Persistência local complementar.
+            const detalhes = [];
+            const adicionar = (quantidade, descricao) => {
+                if (quantidade > 0) detalhes.push(numero(quantidade) + ' un. ' + descricao);
+            };
+            adicionar(item.saldo_atual_estoque, 'em estoque físico');
+            // O planejamento já desconta recebimentos parciais, inclusive quando o saldo é zero.
+            if (item.transito_confirmado != null || item.transito_em_analise_quantidade != null) {
+                adicionar(item.transito_confirmado, 'a receber em pedidos confirmados');
+                adicionar(item.transito_em_analise_quantidade, 'em pedidos em análise');
+            } else {
+                const pendente = item.estoque_em_transito ?? normalizarDetalhesEstoqueEmTransito(item)
+                    .reduce((total, lista) => total + lista.quantidade, 0);
+                adicionar(pendente, 'em pedidos em aberto');
             }
-            salvarSkusOcultosServidor();
+            if (!detalhes.length) return true;
+            return window.confirm(
+                'SKU ' + sku + ' · ' + lojaSelecionada + '\n\n' + detalhes.join('\n') +
+                '\n\nEste SKU ficará fora das sugestões e das novas listas de compra desta loja.\nOcultar mesmo assim?'
+            );
         }
 
-        function ocultarSkuPorCodigo(skuCodificado) {
+        function alterarOcultacao(skuCodificado, ocultar) {
+            const aviso = mensagemSkusOcultos();
+            if (aviso) return setStatus(aviso);
             const sku = normalizarSku(decodeURIComponent(String(skuCodificado || '')));
-            if (!sku) return;
-            skusOcultosSet.add(sku);
-            salvarSkusOcultos();
+            if (!sku || skusOcultosSet.has(sku) === ocultar) return;
+            if (ocultar && skusOcultosSet.size >= 5000) return setStatus('Limite de 5.000 SKUs ocultos nesta loja.');
+            if (ocultar && !confirmarOcultacaoSku(sku)) return;
+            if (ocultar) skusOcultosSet.add(sku);
+            else skusOcultosSet.delete(sku);
+            salvarSkusOcultos(preferencias);
             context.modules.tabela.preservarRolagemPagina(renderAbaAtual);
-            setStatus('SKU ocultado com sucesso.');
-        }
-
-        function reexibirSkuPorCodigo(skuCodificado) {
-            const sku = normalizarSku(decodeURIComponent(String(skuCodificado || '')));
-            if (!sku) return;
-            skusOcultosSet.delete(sku);
-            salvarSkusOcultos();
-            context.modules.tabela.preservarRolagemPagina(renderAbaAtual);
-            setStatus('SKU removido da aba de ocultados.');
+            setStatus(ocultar ? 'SKU oculto nesta loja.' : 'SKU reexibido nesta loja.');
         }
 
         function selecionarAba(aba) {
@@ -351,11 +427,12 @@
             listaPedidoResumoContemPesquisaSku,
             carregarSkusListasPedidosParaPesquisa,
             normalizarListaSkusOcultos,
-            salvarSkusOcultosServidor,
+            limparSkusOcultos,
+            mensagemSkusOcultos,
+            atualizarContadorOcultos,
             carregarSkusOcultosServidor,
-            salvarSkusOcultos,
-            ocultarSkuPorCodigo,
-            reexibirSkuPorCodigo,
+            ocultarSkuPorCodigo: sku => alterarOcultacao(sku, true),
+            reexibirSkuPorCodigo: sku => alterarOcultacao(sku, false),
             selecionarAba
         };
     });

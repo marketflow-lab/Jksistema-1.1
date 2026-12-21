@@ -51,12 +51,22 @@ class MediasListaSugestaoRequest(BaseModel):
     quantidades_sugeridas: dict[str, Any] = Field(default_factory=dict)
 
 
+class ListaPedidoPrecoSku(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    sku: str = Field(min_length=1)
+    store_id: str
+    valor_anterior_usd: float = Field(strict=True, ge=0, allow_inf_nan=False)
+    valor_unitario_usd: float = Field(strict=True, ge=0, allow_inf_nan=False)
+
+
 class ListaPedidoUpdateRequest(BaseModel):
     nome_lista: str | None = None
     loja: str | None = None
     store_id: str | None = None
     status: str | None = None
     itens: list[dict] | None = None
+    preco_sku: ListaPedidoPrecoSku | None = None
     numero_invoice: str | None = None
     fornecedor_id: str | None = None
     supplier: str | None = None

@@ -1008,6 +1008,16 @@
 
         .posicao-api-programacao:empty { display: none; }
 
+        .posicao-api-chegada {
+            border-left: 3px solid #37dec5;
+            background: rgba(32, 145, 131, 0.09);
+        }
+
+        .posicao-api-chegada .posicao-api-item:first-child .posicao-api-valor {
+            color: #84ffe4;
+            font-size: 1rem;
+        }
+
         .posicao-api-programacao-topo,
         .posicao-api-programacao-fonte {
             display: flex;
@@ -4671,7 +4681,7 @@
                 if (identificador.tipo === 'imo' && /^\d{9}$/.test(mmsi)) parametros.set('mmsi', mmsi);
                 parametros.set('mapa', '1');
                 const destino = textoRastreamentoEmbarque(embarque.porto_destino).slice(0, 100);
-                if (destino) parametros.set('porto_destino', destino);
+                parametros.set('porto_destino', destino);
             }
             return '/api/importacoes/rastreamento/navio?' + parametros;
         }
@@ -5422,6 +5432,71 @@
                 (estado ? '<p class="posicao-api-fonte">' + estado + '</p>' : '') + avisoDestino;
         }
 
+        function calcularChegadaMapaAis(payload, embarque, agora = Date.now()) {
+            const cadastrado = textoRastreamentoEmbarque(embarque.porto_destino);
+            const porto = payload.comparacao_destino?.[cadastrado ? 'porto_jk' : 'porto_ais'];
+            if (!porto) return { aviso: cadastrado
+                ? 'Confira o nome ou o código do porto de destino para calcular a chegada.'
+                : 'Cadastre o porto de destino para calcular a chegada.' };
+            const trecho = payload.trecho_destino;
+            const estimada = Boolean(obterEstimativaPosicaoAis(payload));
+            const referencia = estimada ? 'posicao_estimada' : 'posicao';
+            const dados = { destino: porto.nome, destinoAis: !cadastrado, estimada };
+            if (trecho?.referencia !== referencia || !Number.isFinite(trecho.distancia_mn) || trecho.distancia_mn < 0) {
+                return { ...dados, aviso: 'Distância marítima até o porto indisponível.' };
+            }
+            const partida = dataCivilCadastradaAis(embarque.etd);
+            const posicao = payload[referencia];
+            const ponto = pontoAisDaViagem(posicao, partida);
+            if (!ponto || ponto.hora > agora) return { ...dados, aviso: 'Aguardando uma posição válida desta viagem.' };
+            dados.distancia = trecho.distancia_mn;
+            if (!dados.distancia) return { ...dados, aviso: 'A posição coincide com o porto de destino.' };
+
+            const situacao = textoRastreamentoEmbarque(posicao.status_navegacao);
+            if (posicao.velocidade_nos === 0 || /^(?:1|5|6|at anchor|moored|aground|atracado|fundeado|encalhado)$/i.test(situacao)) {
+                return { ...dados, aviso: 'Navio parado no último registro. Aguardando movimento para calcular a chegada.' };
+            }
+            let velocidade = posicao.velocidade_nos;
+            const incertezaMn = estimada ? posicao.raio_metros / 1852 : 0;
+            if (velocidade == null && trecho.percurso_anterior_mn > incertezaMn) {
+                const anterior = estimada ? pontoAisDaViagem(payload.posicao, partida)
+                    : historicoAisDaViagem(payload, partida).at(-1);
+                if (anterior && anterior.hora === Date.parse(trecho.inicio_media_utc) && anterior.hora < ponto.hora) {
+                    velocidade = trecho.percurso_anterior_mn * 3600000 / (ponto.hora - anterior.hora);
+                    dados.media = true;
+                }
+            }
+            if (!Number.isFinite(velocidade) || velocidade < 0.05 || velocidade > 102.2) {
+                return { ...dados, aviso: 'Sem velocidade válida ou deslocamento suficiente para calcular a chegada.' };
+            }
+            const chegada = ponto.hora + dados.distancia / velocidade * 3600000;
+            if (!Number.isFinite(new Date(chegada).getTime()) || chegada <= agora) {
+                return { ...dados, aviso: 'A previsão do último ponto já passou. Aguardando nova posição.' };
+            }
+            return { ...dados, velocidade, chegada, minutos: Math.ceil((chegada - agora) / 60000),
+                idade: Math.floor((agora - ponto.hora) / 60000) };
+        }
+
+        function montarChegadaMapaAis(payload, embarque, item) {
+            const calculo = calcularChegadaMapaAis(payload, embarque);
+            const destino = calculo.destino ? ' · ' + escaparHtml(calculo.destino) + (calculo.destinoAis ? ' (destino AIS)' : '') : '';
+            const numeroLocal = valor => valor.toLocaleString('pt-BR', { maximumFractionDigits: 1 });
+            const distancia = calculo.distancia > 0
+                ? item('Distância do último ponto', numeroLocal(calculo.distancia) + ' milhas náuticas') : '';
+            const origem = calculo.estimada ? 'Posição estimada' : 'Sinal AIS confirmado';
+            const nota = calculo.aviso || origem + ' há ' + formatarDuracaoMapaAis(calculo.idade) +
+                ' · Velocidade constante, sem escalas ou esperas.';
+            const itens = calculo.chegada
+                ? item('Chegada calculada · Brasília', formatarDataRastreamentoApi(new Date(calculo.chegada).toISOString())) +
+                    item('Tempo restante', formatarDuracaoMapaAis(calculo.minutos)) + distancia +
+                    item(calculo.media ? 'Velocidade média estimada' : 'Velocidade informada', numeroLocal(calculo.velocidade) + ' nós')
+                : distancia;
+            return '<section class="posicao-api-programacao posicao-api-chegada" data-chegada-calculada>' +
+                '<div class="posicao-api-programacao-topo"><span class="posicao-api-titulo">Previsão de chegada' + destino + '</span>' +
+                    '<span class="posicao-api-fonte">' + escaparHtml(nota) + '</span></div>' +
+                (itens ? '<div class="posicao-api-grid">' + itens + '</div>' : '') + '</section>';
+        }
+
         function montarPosicaoNavioApiHtml(payload, mostrarMapa = false, embarque = {}, rota = null) {
             var navio = (payload && payload.navio) || {};
             var posicao = (payload && payload.posicao) || {};
@@ -5514,6 +5589,7 @@
                 (comMapa ? '<section class="posicao-api-programacao" data-programacao-ais aria-live="polite"></section>' : '') +
                 avisoSinal +
                 painelEstimativa +
+                (comMapa ? montarChegadaMapaAis(payload, embarque, item) : '') +
                 (mostrarMapa && (detalhesTecnicos || painelFontes)
                     ? '<div class="posicao-api-detalhes">' + detalhesTecnicos + painelFontes + '</div>' : detalhesTecnicos) +
                 (comMapa ? montarResumoRotaAisHtml(rota, !rotaCadastrada) + montarMapaAisHtml(estimativa, rota, true) : '') +
@@ -5620,14 +5696,22 @@
             mapa.setView(coordenadas, Math.max(2, Math.min(6, Math.floor(Math.log2(1 / alcance)))), { animate: false });
         }
 
+        function formatarDuracaoMapaAis(minutos) {
+            if (minutos < 1) return 'menos de 1 minuto';
+            if (minutos < 60) return minutos + (minutos === 1 ? ' minuto' : ' minutos');
+
+            const dias = Math.floor(minutos / 1440);
+            const horas = Math.floor((minutos % 1440) / 60);
+            const restantes = minutos % 60;
+            const parteDias = dias ? dias + (dias === 1 ? ' dia' : ' dias') : '';
+            const parteHora = [horas ? horas + 'h' : '', restantes ? restantes + 'min' : ''].filter(Boolean).join(' ');
+            return [parteDias, parteHora].filter(Boolean).join(', ');
+        }
+
         function rotuloPosicaoMapaAis(nomeNavio, tipo, horario) {
             const rotulo = document.createElement('span');
             const instante = Date.parse(horario);
-            let idade = '';
-            if (Number.isFinite(instante)) {
-                const minutos = Math.max(0, Math.floor((Date.now() - instante) / 60000));
-                idade = minutos ? new Intl.RelativeTimeFormat('pt-BR').format(-minutos, 'minute') : 'há menos de 1 minuto';
-            }
+            const idade = Number.isFinite(instante) ? 'há ' + formatarDuracaoMapaAis(Math.floor((Date.now() - instante) / 60000)) : '';
             rotulo.className = 'posicao-api-rotulo-mapa';
             rotulo.textContent = [nomeNavio || 'Navio', idade].filter(Boolean).join('\n');
             rotulo.setAttribute('aria-label', [nomeNavio || 'Navio', tipo, idade].filter(Boolean).join(', '));

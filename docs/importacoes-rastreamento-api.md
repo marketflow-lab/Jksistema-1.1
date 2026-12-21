@@ -63,8 +63,9 @@ A versão web oferece links oficiais para a consulta manual.
 disponíveis e abre o satélite 2D com origem, posição mais recente e destino
 enquadrados quando a rota está disponível. O cabeçalho mostra o navio, a rota
 cadastrada, o horário do sinal e a fonte. Os detalhes técnicos e as fontes
-consultadas podem ser expandidos. No mapa, o rótulo do navio mostra o nome e
-a idade em minutos do ponto. Sinais
+consultadas podem ser expandidos. No mapa e no globo 3D, cada marcador mostra
+o nome do navio e o tempo desde o sinal confirmado ou a estimativa. O tempo
+aparece como “há 15 minutos”, “há 5h 29min” ou “há 9 dias, 17h 22min”. Sinais
 com mais de 24 horas são destacados e têm um link para conferência no mapa
 público. A foto identificada pelo IMO fica no cartão e no detalhe do embarque.
 
@@ -113,6 +114,26 @@ pontos a partir desse dia no horário de Brasília. Entre os pontos, o percurso
 é calculado pela rede marítima e pode diferir das escalas do armador. A trilha
 AIS mostra apenas posições confirmadas. O cálculo da rota usa a rede local
 e os pontos que o rastreamento já retornou.
+
+## Previsão de chegada pela velocidade
+
+O mapa mostra a chegada calculada no horário de Brasília, o tempo restante
+no momento da consulta, a distância marítima desde o último ponto e a
+velocidade usada. O destino é o porto cadastrado no embarque. Se o campo
+estiver vazio, o JK identifica o destino do sinal AIS quando possível e
+indica essa origem no título. Um nome preenchido e ambíguo exige correção.
+
+A conta parte do horário da posição mais recente, confirmada ou estimada.
+O JK soma a esse horário o tempo de navegação, em horas, obtido ao dividir
+as milhas náuticas até o destino pela velocidade em nós. A rede marítima
+permite calcular esse trecho mesmo sem porto de origem. A distância inclui
+a aproximação entre o fim da rede e o porto.
+
+Quando falta a velocidade do ponto, o JK tenta estimar a média entre as duas
+últimas posições da viagem e identifica essa média no painel. Se o navio
+estiver parado, faltarem dados ou a hora projetada já tiver passado, o
+painel explica o motivo. A projeção considera velocidade constante, sem
+escalas ou esperas. A previsão da armadora e a ETA do AIS continuam separadas.
 
 ## Programação do embarque e satélite
 
@@ -191,9 +212,16 @@ estado de navegacao, horario do ultimo sinal, destino e ETA informados pelo AIS.
 No modo `mapa=1`, `posicao` contém o ponto confirmado selecionado e
 `trajeto` lista os pontos confirmados em ordem de horário. Quando houver
 uma estimativa mais recente, `posicao_estimada` inclui a fonte, a hora,
-as coordenadas e `raio_metros`. Quando `porto_destino` é enviado no modo
+as coordenadas, `raio_metros` e, quando disponíveis, `velocidade_nos` e
+`status_navegacao`. Quando `porto_destino` é enviado no modo
 mapa, `comparacao_destino` inclui os portos identificados e um estado entre
 `mesmo_porto`, `portos_distintos` e `indeterminado`.
+
+No modo mapa, `porto_destino=` permite usar o destino AIS. Se o parâmetro
+for omitido, o retorno mantém o formato anterior. Com porto identificado
+e caminho disponível, `trecho_destino` traz `referencia` (`posicao` ou
+`posicao_estimada`) e `distancia_mn`. Para o cálculo da média, também pode
+trazer `inicio_media_utc` e `percurso_anterior_mn`.
 
 A programação da Yang Ming usa a mesma autenticação do JK. O retorno
 `programacao` contém a fonte, o horário da consulta e, quando encontrados,

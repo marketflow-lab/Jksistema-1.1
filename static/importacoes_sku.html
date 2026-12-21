@@ -7,6 +7,7 @@
     <script src="/auth.js?v=20260828-cadastro-fotos-lojas-v1"></script>
     <script src="/cache-persistente.js?v=20261112-margens-paralelas-v1"></script>
     <script src="/medias_compras/importacoes-custo-simulado.js?v=20261112-sem-cubagem-v1"></script>
+    <script src="/medias_compras/importacoes-preco-sku.js?v=1"></script>
     <script src="/medias_compras/importacoes-cache-custos.js?v=20261112-margens-v1"></script>
     <script src="/medias_compras/importacoes-cache-margens.js?v=20261112-margens-v1"></script>
     <style>
@@ -581,7 +582,8 @@
             cursor: pointer;
         }
 
-        .kv.prop .value::after {
+        .kv.prop .value::after,
+        .kv.preco-usd[role="button"] .value::after {
             content: ' \270e';
             font-size: 0.75rem;
             opacity: 0.65;
@@ -602,7 +604,8 @@
             font-size: 1.08rem;
         }
 
-        .kv.prop input.prop-input {
+        .kv.prop input.prop-input,
+        .kv.preco-usd input {
             width: 100%;
             background: rgba(8, 4, 14, 0.9);
             border: 1px solid #d063b9;
@@ -613,6 +616,17 @@
             padding: 4px 7px;
             outline: none;
             box-shadow: 0 0 0 2px rgba(176, 80, 164, 0.35);
+        }
+
+        .kv.preco-usd[role="button"] { cursor: pointer; }
+        .kv.preco-usd[role="button"]:hover { border-color: #66bcff; }
+        .kv.preco-usd:focus-visible { outline: 2px solid #66bcff; }
+        .kv.preco-usd input {
+            box-sizing: border-box;
+            user-select: text;
+            border-color: #66bcff;
+            color: #efffff;
+            box-shadow: 0 0 0 2px #3986c344;
         }
 
         .section-grid {
@@ -863,7 +877,7 @@
                     <div class="kv-grid">
                         <div class="kv sku" data-card-id="kv_sku"><div class="label">SKU</div><div id="vSku" class="value">-</div></div>
                         <div class="kv prop" data-card-id="kv_prop"><div class="label">Proporção</div><div id="vProp" class="value">-</div></div>
-                        <div class="kv" data-card-id="kv_valor_dolar"><div class="label">Valor em dólar</div><div id="vDolar" class="value">-</div></div>
+                        <div class="kv preco-usd" data-card-id="kv_valor_dolar"><div class="label">Valor em dólar</div><div id="vDolar" class="value">-</div></div>
                         <div class="kv" data-card-id="kv_valor_total_dolar"><div class="label">Total em Dólar</div><div id="vValorTotalDolar" class="value">-</div></div>
                         <div class="kv" data-card-id="kv_valor_total_reais"><div class="label">Valor total em reais</div><div id="vValorTotalBrl" class="value">-</div></div>
                         <div class="kv cost" data-card-id="kv_custo_total_produto"><div class="label">Custo total do produto</div><div id="vCustoTotalProduto" class="value">-</div></div>
@@ -1010,6 +1024,10 @@
         }
 
         async function dadosSkuAposMutacao(contexto) {
+            // Uma leitura iniciada antes do Enter só pode voltar à tela se a gravação falhar.
+            if (contexto?.gravacaoPreco) {
+                try { await contexto.gravacaoPreco; } catch (_erro) {}
+            }
             if (!dadosSkuVigentes(contexto) && detalheSkuVigente(contexto) && contexto.mutacaoAnalise) {
                 // O fetch publica a revisão antes de entregar o recibo do próprio PATCH.
                 try { await contexto.mutacaoAnalise; } catch (_erro) {}
@@ -1198,6 +1216,66 @@
             card.ondblclick = (ev) => {
                 if (ev.target === elValor) return;
                 iniciarEdicao(ev);
+            };
+        }
+
+        function configurarPrecoSku(lista, valor) {
+            const card = document.querySelector('.kv.preco-usd');
+            const exibicao = document.getElementById('vDolar');
+            const contexto = contextoDetalheSku;
+            if (!card || !exibicao || !contexto) return;
+            const loja = String(lista.store_id || '').trim();
+            const editavel = !lista.unida_em_lista_id;
+            card.tabIndex = editavel ? 0 : -1;
+            card.title = editavel ? 'Editar preço unitário em dólar' : 'Lista unida, disponível apenas para consulta';
+            if (editavel) card.setAttribute('role', 'button');
+            else card.removeAttribute('role');
+            card.onkeydown = evento => {
+                if (evento.target === card && ['Enter', ' '].includes(evento.key)) {
+                    evento.preventDefault();
+                    card.click();
+                }
+            };
+            card.onclick = () => {
+                if (!editavel || card.querySelector('input')) return;
+                if (!dadosSkuVigentes(contexto)) {
+                    setErro('A lista mudou. Atualize o SKU para conferir o preço.');
+                    return;
+                }
+                window.JKImportacoesPrecoSku.editar({
+                    campo: card, exibicao, sku: contexto.sku, loja, valor, setErro,
+                    async salvar(preco) {
+                        if (!dadosSkuVigentes(contexto) || contexto.gravacaoPreco) {
+                            setErro('A lista mudou. Confira o preço e tente novamente.');
+                            return;
+                        }
+                        const anterior = exibicao.textContent;
+                        exibicao.textContent = fmtPrecoUnitarioUsd(preco.valor_unitario_usd);
+                        statusCacheSku('Salvando preço…');
+                        try {
+                            contexto.gravacaoPreco = consultarJsonDetalheSku('/api/medias-compras/listas-pedidos/' +
+                                encodeURIComponent(contexto.listaId), contexto, {
+                                method: 'PUT', headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ preco_sku: preco }),
+                                mensagemTimeout: 'Não foi possível confirmar o preço a tempo. Atualize o SKU para conferir.',
+                            });
+                            const resposta = await contexto.gravacaoPreco;
+                            if (!detalheSkuVigente(contexto)) return;
+                            const salvo = window.JKImportacoesPrecoSku.confirmar(resposta, preco);
+                            setText('vValorTotalDolar', fmtUsd(salvo.total_usd));
+                            setText('vValorTotalBrl', ultimaCotacaoBase > 0 ? fmtBRL(salvo.total_usd * ultimaCotacaoBase) : '-');
+                            statusCacheSku('Preço salvo. Atualizando custos e margens…');
+                            void carregarDetalheSku({ precoAlterado: salvo });
+                        } catch (erro) {
+                            if (!detalheSkuVigente(contexto)) return;
+                            exibicao.textContent = anterior;
+                            statusCacheSku('');
+                            setErro(erro.message || 'Não foi possível salvar o preço em dólar.');
+                        } finally {
+                            contexto.gravacaoPreco = null;
+                        }
+                    },
+                });
             };
         }
 
@@ -1785,6 +1863,12 @@
             const n = getNumber(val);
             if (n === null) return String(val || '-');
             return n.toLocaleString('en-US', { style: 'currency', currency: 'USD' });
+        }
+
+        function fmtPrecoUnitarioUsd(valor) {
+            return valor == null ? '-' : valor.toLocaleString('en-US', {
+                style: 'currency', currency: 'USD', maximumFractionDigits: 6,
+            });
         }
 
         function fmtBRL(val) {
@@ -2670,8 +2754,9 @@
             setNcmDescricao(ncmDescricao || '-');
             setText('vCest', cest);
             atualizarCustoCadastroSku(cad);
-            setText('vDolar', fmtUsd(valorDolar));
             const valorUnitarioDolarNum = getNumber(valorDolar);
+            setText('vDolar', fmtPrecoUnitarioUsd(valorUnitarioDolarNum));
+            configurarPrecoSku(lista, valorUnitarioDolarNum);
             const quantidadeNum = getNumber(quantidade);
             const totalDolarInformado = getNumber(valorTotalDolar);
             const valorTotalDolarNum = totalDolarInformado !== null ? totalDolarInformado
@@ -3695,7 +3780,7 @@
             const url = rotaDetalheSku(contexto);
             if (contexto.dadosCompactos) conferirCopiaAnaliseSku(contexto, iniciarOfertasCompactas(contexto), url);
             const atualizacao = consultarDetalheCompacto(url, contexto);
-            if (!contexto.temDados) {
+            if (!contexto.temDados && !contexto.precoAlterado) {
                 void consultarJsonDetalheSku(url + '?somente_salvos=true', contexto, {
                     salvarCache: false, timeoutMs: 5000,
                 }).then(async dados => {
@@ -3988,15 +4073,16 @@
             return null;
         }
 
-        async function carregarDetalheSku({ preservarMargem = false } = {}) {
+        async function carregarDetalheSku({ preservarMargem = false, precoAlterado = null } = {}) {
+            if (!precoAlterado && contextoDetalheSku?.gravacaoPreco && detalheSkuVigente(contextoDetalheSku)) return;
             cancelarTemporizadorAnaliseSku();
             clearTimeout(temporizadorRevisaoAnaliseSku);
             const { listaId, sku } = getParams();
             const candidato = window.JKCachePersistente?.contexto();
             const anterior = contextoDetalheSku;
-            const preservar = anterior && anterior.listaId === listaId && anterior.sku === normSku(sku)
+            const preservar = !precoAlterado && anterior && anterior.listaId === listaId && anterior.sku === normSku(sku)
                 && (dadosSkuVigentes(anterior) || (preservarMargem && detalheSkuVigente(anterior)));
-            const contexto = { geracao: ++geracaoDetalheSku, listaId, sku: normSku(sku),
+            const contexto = { geracao: ++geracaoDetalheSku, listaId, sku: normSku(sku), precoAlterado,
                 persistencia: window.JKCachePersistente?.vigente(candidato) ? candidato : null,
                 restaurado: !!(preservar && anterior.restaurado), temDados: !!(preservar && anterior.temDados),
                 snapshot: preservar ? anterior.snapshot : null,
@@ -4011,6 +4097,7 @@
                 storeId: preservar ? anterior.storeId : null,
                 lojaNome: preservar ? anterior.lojaNome : null };
             contextoDetalheSku = contexto;
+            if (precoAlterado) configurarPrecoSku(precoAlterado, precoAlterado.valor_unitario_usd);
             controladoresDetalheSku.forEach(controller => controller.abort());
             analiseComplementosPronta = false;
             if (contexto.dadosCompactos) marcarMargensCompactas(contexto, true);
@@ -4037,7 +4124,7 @@
             try {
                 setErro('');
                 statusAnaliseSku('');
-                if (!contexto.temDados) {
+                if (!contexto.temDados && !precoAlterado) {
                     try {
                         if (!await restaurarCacheCompacto(contexto)) await restaurarCacheSku(contexto);
                     } catch (_cacheError) { contexto.restaurado = false; contexto.snapshot = null; }
@@ -4159,7 +4246,7 @@
                     }
                 }
             } finally {
-                if (detalheSkuVigente(contexto) && !await dadosSkuAposMutacao(contexto)) {
+                if (!await dadosSkuAposMutacao(contexto) && detalheSkuVigente(contexto)) {
                     statusCacheSku('Os dados mudaram durante a consulta. Abra o SKU novamente para atualizar.');
                 }
             }

@@ -104,7 +104,7 @@ const itens = [
           { nome: 'Loja sem saldo', store_id: 'store-sem-saldo' },
         ] });
       }
-      if (url.pathname === '/api/medias-compras/preferencias-skus-ocultos') return route.fulfill({ json: { skus_ocultos: [] } });
+      if (url.pathname === '/api/medias-compras/preferencias-skus-ocultos') return route.fulfill({ json: { store_id: url.searchParams.get('store_id'), skus_ocultos: [] } });
       if (url.pathname === '/api/medias-compras/visao') {
         const storeId = url.searchParams.get('store_id');
         const ciclo = Number(url.searchParams.get('ciclo_compra_dias'));

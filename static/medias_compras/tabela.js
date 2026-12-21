@@ -116,7 +116,6 @@
             ocultarBalaoEstoqueEmTransito();
             const titulo = document.getElementById('tituloTabela');
             const statusOcultados = document.getElementById('statusOcultados');
-            const btnAbaOcultados = document.getElementById('btnAbaOcultados');
             const secaoTabelaPrincipal = document.getElementById('secaoTabelaPrincipal');
             const secaoListasPedidos = document.getElementById('secaoListasPedidos');
             document.getElementById('planejamentoPolitica')?.classList.toggle('hidden', abaAtual === 'listas_pedidos');
@@ -127,12 +126,12 @@
             const pesquisaAtiva = Boolean(obterPesquisaSkuNormalizada());
             atualizarControlePesquisaSku();
 
-            if (btnAbaOcultados) {
-                btnAbaOcultados.textContent = "SKU's ocultados (" + numero(ocultadosTodos.length) + ')';
-            }
+            atualizarContadorOcultos();
 
             if (statusOcultados) {
-                let textoStatus = 'Ocultados: ' + numero(ocultadosTodos.length) + ' | Exibidos na lista principal: ' + numero(visiveisTodos.length);
+                const aviso = mensagemSkusOcultos();
+                let textoStatus = aviso || 'Ocultos nesta loja: ' + numero(ocultadosTodos.length) + ' | Exibidos na lista principal: ' + numero(visiveisTodos.length);
+                if (!lojaEspecificaSelecionada() && abaAtual === 'lista') textoStatus = 'Exibidos: ' + numero(visiveisTodos.length) + ' | ' + aviso;
                 if (pesquisaAtiva && abaAtual !== 'listas_pedidos') {
                     const totalFiltrado = abaAtual === 'ocultados' ? ocultados.length : visiveis.length;
                     const totalBase = abaAtual === 'ocultados' ? ocultadosTodos.length : visiveisTodos.length;
@@ -164,7 +163,7 @@
             if (secaoListasPedidos) secaoListasPedidos.classList.add('hidden');
 
             if (abaAtual === 'ocultados') {
-                if (titulo) titulo.textContent = "SKU's ocultados";
+                if (titulo) titulo.textContent = 'SKUs ocultos';
                 renderTabela(colunasMesesAtuais, ocultados, 'ocultados');
                 return;
             }
@@ -311,7 +310,10 @@
             tds.push('<td class="num compra-sugerida-cell"><div class="compra-sugerida-valor"><button type="button" class="compra-sugerida-editavel' + classeCompraPositiva + '" data-sku="' + skuCompraCodificado + '" aria-label="Editar sugestão de compra do SKU ' + escaparHtml(i.sku || '') + '">' + numero(compraSugerida) + '</button>' + renderizarSetaTendenciaCompra(i) + '</div>' + renderizarTendenciaCompra(i) + '</td>');
 
             const skuCodificado = encodeURIComponent(String(i.sku || ''));
-            if (modo === 'ocultados') {
+            const avisoOcultos = mensagemSkusOcultos();
+            if (avisoOcultos) {
+                tds.push('<td title="' + escaparHtml(avisoOcultos) + '">&mdash;</td>');
+            } else if (modo === 'ocultados') {
                 tds.push('<td><button type="button" class="btn-success-soft" data-jk-action="reexibir-sku" data-sku="' + skuCodificado + '">Reexibir</button></td>');
             } else {
                 tds.push('<td><button type="button" class="btn-danger-soft btn-icon-action" title="Ocultar SKU" aria-label="Ocultar SKU" data-jk-action="ocultar-sku" data-sku="' + skuCodificado + '">&minus;</button></td>');
@@ -361,7 +363,7 @@
                 tabela.setAttribute('aria-rowcount', '1');
                 tabela.dataset.totalRows = '0';
                 const tr = document.createElement('tr');
-                const mensagemCarregamento = modo === 'ocultados' ? '' : context.modules['visao-carregamento'].obterMensagemVisaoVazia();
+                const mensagemCarregamento = modo === 'ocultados' ? mensagemSkusOcultos() : context.modules['visao-carregamento'].obterMensagemVisaoVazia();
                 const msgVazio = mensagemCarregamento || (obterPesquisaSkuNormalizada()
                     ? 'Nenhum SKU encontrado para a pesquisa.'
                     : (modo === 'ocultados')

@@ -23,11 +23,12 @@ RESOURCES = {
                      "moderations", "claims", "post-purchase", "myfeeds", "trends", "highlights", "user-products"},
     "bling": {"produtos", "pedidos", "nfe", "nfce", "estoques", "depositos", "canais-venda",
               "configuracoes", "naturezas-operacoes", "contatos", "categorias", "logisticas",
-              "formas-pagamentos", "situacoes", "campos-customizados"},
+              "formas-pagamentos", "situacoes", "campos-customizados", "empresas"},
 }
 FORBIDDEN_KEYS = {"access_token", "refresh_token", "client_secret", "authorization", "password"}
 MAX_BYTES = 8 * 1024 * 1024
 SAFE_HEADERS = {"x-format-new", "x-version", "if-match", "if-none-match"}
+_BLING_COMPANY_PATH = "/empresas/me/dados-basicos"
 
 
 def _is_questions_blacklist_post(payload):
@@ -53,6 +54,7 @@ def assert_provider_permission(principal, payload):
         "inventories": {"estoque", "mercado_full"}, "stock": {"estoque", "mercado_full"},
         "user-products": {"estoque", "anuncios_ml", "mercado_full"},
         "estoques": {"estoque", "cadastro", "vendas"}, "depositos": {"estoque", "cadastro", "vendas"},
+        "empresas": {"estoque"},
         "seller-promotions": {"analise_promo", "renovacao_fixa", "favoritos"},
         "pricing-automation": {"analise_promo", "renovacao_fixa", "favoritos", "anuncios_ml"},
     }.get(resource, {"cadastro", "anuncios_ml", "favoritos", "analise_promo", "estoque", "vendas", "integracao"})
@@ -89,6 +91,9 @@ class ProviderTransport:
         if _has_secret(payload.params) or _has_secret(payload.body):
             raise CentralError("central_credential_argument_denied", 400)
         resource = decoded.split("/")[1]
+        if resource == "empresas" and (payload.method != "GET" or path != _BLING_COMPANY_PATH
+                                      or payload.params or payload.headers or payload.body is not None):
+            raise CentralError("central_endpoint_denied", 400)
         questions_blacklist_post = _is_questions_blacklist_post(payload)
         if resource == "users" and not questions_blacklist_post and (payload.method != "GET" or not re.fullmatch(
                 r"/users/(?:me|[0-9]+)(?:/items/search|/shipping_options/free)?", decoded)):
@@ -173,7 +178,7 @@ class ProviderTransport:
 
     def identify(self, credentials):
         provider = credentials["provider"]
-        endpoint = "/users/me" if provider == "mercadolivre" else "/empresas/me/dados-basicos"
+        endpoint = "/users/me" if provider == "mercadolivre" else _BLING_COMPANY_PATH
         guard = self.bling_quota.discovery() if provider == "bling" and self.bling_quota else nullcontext()
         with guard:
             status, headers, raw = self._http("GET", BASES[provider] + endpoint,
@@ -235,5 +240,17 @@ class ProviderTransport:
         elif any(str(credentials.get(key, "")).encode() in raw for key in
                  ("access_token", "refresh_token", "app_secret") if credentials.get(key)):
             raise CentralError("central_sensitive_response_blocked", 502)
+        if status == 200 and payload.provider == "bling" and payload.path == _BLING_COMPANY_PATH:
+            try:
+                data = json.loads(raw)["data"]
+                seller = credentials.get("seller_id")
+                if not isinstance(data, dict) or not seller or data.get("id") != seller:
+                    raise ValueError()
+                public = {key: data.get(key, "") for key in ("id", "nome", "cnpj")}
+                if any(not isinstance(value, str) for value in public.values()):
+                    raise ValueError()
+                raw = json.dumps({"data": public}, ensure_ascii=False).encode()
+            except (KeyError, TypeError, ValueError):
+                raise CentralError("central_account_identity_invalid", 502) from None
         return {"status": status, "body_base64": base64.b64encode(raw).decode(),
                 "headers": {k: v for k, v in headers.items() if k.lower() in ("content-type", "retry-after", "x-version", "etag")}}

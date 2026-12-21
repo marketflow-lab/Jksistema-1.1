@@ -294,11 +294,16 @@ def _salvar_preferencias_colunas_importacoes(client_id: str, preferencias: dict)
     return payload
 
 
-def _arquivo_preferencias_skus_ocultos_medias(client_id: str, username: str) -> str:
-    usuario_slug = re.sub(r"[^0-9A-Za-z._-]+", "_", str(username or "").strip().lower())
-    if not usuario_slug:
-        usuario_slug = "anon"
-    return os.path.join(get_tenant_path(client_id), f"medias_compras_skus_ocultos_{usuario_slug}.json")
+def _arquivo_preferencias_skus_ocultos_medias(client_id: str, username: str, *, store_id: str) -> str:
+    usuario = str(username or "").strip().lower()
+    if not usuario:
+        raise HTTPException(status_code=401, detail="Usuário autenticado indisponível.")
+    if not store_id:
+        raise HTTPException(status_code=400, detail="Selecione uma loja para ocultar SKUs.")
+    # A lista antiga não identifica a loja. Mantenha-a intacta e fora das preferências por loja.
+    chave = json.dumps([usuario, store_id], separators=(",", ":")).encode("utf-8")
+    nome = hashlib.sha256(chave).hexdigest() + ".json"
+    return os.path.join(get_tenant_path(client_id), "medias_skus_ocultos_por_loja", nome)
 
 
 def _normalizar_lista_skus_ocultos(lista: Any) -> list[str]:
@@ -317,43 +322,44 @@ def _normalizar_lista_skus_ocultos(lista: Any) -> list[str]:
     return saida
 
 
-def _carregar_preferencias_skus_ocultos_medias(client_id: str, username: str) -> dict:
-    caminho = _arquivo_preferencias_skus_ocultos_medias(client_id, username)
-    if not os.path.exists(caminho):
-        return {"skus_ocultos": [], "updated_at": None}
+def _carregar_preferencias_skus_ocultos_medias(client_id: str, username: str, *, store_id: str) -> dict:
+    caminho = _arquivo_preferencias_skus_ocultos_medias(client_id, username, store_id=store_id)
     try:
-        with open(caminho, "r", encoding="utf-8") as f:
+        with path_lock_for(caminho), open(caminho, "r", encoding="utf-8") as f:
             dados = json.load(f)
-        if isinstance(dados, dict):
-            skus = _normalizar_lista_skus_ocultos(dados.get("skus_ocultos") or [])
-            return {
-                "skus_ocultos": skus,
-                "updated_at": dados.get("updated_at"),
-            }
-        if isinstance(dados, list):
-            return {
-                "skus_ocultos": _normalizar_lista_skus_ocultos(dados),
-                "updated_at": None,
-            }
-    except Exception:
-        logger.exception("Erro ao carregar SKUs ocultos de mÃƒÂ©dias (tenant=%s, user=%s)", client_id, username)
-    return {"skus_ocultos": [], "updated_at": None}
+    except FileNotFoundError:
+        return {"skus_ocultos": [], "updated_at": None}
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=500, detail="Erro ao carregar SKUs ocultos desta loja.") from exc
+    if not isinstance(dados, dict) or not isinstance(dados.get("skus_ocultos"), list):
+        raise HTTPException(status_code=500, detail="Preferências de SKUs ocultos inválidas.")
+    return {
+        "skus_ocultos": _normalizar_lista_skus_ocultos(dados["skus_ocultos"]),
+        "updated_at": dados.get("updated_at"),
+    }
 
 
-def _salvar_preferencias_skus_ocultos_medias(client_id: str, username: str, skus_ocultos: Any) -> dict:
-    caminho = _arquivo_preferencias_skus_ocultos_medias(client_id, username)
+def _salvar_preferencias_skus_ocultos_medias(
+    client_id: str, username: str, skus_ocultos: Any, *, store_id: str,
+) -> dict:
+    caminho = _arquivo_preferencias_skus_ocultos_medias(client_id, username, store_id=store_id)
     pasta = os.path.dirname(caminho)
-    if pasta and not os.path.exists(pasta):
-        os.makedirs(pasta, exist_ok=True)
+    os.makedirs(pasta, exist_ok=True)
 
     payload = {
         "skus_ocultos": _normalizar_lista_skus_ocultos(skus_ocultos),
         "updated_at": datetime.now().isoformat(timespec="seconds"),
     }
 
-    with open(caminho, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-
+    with path_lock_for(caminho):
+        descriptor, temporario = tempfile.mkstemp(dir=pasta, suffix=".tmp")
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False)
+            os.replace(temporario, caminho)
+        finally:
+            if os.path.exists(temporario):
+                os.unlink(temporario)
     return payload
 
 

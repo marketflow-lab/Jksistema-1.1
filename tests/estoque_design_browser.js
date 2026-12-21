@@ -8,6 +8,8 @@ const { chromium } = require('playwright');
 const root = path.resolve(__dirname, '..');
 const html = fs.readFileSync(path.join(root, 'estoque.html'), 'utf8');
 const navigation = fs.readFileSync(path.join(root, 'static/auth/navigation.js'), 'utf8');
+const cbsCss = fs.readFileSync(path.join(root, 'static/estoque-cbs.css'), 'utf8');
+const cbsScript = fs.readFileSync(path.join(root, 'static/estoque-cbs.js'), 'utf8');
 const origin = 'https://estoque.test';
 const token = 'fixture-estoque-token';
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5RkAAAAASUVORK5CYII=', 'base64');
@@ -92,6 +94,51 @@ async function noPageOverflow(page) {
 async function scenario(browser, options = {}) {
   const page = await browser.newPage({ viewport: options.viewport || { width: 1440, height: 1000 } });
   const state = { requests: [], errors: [], unexpected: [], routeErrors: [], apiBodies: [], rows: options.rows || fixtureRows() };
+  const cbsCompany = { id: '12345678000199', nome: 'Empresa CBS A', cnpj: '12345678000199' };
+  if (options.cbsQuickStart) {
+    Object.assign(cbsCompany, {
+      nome: 'Comercial de Peças Teste Ltda.',
+      lojas: ['JK Peças'],
+      identificacao: 'nfe_mercado_livre',
+    });
+  }
+  const cbsResult = {
+    id: 'aabbccddeeff00112233445566778899', empresa_id: cbsCompany.id, nome_empresa: cbsCompany.nome, cnpj: cbsCompany.cnpj,
+    modo: 'atual', estado: 'executando', criado_em: '2026-12-15T13:00:00Z',
+    data_inicio: '2024-01-01', data_fim: '2026-12-15',
+    progresso: { etapa: 'notas', mensagem: 'Consultando NF-e', total_skus: 2, skus_analisados: 1 },
+    parametros_fiscais: { regime: 'lucro_presumido', recuperaveis: ['ICMS'] },
+    estoque_full: { fonte: 'mercado_livre', estado: 'parcial', consultado_em: '2026-12-15T13:00:00Z', contas_consultadas: 1, contas_total: 2, skus_pendentes: 2, unidades_sem_sku: '5' },
+    indicadores: { valor_total: '12900', credito_total: '1193.25', cobertura: '50', total_skus: 2, skus_sem_valor: 1, parcial: true },
+    linhas: [{
+      sku: '001', descricao: 'Produto CBS', ncm: '12345678', classificacao_monofasica: 'sim',
+      saldo_proprio: '500', saldo_full: '100', quantidade_total: '600', numero_nfe: '12',
+      full_status: 'confirmado', full_atualizado_em: '2026-12-15T13:00:00Z',
+      data_nfe: '2026-12-10', chave: '12345678901234567890123456789012345678901234',
+      cst_pis: '04', cst_cofins: '04', custo_unitario: '21.5', credito_potencial: '1193.25',
+      xml_localizado: true, xml_validado: true, situacao_documental: 'validada', situacao_fiscal: 'elegivel',
+      valor_mercadoria: '20000', tributos: { ICMS: '800' }, tributos_recuperaveis: ['ICMS'],
+    }],
+  };
+  if (options.cbsQuickStart) {
+    cbsResult.estado = 'concluida';
+    cbsResult.indicadores.credito_total = '0.00';
+    cbsResult.indicadores.credito_calculado = false;
+    cbsResult.indicadores.valor_calculado = true;
+    cbsResult.parametros_fiscais = { regime: 'desconhecido', pis_cofins_2026: 'desconhecido' };
+    Object.assign(cbsResult.linhas[0], {
+      saldo_full: null, full_status: 'pendente', quantidade_total: null, quantidade_valorada: '500',
+      credito_potencial: null, situacao_fiscal: 'pendente',
+    });
+  }
+  if (options.cbsLegacy) {
+    Object.assign(cbsResult, {
+      estado: 'interrompida', recalculo_necessario: true,
+      estoque_full: { fonte: 'bling_legado', estado: 'recalcular' },
+    });
+    Object.assign(cbsResult.linhas[0], { saldo_full: null, quantidade_total: null, full_status: 'pendente' });
+  }
+  let cbsCreated = Boolean(options.cbsLegacy);
   const inventoryGate = deferred();
   const inventoryStarted = deferred();
   const photoGate = deferred();
@@ -121,6 +168,8 @@ async function scenario(browser, options = {}) {
         const loader = options.media === false ? '' : `document.write('<script src="/auth/navigation.js"><\\/script>');`;
         return await route.fulfill({ contentType: 'application/javascript; charset=utf-8', body: script + loader });
       }
+      if (url.pathname === '/estoque-cbs.css') return await route.fulfill({ contentType: 'text/css; charset=utf-8', body: cbsCss });
+      if (url.pathname === '/estoque-cbs.js') return await route.fulfill({ contentType: 'application/javascript; charset=utf-8', body: cbsScript });
       if (url.pathname === '/auth/navigation.js') return await route.fulfill({ contentType: 'application/javascript; charset=utf-8', body: navigation });
       if (['/ncm-sync.js', '/global-status.js', '/ia-sidebar.js'].includes(url.pathname)) return await route.fulfill({ contentType: 'application/javascript', body: '' });
       if (url.pathname === '/assets/estoque-stockroom.png' || url.hostname === 'fixture-images.test') return await route.fulfill({ contentType: 'image/png', body: png });
@@ -131,6 +180,56 @@ async function scenario(browser, options = {}) {
         inventoryStarted.resolve();
         if (options.delayInventory) await inventoryGate.promise;
         return await json(route, options.failInventory ? { detail: 'erro fixture' } : state.rows, options.failInventory ? 500 : 200);
+      }
+      if (url.pathname === '/api/estoque/cbs/empresas') return await json(route, {
+        empresas: [
+          cbsCompany,
+          { id: '98765432000100', nome: 'Empresa CBS B', cnpj: '98765432000100' },
+        ],
+        pendencias: [{ mensagem: 'Conta C precisa renovar a conexão Bling.' }],
+        periodo_padrao: { data_inicio: '2024-01-01', data_fim: options.cbsInventoryAvailable ? '2026-12-31' : '2026-12-14' },
+        inventario_disponivel: Boolean(options.cbsInventoryAvailable),
+      });
+      if (url.pathname === '/api/estoque/cbs/consultas') {
+        if (request.method() === 'POST') {
+          const payload = request.postDataJSON();
+          assert.strictEqual(payload.empresa_id, '12345678000199');
+          assert.strictEqual(payload.modo, 'atual');
+          assert.strictEqual(payload.data_fim, '2026-12-14');
+          assert.strictEqual(payload.cbs_regular_2027, null);
+          if (options.cbsQuickStart) {
+            assert.strictEqual(payload.data_inicio, '2024-01-01');
+            assert.strictEqual(payload.regime, 'desconhecido');
+            assert.strictEqual(payload.pis_cofins_2026, 'desconhecido');
+            assert.strictEqual(payload.recuperaveis, null);
+            assert(!('inventario' in payload || 'ajustes_aquisicao' in payload));
+          } else {
+            assert.strictEqual(payload.data_inicio, '2024-03-01');
+            assert.strictEqual(payload.regime, 'lucro_presumido');
+            assert.deepStrictEqual(payload.recuperaveis, ['ICMS']);
+          }
+          cbsCreated = true;
+          return await json(route, cbsResult);
+        }
+        const companyId = url.searchParams.get('empresa_id');
+        assert(['12345678000199', '98765432000100'].includes(companyId));
+        return await json(route, { consultas: cbsCreated && companyId === '12345678000199' ? [cbsResult] : [] });
+      }
+      if (url.pathname === '/api/estoque/cbs/consultas/aabbccddeeff00112233445566778899') return await json(route, cbsResult);
+      if (url.pathname === '/api/estoque/cbs/consultas/aabbccddeeff00112233445566778899/interromper') {
+        assert.strictEqual(request.method(), 'POST');
+        cbsResult.estado = 'interrompida';
+        return await json(route, cbsResult);
+      }
+      if (url.pathname === '/api/estoque/cbs/consultas/aabbccddeeff00112233445566778899/retomar') {
+        assert.strictEqual(request.method(), 'POST');
+        cbsResult.estado = 'concluida';
+        cbsResult.indicadores.parcial = false;
+        Object.assign(cbsResult.estoque_full, { estado: 'confirmado', contas_consultadas: 2, skus_pendentes: 0, unidades_sem_sku: '0' });
+        return await json(route, cbsResult);
+      }
+      if (url.pathname === '/api/estoque/cbs/consultas/aabbccddeeff00112233445566778899/exportar') {
+        return await route.fulfill({ contentType: 'text/csv; charset=utf-8', body: 'SKU;NCM\n001;12345678\n' });
       }
       if (url.pathname === '/api/estoque/sync/progress') return await json(route, { active: false });
       if (url.pathname === '/api/estoque/serie-retroativa') {
@@ -259,10 +358,15 @@ async function verifyRequests(state) {
     await page.keyboard.press('Home');
     assert.strictEqual(await page.locator('#tabAtual').getAttribute('aria-selected'), 'true');
     await page.keyboard.press('End');
-    assert.strictEqual(await page.locator('#tabHistorico').getAttribute('aria-selected'), 'true');
+    assert.strictEqual(await page.locator('#tabCbs').getAttribute('aria-selected'), 'true');
+    await page.waitForFunction(() => document.querySelectorAll('#cbsEmpresa option').length === 3);
+    assert.strictEqual(
+      await page.locator('#cbsEmpresa option[value="12345678000199"]').textContent(),
+      'Empresa CBS A · 12.345.678/0001-99'
+    );
     await page.keyboard.press('ArrowRight');
     assert.strictEqual(await page.locator('#tabAtual').getAttribute('aria-selected'), 'true');
-    checks += 6;
+    checks += 7;
 
     await page.setViewportSize({ width: 390, height: 844 });
     await noPageOverflow(page);
@@ -272,8 +376,120 @@ async function verifyRequests(state) {
     await page.locator('#tabHistorico').click();
     await noPageOverflow(page);
     checks += 2;
+
+    await page.locator('#tabCbs').click();
+    await page.locator('#cbsEmpresa').selectOption('12345678000199');
+    await page.waitForFunction(() => !document.querySelector('#cbsIniciar').disabled);
+    assert(!await page.locator('#estoqueLojasEscopo').isVisible());
+    assert(!await page.locator('#cbsModo').isVisible());
+    assert(!await page.locator('#cbsInventario').isVisible());
+    assert(!await page.locator('#cbsAjustes').isVisible());
+    assert(await page.locator('#cbsModo option[value="inventario_2026"]').evaluate(option => option.disabled));
+    assert(await page.locator('#cbsModo option[value="definitivo"]').evaluate(option => option.disabled));
+    assert((await page.locator('#cbsModoAjuda').textContent()).includes('Full vem da API do Mercado Livre'));
+    await page.locator('#cbsRevisarFiscal').click();
+    assert(await page.locator('#cbsRegime').evaluate(control => control === document.activeElement));
+    await page.locator('#cbsInicio').fill('2024-03-01');
+    assert((await page.locator('#cbsPeriodoAjuda').textContent()).includes('01/03/2024'));
+    await page.locator('#cbsRegime').selectOption('simples');
+    assert(await page.locator('#cbsRegular').isDisabled());
+    assert.strictEqual(await page.locator('#cbsRegular').inputValue(), 'false');
+    await page.locator('#cbsRegime').selectOption('simples_hibrido');
+    assert(await page.locator('#cbsRegular').isDisabled());
+    assert.strictEqual(await page.locator('#cbsRegular').inputValue(), 'true');
+    await page.locator('#cbsRegime').selectOption('lucro_presumido');
+    assert.strictEqual(await page.locator('#cbsRegular').inputValue(), '');
+    await page.locator('#cbsRecuperaveisConfirmados').check();
+    await page.locator('#cbsRecuperaveis input[value="ICMS"]').check();
+    await page.locator('#cbsIniciar').click();
+    await page.waitForFunction(() => document.querySelector('#cbsResultadoAjuda').textContent.includes('Resultados parciais'));
+    assert((await page.locator('#cbsIndicadores').textContent()).includes('1.193,25'));
+    const fonteFull = await page.locator('#cbsFonteFull').textContent();
+    assert(fonteFull.includes('Fonte do Full: Mercado Livre'));
+    assert(fonteFull.includes('Conferência do Full parcial') && fonteFull.includes('1 de 2 contas consultadas'));
+    assert(fonteFull.includes('15/12/2026') && fonteFull.includes('2 SKUs com Full pendente'));
+    assert(fonteFull.includes('5 unidades Full sem vínculo com SKU'));
+    await page.locator('#cbsFiltroSku').fill('002');
+    assert.strictEqual(await page.locator('#cbsLinhas tr').count(), 0);
+    await page.locator('#cbsFiltroSku').fill('001');
+    assert.strictEqual(await page.locator('#cbsLinhas tr td').first().textContent(), '001');
+    await page.getByRole('button', { name: 'Detalhes do SKU 001' }).click();
+    assert((await page.locator('#cbsDetalhe').textContent()).includes('12345678901234567890123456789012345678901234'));
+    assert((await page.locator('#cbsMemoria').textContent()).includes('20.000,00'));
+    assert((await page.locator('#cbsDetalheCampos').textContent()).includes('Conferência do FullAPI do Mercado Livre'));
+    await page.locator('#cbsDetalhe').getByRole('button', { name: 'Fechar' }).click();
+    await page.locator('#cbsInterromper').click();
+    await page.waitForFunction(() => document.querySelector('#cbsProgressoTexto').textContent.includes('Interrompida'));
+    await page.locator('#cbsAtualizar').click();
+    await page.locator('#cbsRetomar').click();
+    await page.waitForFunction(() => document.querySelector('#cbsProgressoTexto').textContent.includes('Consulta concluída'));
+    assert((await page.locator('#cbsFonteFull').textContent()).includes('Full conferido'));
+    const [csv] = await Promise.all([page.waitForEvent('download'), page.locator('#cbsExportar').click()]);
+    assert.strictEqual(csv.suggestedFilename(), 'credito-cbs-aabbccddeeff00112233445566778899.csv');
+    await noPageOverflow(page);
+    await screenshot(page, 'estoque-cbs');
+    await page.locator('#cbsEmpresa').selectOption('98765432000100');
+    await page.waitForFunction(() => document.querySelector('#cbsStatus').textContent.includes('Nenhuma consulta'));
+    assert(!await page.locator('#cbsResultados').isVisible());
+    assert(!await page.locator('#cbsLinhas tr').isVisible());
+    assert.strictEqual(await page.locator('#cbsRegime').inputValue(), 'desconhecido');
+    await page.locator('#cbsEmpresa').selectOption('12345678000199');
+    await page.waitForFunction(() => document.querySelector('#cbsRegime').value === 'lucro_presumido');
+    assert(await page.locator('#cbsRecuperaveis input[value="ICMS"]').isChecked());
+    checks += 30;
     await verifyRequests(state);
     await page.close();
+
+    const quick = await scenario(browser, { cbsQuickStart: true, viewport: { width: 390, height: 844 } });
+    await quick.page.locator('#tabCbs').click();
+    await quick.page.locator('#cbsEmpresa').selectOption({ label: 'JK Peças · Comercial de Peças Teste Ltda. · 12.345.678/0001-99' });
+    assert.strictEqual(await quick.page.locator('#cbsEmpresa').inputValue(), '12345678000199');
+    await quick.page.waitForFunction(() => !document.querySelector('#cbsIniciar').disabled);
+    assert(!await quick.page.locator('#cbsInicio').isVisible());
+    assert(!await quick.page.locator('#cbsRegime').isVisible());
+    assert(!await quick.page.locator('#cbsConexoesItens').isVisible());
+    assert((await quick.page.locator('#cbsFiscalAjuda').textContent()).includes('Você já pode consultar o estoque'));
+    await screenshot(quick.page, 'estoque-cbs-consulta-simples-mobile');
+    await quick.page.locator('#cbsIniciar').click();
+    await quick.page.waitForFunction(() => document.querySelector('#cbsCreditoAjuda').textContent.includes('revise os dados fiscais'));
+    const quickMetrics = quick.page.locator('#cbsIndicadores');
+    assert((await quickMetrics.textContent()).includes('12.900,00'));
+    assert((await quickMetrics.textContent()).includes('A confirmar'));
+    await quick.page.getByRole('button', { name: 'Detalhes do SKU 001' }).click();
+    assert((await quick.page.locator('#cbsDetalheCampos').textContent()).includes('Quantidade com valor estimado500'));
+    await noPageOverflow(quick.page);
+    await verifyRequests(quick.state);
+    await quick.page.close();
+    checks += 9;
+
+    const inventory = await scenario(browser, { cbsInventoryAvailable: true });
+    await inventory.page.locator('#tabCbs').click();
+    await inventory.page.locator('#cbsEmpresa').selectOption('12345678000199');
+    await inventory.page.waitForFunction(() => !document.querySelector('#cbsIniciar').disabled);
+    const inventoryOptions = inventory.page.locator('#cbsOpcoes summary').first();
+    await inventoryOptions.click();
+    await inventory.page.locator('#cbsModo').selectOption('inventario_2026');
+    const inventoryFile = inventory.page.locator('#cbsInventario');
+    assert(await inventoryFile.isVisible());
+    assert.strictEqual(await inventory.page.locator('#cbsFim').inputValue(), '2026-12-31');
+    await inventoryOptions.click();
+    await inventory.page.locator('#cbsIniciar').click();
+    assert(await inventoryFile.isVisible());
+    assert(await inventoryFile.evaluate(input => input.validity.valueMissing));
+    await verifyRequests(inventory.state);
+    await inventory.page.close();
+    checks += 4;
+
+    const legacy = await scenario(browser, { cbsLegacy: true });
+    await legacy.page.locator('#tabCbs').click();
+    await legacy.page.locator('#cbsEmpresa').selectOption('12345678000199');
+    await legacy.page.waitForFunction(() => document.querySelector('#cbsFonteFull').textContent.includes('Inicie outra consulta'));
+    assert(await legacy.page.locator('#cbsRetomar').isHidden());
+    assert(!(await legacy.page.locator('#cbsIndicadores').textContent()).includes('1.193,25'));
+    assert.strictEqual(await legacy.page.locator('#cbsLinhas tr').first().locator('td').nth(5).textContent(), '—');
+    await verifyRequests(legacy.state);
+    await legacy.page.close();
+    checks += 3;
 
     const race = await scenario(browser, { delayPhoto: true });
     await race.page.waitForFunction(() => document.querySelectorAll('#tBody tr').length === 50);

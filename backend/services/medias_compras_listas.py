@@ -16,6 +16,7 @@ import re
 import unicodedata
 import uuid
 from datetime import datetime
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Annotated, Any, Literal
 
 import requests
@@ -31,6 +32,7 @@ from backend.schemas import (
     ListaPedidoUpdateRequest,
     MediasComprasSkusOcultosRequest,
 )
+from backend.schemas.medias_compras import ListaPedidoPrecoSku
 from backend.services import medias_compras_common as medias_common
 from backend.services.importacoes_consultas_cache import CacheConsultas
 from backend.services.importacoes_financeiro import (
@@ -716,47 +718,61 @@ def _resumos_listas_com_cubagem(client_id, listas):
 async def api_medias_compras_skus_ocultos_get(
     request: Request,
     client_id: str = Depends(medias_common.get_tenant_id),
+    *,
+    loja: str = "__todas",
+    store_id: str = "",
 ):
     from backend.services.blocking_workers import run_heavy
 
-    return await run_heavy(_api_medias_compras_skus_ocultos_get_sync, request=request, client_id=client_id)
+    return await run_heavy(
+        _api_medias_compras_skus_ocultos_get_sync, request=request, client_id=client_id,
+        loja=loja, store_id=store_id,
+    )
 
 
 def _api_medias_compras_skus_ocultos_get_sync(
     request: Request,
-    client_id: str = Depends(medias_common.get_tenant_id),
+    client_id: str,
+    loja: str,
+    store_id: str,
 ):
-    username = _extrair_username_do_request(request)
-    prefs = _carregar_preferencias_skus_ocultos_medias(client_id, username)
-    return {
-        "success": True,
-        "skus_ocultos": prefs.get("skus_ocultos") or [],
-        "updated_at": prefs.get("updated_at"),
-    }
+    store_id = _resolver_escopo_loja_medias(client_id, loja, store_id)["store_id"]
+    if not store_id:
+        return {"success": True, "store_id": "", "skus_ocultos": [], "updated_at": None}
+    username = getattr(request.state, "username", "")
+    prefs = _carregar_preferencias_skus_ocultos_medias(client_id, username, store_id=store_id)
+    return {"success": True, "store_id": store_id, **prefs}
 
 
 async def api_medias_compras_skus_ocultos_put(
     req: MediasComprasSkusOcultosRequest,
     request: Request,
     client_id: str = Depends(medias_common.get_tenant_id),
+    *,
+    loja: str = "__todas",
+    store_id: str = "",
 ):
     from backend.services.blocking_workers import run_heavy
 
-    return await run_heavy(_api_medias_compras_skus_ocultos_put_sync, req=req, request=request, client_id=client_id)
+    return await run_heavy(
+        _api_medias_compras_skus_ocultos_put_sync, req=req, request=request, client_id=client_id,
+        loja=loja, store_id=store_id,
+    )
 
 
 def _api_medias_compras_skus_ocultos_put_sync(
     req: MediasComprasSkusOcultosRequest,
     request: Request,
-    client_id: str = Depends(medias_common.get_tenant_id),
+    client_id: str,
+    loja: str,
+    store_id: str,
 ):
-    username = _extrair_username_do_request(request)
-    payload = _salvar_preferencias_skus_ocultos_medias(client_id, username, req.skus_ocultos or [])
-    return {
-        "success": True,
-        "skus_ocultos": payload.get("skus_ocultos") or [],
-        "updated_at": payload.get("updated_at"),
-    }
+    store_id = _resolver_escopo_loja_medias(client_id, loja, store_id, exigir_especifica=True)["store_id"]
+    username = getattr(request.state, "username", "")
+    payload = _salvar_preferencias_skus_ocultos_medias(
+        client_id, username, req.skus_ocultos or [], store_id=store_id,
+    )
+    return {"success": True, "store_id": store_id, **payload}
 
 
 async def api_medias_compras_preferencias_colunas_get(client_id: str = Depends(medias_common.get_tenant_id)):
@@ -1470,14 +1486,59 @@ def _proteger_itens_aprovados_lista(
     return novos
 
 
+def _editar_preco_sku(client_id: str, lista: dict, preco: ListaPedidoPrecoSku) -> dict:
+    loja = str(lista.get("store_id") or "").strip()
+    if not loja and preco.store_id:
+        loja = _resolver_escopo_loja_medias(client_id, lista.get("loja"), "").get("store_id") or ""
+    if loja != preco.store_id:
+        raise HTTPException(409, "A loja da lista mudou. Atualize o SKU antes de editar o preço.")
+
+    sku = preco.sku.upper()
+    itens = [item for item in lista.get("itens") or [] if isinstance(item, dict)
+             and str(item.get("SKU") or item.get("sku") or "").strip().upper() == sku]
+    if not itens:
+        raise HTTPException(404, "SKU não encontrado nesta lista.")
+    if len(itens) != 1:
+        raise HTTPException(409, "O SKU aparece mais de uma vez na lista. Confira os itens antes de editar.")
+
+    item = dict(itens[0])
+    unitarios = ("Valor unidade", "Valor em dólar", "Valor em dolar", "Valor em d?lar",
+                 "Valor unitário em dólar", "Valor unitario em dolar", "Valor unit?rio em d?lar",
+                 "Valor unitario", "Valor unitário")
+    totais = ("Valor total", "Valor total em dólar", "Valor total em dolar", "Valor total em d?lar",
+              "Sub-total(USD)", "Subtotal USD", "Sub total", "Subtotal")
+    normalizado = _normalizar_item_lista_pedido(item)
+    anterior = _to_float(_primeiro_texto_item(item, unitarios), normalizado["Valor unidade"])
+    if anterior != preco.valor_anterior_usd:
+        raise HTTPException(409, "O preço deste SKU foi alterado. Atualize a página e confira o valor.")
+    quantidade = normalizado["Quantidade"]
+    valor = preco.valor_unitario_usd
+    try:
+        total = float((Decimal(str(valor)) * quantidade).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    except InvalidOperation as exc:
+        raise HTTPException(422, "Valor em dólar fora do intervalo permitido.") from exc
+    for campos, numero in ((unitarios, valor), (totais, total)):
+        item[campos[0]] = numero
+        for chave in campos[1:]:
+            if chave in item:
+                item[chave] = numero
+    item["valor_unitario_informado"] = True
+    item.pop("valor_total_informado", None)
+    item.pop("analise_simulacao_importacao_sku", None)
+    lista["itens"] = [item if original is itens[0] else original for original in lista["itens"]]
+    return {"sku": sku, "store_id": loja, "valor_unitario_usd": valor, "total_usd": total}
+
+
 async def api_medias_compras_lista_pedido_editar(
     lista_id: str,
     req: ListaPedidoUpdateRequest,
     client_id: str = Depends(medias_common.get_tenant_id),
 ):
-    from backend.services.blocking_workers import run_heavy
+    from backend.services.blocking_workers import run_blocking, run_heavy
 
-    return await run_heavy(_api_medias_compras_lista_pedido_editar_sync, lista_id=lista_id, req=req, client_id=client_id)
+    # O rateio e a projeção do SKU podem ocupar as duas vagas de cálculo ao abrir o detalhe.
+    executar = run_blocking if req.preco_sku is not None else run_heavy
+    return await executar(_api_medias_compras_lista_pedido_editar_sync, lista_id=lista_id, req=req, client_id=client_id)
 
 
 @_retry_listas_pedidos
@@ -1500,6 +1561,12 @@ def _api_medias_compras_lista_pedido_editar_sync(
     )
     alterou = False
     alterou_loja = False
+    preco_salvo = None
+    if "preco_sku" in campos_informados:
+        if campos_informados != {"preco_sku"} or req.preco_sku is None:
+            raise HTTPException(422, "Envie apenas a edição de preço do SKU.")
+        preco_salvo = _editar_preco_sku(client_id, lista, req.preco_sku)
+        alterou = True
     if "fornecedor_id" in campos_informados:
         lista.update(_resolver_fornecedor_lista(client_id, req.fornecedor_id))
         alterou = True
@@ -1585,11 +1652,14 @@ def _api_medias_compras_lista_pedido_editar_sync(
         )
 
     if alterou:
-        lista["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        lista["updated_at"] = datetime.now().isoformat(timespec="microseconds" if preco_salvo else "seconds")
     listas[idx] = lista
     _salvar_listas_pedidos(client_id, listas)
     if alterou:
         _limpar_cache_lista_pedido(client_id, str(lista.get("id", "") or ""), manter_versao=lista.get("updated_at"))
+
+    if preco_salvo:
+        return {"success": True, "preco_sku": preco_salvo, "updated_at": lista["updated_at"]}
 
     return {
         "success": True,

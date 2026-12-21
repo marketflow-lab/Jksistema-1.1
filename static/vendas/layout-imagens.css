@@ -81,13 +81,16 @@ html:not(.jk-electron-tab-shell) body:not(.vendas-layout-novo):has(> .jk-nav-car
 .vendas-channel-field { display: block; grid-column: 2; grid-row: 1; min-width: 0; }
 .filters #unidadeNegocioSelect { width: 100%; min-width: 0; }
 .vendas-sync-controls { display: flex; grid-column: 2; grid-row: 1; justify-content: flex-end; align-items: center; gap: 14px; }
-.filters .vendas-sync-options { display: flex; flex-direction: row; gap: 14px; }
+.filters .vendas-sync-options { display: flex; flex-direction: row; align-items: center; gap: 10px; }
+.filters #syncAtivarTodas { padding: 6px 8px; border-radius: 6px; background: #1b324d; border: 1px solid #315980; color: #a4d2ff; font: inherit; font-size: 11px; cursor: pointer; }
+.filters #syncAtivarTodas:hover { border-color: #58a8f6; }
+.filters #syncAtivarTodas:disabled { opacity: .55; cursor: default; }
 .filters .sync-toggle { color: #a4b6cb; font-size: 11px; font-weight: 400; gap: 6px; }
 .filters input[type=checkbox] { accent-color: #3788da; }
 .filters input:not([type=checkbox]), .filters select { min-height: 33px; background: #101925; color: #eef5ff; border: 1px solid #34465d; font-size: 12px; }
 .filters .sync-actions { width: auto; flex-wrap: nowrap; }
 .filters #btnSync { background: #1b324d !important; border-color: #315980; }
-.filters #btnCancel { background: #35232e !important; border-color: #6c3d4b; }
+.filters #btnCancel { background: #35232e !important; border-color: #6c3d4b; width: auto; padding: 0 8px; font-size: 11px; white-space: nowrap; }
 .vendas-sync-row { display: grid; grid-column: 1 / -1; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 10px 14px; min-width: 0; padding: 8px 10px; border: 1px solid #34465d; border-radius: 8px; background: rgba(17, 27, 46, .9); }
 .vendas-sync-row:has(.vendas-sync-disclosure[open]) { align-items: start; }
 .vendas-sync-row > .vendas-sync-bar { grid-column: 1; grid-row: 1; margin: 0; padding: 0; border: 0; background: none; gap: 6px 12px; }
@@ -150,6 +153,7 @@ html:not(.jk-electron-tab-shell) body:not(.vendas-layout-novo):has(> .jk-nav-car
 .graficos-container > .grafico-wrapper { background: rgba(15, 29, 44, .94); border-color: #273346; box-shadow: none; border-radius: 12px; }
 
 @media (max-width: 1100px) {
+    .filters .vendas-sync-options { flex-direction: column; align-items: flex-start; gap: 7px; }
     .vendas-page-illustration { width: 136px; height: 96px; }
     .header-shortcuts .vendas-shortcut-card { min-width: 128px; padding: 8px; gap: 7px; }
     .vendas-shortcut-image { width: 44px; height: 46px; }
@@ -178,8 +182,8 @@ html:not(.jk-electron-tab-shell) body:not(.vendas-layout-novo):has(> .jk-nav-car
     .filters .loja-group { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .vendas-channel-field { grid-column: 1; grid-row: 2; }
     .vendas-sync-row { grid-template-columns: minmax(0, 1fr); }
-    .vendas-sync-controls { grid-column: 1; grid-row: 2; justify-content: space-between; gap: 8px; }
-    .filters .vendas-sync-options { flex-direction: column; gap: 7px; }
+    .vendas-sync-controls { grid-column: 1; grid-row: 2; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+    .filters .sync-toggle { white-space: normal; }
     #resumo.summary { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
     #resumo > .card { min-height: 86px; padding: 12px; }
     #resumo > .card .val { font-size: clamp(15px, 4vw, 22px); }

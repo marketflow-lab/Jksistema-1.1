@@ -183,7 +183,8 @@ def test_changed_plan_keeps_pending_old_period_and_paused_jobs_resume(queue):
     resumed = queue.claim("resumed", now=BASE + 104)
     finish(queue, resumed, "resumed", now=BASE + 105)
     today, = queue.schedule_due("2026-10-21", now=BASE + 2000)
-    assert today["data_inicio"] == today["data_fim"] == "2026-10-21"
+    assert (today["data_inicio"], today["data_fim"]) == ("2026-09-04", "2026-10-21")
+    assert today["dias_concluidos"] == ["2026-10-01", "2026-10-02"]
     assert queue.get_job(second["id"])["status"] == "queued"
 
 
@@ -222,6 +223,38 @@ def test_schedule_recovers_offline_gap_without_reviewing_completed_history(queue
     assert len(next_runs) == 1
     assert next_runs[0]["data_inicio"] == "2026-10-16"
     assert next_runs[0]["data_fim"] == "2026-10-17"
+
+
+def test_restart_recovers_weekend_for_each_enabled_store_despite_older_work(queue):
+    friday, monday = stamp("2026-12-11"), stamp("2026-12-14")
+    old = enqueue(queue, "a", "2026-12-01", "2026-12-09", automatico=True, now=friday)
+    for store in ("a", "b", "paused"):
+        enqueue(queue, store, "2026-12-10", "2026-12-11", automatico=True,
+                requires_session=True, now=friday)
+        job = queue.claim("fri", now=friday)
+        finish(queue, job, "fri", now=friday + 1)
+    queue.pause_automatic("paused", now=friday + 2)
+
+    queue = SyncQueue("tenant-a", tenant_path=queue.path.parent)
+    due = queue.schedule_due("2026-12-14", now=monday)
+    assert [(job["store_id"], job["data_inicio"], job["data_fim"]) for job in due] == [
+        ("a", "2026-12-11", "2026-12-14"), ("b", "2026-12-11", "2026-12-14")]
+    assert all(job["requires_session"] and not job["forcar_resync"] for job in due)
+    assert queue.schedule_due("2026-12-14", now=monday + 1) == []
+    for day in ("2026-12-14", "2026-12-13", "2026-12-12", "2026-12-11"):
+        collected = set()
+        for _ in range(2):
+            job = queue.claim("mon", now=monday + 2)
+            collected.add(job["store_id"])
+            assert job["id"] != old["id"]
+            queue.complete_day(job["id"], "mon", day, {}, now=monday + 3)
+            if day == "2026-12-11":
+                queue.complete_job(job["id"], "mon", now=monday + 4)
+            else:
+                queue.yield_job(job["id"], "mon", now=monday + 4)
+            monday += 5
+        assert collected == {"a", "b"}
+    assert queue.claim("old", now=monday)["id"] == old["id"]
 
 
 def test_schedule_revisits_only_today_and_does_not_rotate_closed_history(queue):
@@ -400,7 +433,7 @@ def test_legacy_rate_limit_migrates_with_its_retry_deadline_and_saved_days(queue
     assert migrated.schedule_due("2026-10-21", now=BASE + 31) == []
     assert migrated.claim("early", now=BASE + 31) is None
     today, = migrated.schedule_due("2026-10-21", now=BASE + 32)
-    assert today["data_inicio"] == today["data_fim"] == "2026-10-21"
+    assert (today["data_inicio"], today["data_fim"]) == ("2026-10-03", "2026-10-21")
     assert migrated.claim("worker", now=BASE + 32)["id"] == today["id"]
 
 

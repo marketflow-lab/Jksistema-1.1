@@ -490,13 +490,26 @@ async function verifyAutomaticControl(context, fixture) {
         assert.equal(await source.isChecked(), true, 'o novo layout encaminha a ativação ao controle original');
         assert.equal(await frame.evaluate(() => window.__automaticChanges), 1);
         await frame.evaluate(() => {
+            document.getElementById('syncAutomaticoRotulo').textContent = 'Atualizar automaticamente nesta loja';
+            const button = document.getElementById('syncAtivarTodas');
+            button.hidden = button.disabled = false;
+            button.addEventListener('click', () => { window.__activateAll = (window.__activateAll || 0) + 1; });
+            JKVendasNova.refresh();
+        });
+        await frame.locator('#vnAutoAll').click();
+        assert.match(await frame.locator('#vnAutoLabel').innerText(), /nesta loja/);
+        assert.equal(await frame.evaluate(() => window.__activateAll), 1);
+        assert.equal(await frame.evaluate(() => window.__automaticChanges), 1, 'ativar todas não inverte a opção individual');
+        await frame.evaluate(() => {
             const checkbox = document.getElementById('syncAutomatico');
             checkbox.indeterminate = false;
             checkbox.disabled = true;
+            document.getElementById('syncAtivarTodas').disabled = true;
             JKVendasNova.refresh();
         });
         await frame.waitForFunction(() => document.getElementById('vnAuto').disabled === true);
         assert.equal(await mirror.evaluate(element => element.indeterminate), false);
+        assert.equal(await frame.locator('#vnAutoAll').isDisabled(), true);
         check('new layout mirrors confirmed automation and pending writes', true, { width: 1206 });
     } finally {
         await page.close();

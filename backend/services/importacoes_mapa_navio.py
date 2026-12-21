@@ -127,6 +127,16 @@ def _ler_shiptrail(http_get, *, imo: str, mmsi: str) -> dict[str, Any] | None:
     return resultado
 
 
+def _velocidade_ais(valor: Any) -> float | None:
+    if isinstance(valor, bool):
+        return None
+    try:
+        velocidade = float(valor)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return velocidade if 0 <= velocidade <= 102.2 else None
+
+
 def _ler_wingo(http_get, *, chave: str, valor: str) -> dict[str, Any] | None:
     resposta = http_get(
         WINGO_VESSEL_URL + valor,
@@ -154,10 +164,13 @@ def _ler_wingo(http_get, *, chave: str, valor: str) -> dict[str, Any] | None:
         latitude=dados.get("lat"),
         longitude=dados.get("lon"),
         atualizada_em_utc=dados.get("positionTs"),
-        velocidade_nos=dados.get("sog"),
+        velocidade_nos=_velocidade_ais(dados.get("sog")),
         curso_graus=dados.get("cog"),
         proa_graus=dados.get("heading"),
     )
+    situacao = _texto(dados.get("navStatus"))
+    if situacao in ("1", "5", "6"):
+        resultado["posicao"]["status_navegacao"] = {"1": "Fundeado", "5": "Atracado", "6": "Encalhado"}[situacao]
     if dados["positionAccuracyM"] is not None:
         resultado["posicao"]["raio_metros"] = dados["positionAccuracyM"]
     resultado["viagem"] = {"destino": _texto(dados.get("destination")), "eta_utc": _texto(dados.get("eta"))}
@@ -296,6 +309,9 @@ def _selecionar_posicao(
             "atualizada_em_utc": posicao["atualizada_em_utc"],
             "raio_metros": posicao["raio_metros"],
         }
+        for campo in ("velocidade_nos", "status_navegacao"):
+            if posicao.get(campo) is not None:
+                mapa["posicao_estimada"][campo] = posicao[campo]
     return mapa
 
 

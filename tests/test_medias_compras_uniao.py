@@ -312,6 +312,8 @@ def test_previous_schemas_and_routes_preserved():
         for field, definition in baseline.get("additive_fields", {}).get(name, {}).items():
             assert field not in model.get("required", []), (name, field)
             assert model["properties"].pop(field) == definition, (name, field)
+        if name == "ListaPedidoUpdateRequest":
+            assert model.pop("$defs") == {"ListaPedidoPrecoSku": schemas.ListaPedidoPrecoSku.model_json_schema()}
         actual = hashlib.sha256(json.dumps(model, sort_keys=True).encode()).hexdigest()
         assert actual == expected, name
     router = create_medias_compras_router()

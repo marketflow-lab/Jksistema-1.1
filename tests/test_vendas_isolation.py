@@ -127,6 +127,16 @@ for path, endpoint in expected_tracking_routes:
     assert len(matches) == 1
     assert matches[0].name == endpoint
     assert set(matches[0].methods) == {"GET"}
+cbs_paths = {
+    ("/api/estoque/cbs/empresas", "GET"),
+    ("/api/estoque/cbs/consultas", "GET"),
+    ("/api/estoque/cbs/consultas", "POST"),
+    ("/api/estoque/cbs/consultas/{consulta_id}", "GET"),
+    ("/api/estoque/cbs/consultas/{consulta_id}/interromper", "POST"),
+    ("/api/estoque/cbs/consultas/{consulta_id}/retomar", "POST"),
+    ("/api/estoque/cbs/consultas/{consulta_id}/exportar", "GET"),
+}
+assert {(path, method) for method, path in pairs if path.startswith("/api/estoque/cbs/")} == cbs_paths
 paths={path:item for path,item in backend_api.app.openapi().get("paths",{}).items() if path.startswith("/api/vendas") or path.startswith("/api/notas-entrada") or path.startswith("/api/unidades-negocios")}
 raw=json.dumps(paths,sort_keys=True,ensure_ascii=False,separators=(",",":"))
 previous_paths={path:item for path,item in paths.items() if path != "/api/vendas/sync/automatico"}
@@ -146,8 +156,9 @@ print(json.dumps({"routes":len(routes),"pairs":len(pairs),"duplicates":duplicate
         # The suggestion export accepts the current hidden SKU list through POST.
         # Version 1.0.378 adds the maritime route and carrier schedule GETs.
         # Version 1.0.380 adds DELETE alongside the Packing List download.
-        "routes": 551,
-        "pairs": 549,
+        # CBS adds seven authenticated routes under Estoque.
+        "routes": 558,
+        "pairs": 556,
         "duplicates": [],
         "openapi": "cdff2722a11d4efdd5c3f0392dabcdc03dbfa595eb3164e2e644eb0398d7e50c",
         "previous_openapi": "d0579612bb1adcae1d5e89bc63a845f9061e2b9bf59aba7160bd6be121dae586",

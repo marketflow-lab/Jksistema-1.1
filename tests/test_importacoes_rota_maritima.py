@@ -37,6 +37,35 @@ def test_rota_passa_pelos_pontos_do_ym_movement_em_ordem():
     assert len({frozenset(trecho) for trecho in trechos}) == len(trechos)
 
 
+def test_distancia_usa_so_o_trecho_maritimo_ate_o_destino_sem_exigir_origem():
+    mapa = {
+        "viagem": {"destino": "BRRIO"},
+        "posicao": {"latitude": 2.134, "longitude": 102.0526, "atualizada_em_utc": "2026-08-10T12:00:00Z"},
+        "posicao_estimada": {
+            "latitude": -18.27064, "longitude": 59.03188, "atualizada_em_utc": "2026-08-20T12:00:00Z",
+        },
+    }
+    resultado = rota_maritima.incluir_destino_mapa(mapa, "Santos, Brasil")
+    trecho = resultado["trecho_destino"]
+    assert resultado["comparacao_destino"]["status"] == "portos_distintos"
+    assert trecho["referencia"] == "posicao_estimada"
+    # O caminho contorna a África. A distância direta atravessaria o continente.
+    assert 5800 < trecho["distancia_mn"] < 6000
+    assert 3400 < trecho["percurso_anterior_mn"] < 3600
+    assert trecho["inicio_media_utc"] == "2026-08-10T12:00:00Z"
+    assert "trecho_destino" not in mapa
+    assert "trecho_destino" not in rota_maritima.incluir_destino_mapa(mapa, "Sydney")
+    assert rota_maritima.incluir_destino_mapa(mapa, "")["trecho_destino"]["distancia_mn"] < trecho["distancia_mn"]
+
+
+def test_aproximacao_do_porto_nao_faz_navio_voltar_ao_ultimo_no_da_rede():
+    mapa = {"posicao": {"latitude": -23.96, "longitude": -46.3, "atualizada_em_utc": "2026-08-20T12:00:00Z"}}
+    trecho = rota_maritima.incluir_destino_mapa(mapa, "BRSSZ")["trecho_destino"]
+    assert trecho["referencia"] == "posicao"
+    assert 0.59 < trecho["distancia_mn"] < 0.61
+    assert "percurso_anterior_mn" not in trecho
+
+
 def test_portos_ambiguos_ou_invalidos_nao_geram_estimativa():
     assert calcular_rota_maritima("Sydney", "BRSSZ") is None
     assert calcular_rota_maritima("Alexandria", "BRSSZ") is None

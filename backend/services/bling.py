@@ -380,10 +380,12 @@ def _bling_get_with_adaptive_limit(
     max_attempts: int = 3,
     cancel_callback: Callable[[], object] | None = None,
     total_timeout: float = 60.0,
+    allow_redirects: bool = True,
 ):
     """GET com no maximo 3 tentativas e 60s totais, incluindo esperas."""
     limiter = limiter or _BlingAdaptiveLimiter()
     last_resp = None
+    redirect_options = {} if allow_redirects else {"allow_redirects": False}
     attempts = min(3, max(1, int(max_attempts or 1)))
     deadline = time.monotonic() + min(60.0, max(0.1, float(total_timeout or 60.0)))
 
@@ -406,6 +408,7 @@ def _bling_get_with_adaptive_limit(
                     params=params,
                     timeout=_bling_bounded_timeout(timeout, remaining),
                     stream=True,
+                    **redirect_options,
                 )
                 _bling_consume_response_before_deadline(
                     resp,

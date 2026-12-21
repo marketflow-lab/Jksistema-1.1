@@ -105,7 +105,7 @@ async function fixture(browser, name) {
         if (request.method() !== 'GET') mutations.push({ method: request.method(), path: url.pathname });
         assert.strictEqual(request.method(), 'GET', 'Atualização e edição local não gravam automaticamente.');
         if (url.pathname === '/api/lojas') return json([{ nome: 'Loja A', store_id: 'store-a' }, { nome: 'Loja B', store_id: 'store-b' }]);
-        if (url.pathname.endsWith('/preferencias-skus-ocultos')) return json({ skus_ocultos: [] });
+        if (url.pathname.endsWith('/preferencias-skus-ocultos')) return json({ store_id: url.searchParams.get('store_id'), skus_ocultos: ['PRIVADO'] });
         throw new Error('API inesperada: ' + url.pathname);
       }
       return route.fulfill({ contentType: 'application/javascript', body: '' });
@@ -204,6 +204,7 @@ async function testSessionDuringPendingView(browser, kind, event, betweenPolls =
     else await page.evaluate(index => __view.release(index), index);
     await page.evaluate(() => window.__refresh);
     assert.strictEqual(await page.evaluate(() => itensVisaoAtual.length), 0, 'Resposta da sessão antiga não pode repovoar o modelo.');
+    assert.strictEqual(await page.evaluate(() => skusOcultosSet.size), 0, 'A aba de ocultos não pode expor SKUs da sessão antiga.');
     assert.strictEqual(await page.locator('#tblResultado [data-jk-virtual-row]').count(), 0);
     assert.strictEqual(await page.locator('.compra-sugerida-input').count(), 0);
     assert.deepStrictEqual(await page.evaluate(() => obterQuantidadesSugeridasEditadas()), {}, 'Edições confirmadas também são descartadas ao trocar sessão.');
@@ -237,6 +238,7 @@ async function testViewAccessDenied(browser, status) {
     assert.strictEqual(await page.locator('.compra-sugerida-input').count(), 0);
     assert.deepStrictEqual(await page.evaluate(() => obterQuantidadesSugeridasEditadas()), {});
     assert.match(await page.locator('#status').innerText(), /Acesso removido/);
+    assert.strictEqual(await page.evaluate(() => skusOcultosSet.size), 0);
     await clean(test);
   } finally { await test.context.close(); }
   console.log('PASS visão HTTP ' + status + ': conteúdo e edições locais são removidos sem gravação.');
