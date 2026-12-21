@@ -296,13 +296,13 @@ async function testEdicaoPrecoNaLista(browser) {
 
   await preco.click();
   await editor.fill('12,50');
-  const consultasAntes = state.calls.detail;
+  const consultasAntes = state.calls.polling;
   await editor.press('Enter');
   await waitUntil(() => state.updates.length > 0);
   assert.strictEqual(await editor.count(), 0);
   assert.strictEqual(await preco.textContent(), '$12.50');
   assert.strictEqual(await celula.getAttribute('aria-busy'), 'true');
-  assert.strictEqual(state.calls.detail, consultasAntes);
+  assert.strictEqual(state.calls.polling, consultasAntes);
   assert.deepStrictEqual(state.updates, [pedido(10, 12.5)]);
   await conferirTotais('$20.00', '$35.00');
   assert.strictEqual(await custo.textContent(), custoInicial, 'O custo deve aguardar a confirmação do preço.');
@@ -328,10 +328,89 @@ async function testEdicaoPrecoNaLista(browser) {
   await context.close();
 }
 
+async function testEdicaoPrecosConsecutivos(browser) {
+  for (const conflito of [false, true]) {
+    const { context, page, state } = await environment(browser, { complete: true, needMargins: true, realCache: true });
+    const lista = state.lists.A;
+    lista.total_usd = 35;
+    state.savedLists.A = lista;
+    state.prefs.resolve();
+    const recibos = [gate(), gate()];
+    const pedidos = [
+      { preco_sku: { sku: '001', store_id: 'store-A', valor_anterior_usd: 10, valor_unitario_usd: 12.5 } },
+      { preco_sku: { sku: '002', store_id: 'store-A', valor_anterior_usd: 5, valor_unitario_usd: 6.25 } },
+    ];
+    await page.route('http://jk.test/api/medias-compras/listas-pedidos/A', async route => {
+      if (route.request().method() !== 'PUT') return route.fallback();
+      const payload = route.request().postDataJSON();
+      const indice = state.updates.push(payload) - 1;
+      if (!recibos[indice]) return route.fulfill({ status: 400, json: { detail: 'Envio duplicado.' } });
+      await recibos[indice].promise;
+      if (conflito && indice === 0) return route.fulfill({ status: 409, json: { detail: 'O preço do SKU 001 mudou.' } });
+      const { sku, store_id, valor_unitario_usd } = payload.preco_sku;
+      const item = lista.itens.find(linha => linha.SKU === sku);
+      const total_usd = item.Quantidade * valor_unitario_usd;
+      lista.total_usd += total_usd - item.Quantidade * item['Valor unidade'];
+      Object.assign(item, { 'Valor unidade': valor_unitario_usd, 'Valor total': total_usd });
+      return route.fulfill({ json: { success: true, preco_sku: { sku, store_id, valor_unitario_usd, total_usd } } });
+    });
+    const url = 'http://jk.test/importacoes_lista.html?lista_id=A';
+    await page.goto(url);
+    const linha = sku => page.locator('#tbodyLista tr[data-sku="' + sku + '"]');
+    const celula = sku => linha(sku).locator('td[data-col-key="valor_usd"]');
+    const botao = sku => celula(sku).locator('button[data-edit-preco-sku]');
+    const editor = sku => celula(sku).getByRole('textbox');
+    const custo = linha('001').locator('[data-col-key="valor_unit_brl"]');
+    await page.waitForFunction(() => preferenciasColunasCarregadas);
+    await custo.filter({ hasText: /R\$/ }).waitFor();
+    await waitUntil(() => state.calls.cost === 1);
+    const custoInicial = await custo.textContent();
+    const consultas = state.calls.polling;
+
+    await botao('001').click();
+    await editor('001').fill('12,50');
+    // O próprio clique no próximo SKU confirma o anterior por perda de foco.
+    await botao('002').click();
+    await editor('002').waitFor({ timeout: 3000 });
+    await editor('002').fill('6.25');
+    await editor('002').press('Enter');
+    await waitUntil(() => state.updates.length > 0);
+    assert.deepStrictEqual(state.updates, [pedidos[0]], 'A segunda gravação deve aguardar o primeiro recibo.');
+    assert.strictEqual(await botao('001').textContent(), '$12.50');
+    assert.strictEqual(await botao('002').textContent(), '$6.25');
+    for (const sku of ['001', '002']) assert.strictEqual(await celula(sku).getAttribute('aria-busy'), 'true');
+    assert.strictEqual(await page.locator('#totalGeral').textContent(), 'Total geral: $35.00');
+
+    recibos[0].resolve();
+    await waitUntil(() => state.updates.length === 2);
+    assert.deepStrictEqual(state.updates, pedidos);
+    assert.strictEqual(await botao('001').textContent(), conflito ? '$10.00' : '$12.50');
+    assert.strictEqual(await botao('002').textContent(), '$6.25');
+    assert.strictEqual(await celula('002').getAttribute('aria-busy'), 'true');
+    assert.strictEqual(await custo.textContent(), custoInicial);
+    assert.strictEqual(state.calls.polling, consultas, 'Não recarregar a lista entre dois preços.');
+    assert.strictEqual(state.calls.cost, 1, 'Não recalcular o custo antes de concluir a fila.');
+
+    recibos[1].resolve();
+    await waitUntil(() => state.calls.polling > consultas && state.calls.cost > 1);
+    assert.strictEqual(await linha('001').locator('[data-col-key="valor_total_usd"]').textContent(), conflito ? '$20.00' : '$25.00');
+    assert.strictEqual(await linha('002').locator('[data-col-key="valor_total_usd"]').textContent(), '$18.75');
+    assert.strictEqual(await page.locator('#totalGeral').textContent(), conflito ? 'Total geral: $38.75' : 'Total geral: $43.75');
+    assert.strictEqual(await page.locator('#tbodyLista td[aria-busy]').count(), 0);
+    assert.strictEqual(state.calls.polling, consultas + 1, 'Somente uma recarga após o último recibo.');
+    if (conflito) assert.match(await page.locator('#erro').textContent(), /O preço do SKU 001 mudou/);
+    assert.deepStrictEqual(state.updates, pedidos);
+    assert.strictEqual(page.url(), url);
+    assert.deepStrictEqual(state.errors, []);
+    await context.close();
+  }
+}
+
 (async () => {
   const browser = await chromium.launch({ headless: true });
   try {
     await testEdicaoPrecoNaLista(browser);
+    await testEdicaoPrecosConsecutivos(browser);
     console.log('Importação: preço em dólar na lista, cancelamento, confirmação, totais, custo e conflito: OK');
     const first = await environment(browser, { holdCost: true, holdSupplier: true });
     const { page, state } = first;

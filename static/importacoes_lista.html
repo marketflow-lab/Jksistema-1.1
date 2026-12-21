@@ -1060,7 +1060,9 @@
 
         function statusCacheLista(texto) {
             const el = document.getElementById('cacheListaStatus');
-            if (el) el.textContent = texto;
+            const pendentes = gravacaoPrecoLista?.pendentes || 0;
+            if (el) el.textContent = pendentes > 1 ? 'Salvando ' + pendentes + ' preços…'
+                : pendentes ? 'Salvando preço…' : texto;
         }
 
         async function salvarSnapshotLista(contexto) {
@@ -1886,6 +1888,7 @@
         }
 
         async function analisarMargensConcorrentesAutomaticamente(listaId, itens) {
+            if (gravacaoPrecoLista) return;
             const contexto = contextoCarregamentoAtual(listaId);
             const assinaturaFila = JSON.stringify([contexto.geracao, listaId, ultimaListaCarregada?.store_id,
                 itens.map(item => { const sku = chaveSkuCustoCadastro(item.SKU), custo = calculosUnitariosLista[sku];
@@ -2445,7 +2448,7 @@
                 if (dados.lista) Object.assign(ultimaListaCarregada, dados.lista);
                 else ultimaListaCarregada[campo] = bodyValue;
                 confirmarMutacaoLista(contextoAnterior, resp);
-                if (campo === 'exchange_rate') {
+                if (campo === 'exchange_rate' && !gravacaoPrecoLista) {
                     renderItens(ultimosItensCarregados, ultimaListaCarregada);
                     const contexto = contextoCarregamentoAtual(listaId);
                     await carregarFiscalCustoSkuLista(contexto, null, true);
@@ -3349,7 +3352,7 @@
                     ev.preventDefault();
                     th.classList.remove('drag-over');
                     const origem = colunaArrastadaKey;
-                    if (!origem || origem === coluna.key) return;
+                    if (!origem || origem === coluna.key || gravacaoPrecoLista) return;
                     moverColuna(origem, coluna.key);
                     renderCabecalho();
                     renderItens(ultimosItensCarregados, ultimaListaCarregada || {});
@@ -3736,6 +3739,7 @@
         }
 
         async function atualizarCustosUnitariosVisiveis() {
+            if (gravacaoPrecoLista) return;
             const lista = ultimaListaCarregada;
             const listaId = getListaIdDaUrl();
             const motor = window.JKImportacoesCustoSimulado;
@@ -3850,7 +3854,57 @@
             calculosUnitariosLista = {};
             ultimaAnaliseCustoPosto = null;
             assinaturaAnaliseCustoPosto = '';
-            renderResumoTopo(ultimaListaCarregada, ultimosItensCarregados);
+        }
+
+        function finalizarEdicaoPrecos() {
+            aplicarPreferenciasColunasPendentes();
+            const fila = gravacaoPrecoLista;
+            if (!fila || fila.pendentes || document.querySelector('#tbodyLista td[data-col-key="valor_usd"] input')) return;
+            gravacaoPrecoLista = null;
+            if (!carregamentoVigente(fila) || fila.listaId !== getListaIdDaUrl()) return;
+            if (fila.salvos) {
+                renderResumoTopo(ultimaListaCarregada, ultimosItensCarregados);
+                statusCacheLista((fila.salvos === 1 ? 'Preço salvo.' : 'Preços salvos.') + ' Atualizando custos e margens…');
+            } else statusCacheLista('');
+            if (fila.salvos || fila.recarregar) void carregarDetalheLista();
+            if (fila.erros.length) setErro(fila.erros.map(erro => fila.total === 1
+                ? erro.mensagem : 'SKU ' + erro.sku + ' — ' + erro.mensagem).join(' · '));
+            aplicarPreferenciasColunasPendentes();
+        }
+
+        async function gravarPrecoLista(fila, preco, tr, item, exibicao, anterior) {
+            const vigente = () => gravacaoPrecoLista === fila && carregamentoVigente(fila)
+                && getListaIdDaUrl() === fila.listaId && String(ultimaListaCarregada.store_id || '').trim() === preco.store_id;
+            try {
+                if (!vigente()) return;
+                if (!dadosListaVigentes(fila) || !tr.isConnected) throw new Error('A lista mudou. Confira o preço e tente novamente.');
+                const resp = await fetch('/api/medias-compras/listas-pedidos/' + encodeURIComponent(fila.listaId), {
+                    method: 'PUT', headers: { ...obterAuthHeaders(), 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ preco_sku: preco }), signal: AbortSignal.timeout(AUXILIAR_TIMEOUT_MS),
+                });
+                const dados = await resp.json().catch(() => null);
+                if (!vigente()) return;
+                if ([401, 403].includes(resp.status)) {
+                    negarAcessoCacheLista();
+                    await window.JKCachePersistente?.invalidar(['importacoes']);
+                    return;
+                }
+                if (!resp.ok) throw new Error(dados?.detail?.message || dados?.detail || 'Não foi possível salvar o preço.');
+                const salvo = window.JKImportacoesPrecoSku.confirmar(dados, preco);
+                confirmarMutacaoLista(fila, resp);
+                if (dados.updated_at) ultimaListaCarregada.updated_at = dados.updated_at;
+                aplicarPrecoLista(item, salvo, tr);
+                fila.salvos++;
+            } catch (erro) {
+                if (vigente()) {
+                    exibicao.textContent = anterior;
+                    fila.erros.push({ sku: preco.sku, mensagem: erro.name === 'TimeoutError'
+                        ? 'Atualize a lista para conferir se o preço foi salvo.' : erro.message });
+                }
+            } finally {
+                fila.pendentes--;
+                if (vigente()) statusCacheLista(fila.salvos ? 'Preço salvo.' : '');
+            }
         }
 
         function configurarPrecoLista(tr, item, lista) {
@@ -3861,51 +3915,32 @@
             const loja = String(lista.store_id || '').trim();
             campo.onclick = evento => {
                 evento.stopPropagation();
-                if (gravacaoPrecoLista || skuArrasteSalvando) return;
-                const contexto = contextoCarregamentoAtual(getListaIdDaUrl());
-                const vigente = () => carregamentoVigente(contexto) && getListaIdDaUrl() === contexto.listaId
-                    && String(ultimaListaCarregada.store_id || '').trim() === loja && tr.isConnected;
+                if (skuArrasteSalvando) return;
                 window.JKImportacoesPrecoSku.editar({
                     campo, exibicao, sku, loja, valor: Number(item['Valor unidade'] || 0), setErro,
-                    aoFechar: aplicarPreferenciasColunasPendentes,
-                    async salvar(preco) {
-                        if (!vigente() || !dadosListaVigentes(contexto) || skuArrasteSalvando) {
+                    aoFechar: finalizarEdicaoPrecos,
+                    salvar(preco) {
+                        const contexto = contextoCarregamentoAtual(getListaIdDaUrl());
+                        if (!carregamentoVigente(contexto) || !tr.isConnected || skuArrasteSalvando
+                            || contexto.listaId !== String(lista.id) || String(ultimaListaCarregada.store_id || '').trim() !== loja) {
                             setErro('A lista mudou. Confira o preço e tente novamente.');
                             return;
                         }
-                        gravacaoPrecoLista = contexto;
+                        // Cada PUT confirma uma nova revisão da mesma lista. A próxima linha usa esse recibo.
+                        if (!gravacaoPrecoLista) {
+                            ++geracaoCalculoUnitario;
+                            ++cicloAnaliseMargensAutomaticas;
+                            gravacaoPrecoLista = { ...contexto, pendentes: 0, total: 0, salvos: 0,
+                                erros: [], ultima: Promise.resolve() };
+                        }
+                        const fila = gravacaoPrecoLista;
                         const anterior = exibicao.textContent;
                         exibicao.textContent = formatarPrecoSku(preco.valor_unitario_usd);
-                        statusCacheLista('Salvando preço…');
-                        try {
-                            const resp = await fetch('/api/medias-compras/listas-pedidos/' + encodeURIComponent(contexto.listaId), {
-                                method: 'PUT', headers: { ...obterAuthHeaders(), 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ preco_sku: preco }), signal: AbortSignal.timeout(AUXILIAR_TIMEOUT_MS),
-                            });
-                            const dados = await resp.json().catch(() => null);
-                            if (!vigente()) return;
-                            if ([401, 403].includes(resp.status)) {
-                                negarAcessoCacheLista();
-                                await window.JKCachePersistente?.invalidar(['importacoes']);
-                                return;
-                            }
-                            if (!resp.ok) throw new Error(dados?.detail?.message || dados?.detail || 'Não foi possível salvar o preço.');
-                            const salvo = window.JKImportacoesPrecoSku.confirmar(dados, preco);
-                            confirmarMutacaoLista(contexto, resp);
-                            if (dados.updated_at) ultimaListaCarregada.updated_at = dados.updated_at;
-                            aplicarPrecoLista(item, salvo, tr);
-                        } catch (erro) {
-                            if (vigente()) {
-                                exibicao.textContent = anterior;
-                                statusCacheLista('');
-                                setErro(erro.name === 'TimeoutError' ? 'Atualize a lista para conferir se o preço foi salvo.' : erro.message);
-                            }
-                            return;
-                        } finally {
-                            if (gravacaoPrecoLista === contexto) gravacaoPrecoLista = null;
-                        }
-                        statusCacheLista('Preço salvo. Atualizando custos e margens…');
-                        void carregarDetalheLista();
+                        fila.pendentes++;
+                        fila.total++;
+                        statusCacheLista('');
+                        fila.ultima = fila.ultima.then(() => gravarPrecoLista(fila, preco, tr, item, exibicao, anterior));
+                        return fila.ultima;
                     },
                 });
             };
@@ -4199,7 +4234,7 @@
             const contextoPersistente = persistencia?.vigente(candidato) ? candidato : null;
             contextoPersistenteLista = contextoPersistente;
             controladoresAuxiliares.forEach(controller => controller.abort());
-            const vigente = () => geracao === geracaoCarregamentoLista && listaId === getListaIdDaUrl()
+            const vigente = () => !gravacaoPrecoLista && geracao === geracaoCarregamentoLista && listaId === getListaIdDaUrl()
                 && (!contextoPersistente || persistencia.vigente(contextoPersistente));
             const dadosVigentes = () => vigente() && (!contextoPersistente || !persistencia.dadosVigentes
                 || persistencia.dadosVigentes(contextoPersistente, ['importacoes']));
@@ -4217,7 +4252,7 @@
                     + '#resumoTopo input:not(#resumoProporcaoPercentual), #tbodyLista .proporcao-sku-input:focus, '
                     + '#tbodyLista td[data-col-key="valor_usd"] input')
                     || fornecedorResumoSalvando || skuArrastadoIndex >= 0 || skuArrasteSalvando || colunaArrastadaKey || colunaRedimensionando;
-                while (aguardarEdicao && vigente() && (gravacaoPrecoLista || (dadosVigentes() && emEdicao()))) {
+                while (aguardarEdicao && dadosVigentes() && emEdicao()) {
                     await new Promise(resolve => setTimeout(resolve, 120));
                 }
                 if (!podeAplicar()) return false;
@@ -4322,7 +4357,10 @@
 
         async function carregarDetalheLista({ propagarErro = false, reconsultas = 2,
             limite = Date.now() + ATUALIZACAO_LISTA_LIMITE_MS } = {}) {
-            if (gravacaoPrecoLista && carregamentoVigente(gravacaoPrecoLista) && gravacaoPrecoLista.listaId === getListaIdDaUrl()) return;
+            if (gravacaoPrecoLista && carregamentoVigente(gravacaoPrecoLista) && gravacaoPrecoLista.listaId === getListaIdDaUrl()) {
+                gravacaoPrecoLista.recarregar = true;
+                return;
+            }
             return window.JKImportacoesListaCarregamento.carregar({
                 get persistencia() { return window.JKCachePersistente; },
                 iniciar: iniciarCarregamentoDetalheLista,
