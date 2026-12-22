@@ -75,7 +75,7 @@ function listHarness(loja = 'JK Peças') {
         clearTimeout,
         controladoresAuxiliares: new Set(),
         estadosAnaliseMargensAutomaticas: new Map(),
-        cicloAnaliseMargensAutomaticas: 0,
+        cicloAnaliseMargensAutomaticas: 0, gravacaoItensLista: null,
         cacheMargensLista: {}, filaMargensLista: null, ultimosItensCarregados: [],
         agendarAtualizacaoMargensLista: () => {},
         ultimaListaCarregada: { loja, store_id: 'store-lista' },

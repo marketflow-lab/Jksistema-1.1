@@ -55,7 +55,7 @@ app.mount('/pesquisa-mercado', StaticFiles(directory=root / 'static/pesquisa-mer
 def page():
     html = (root / 'pesquisa_mercado.html').read_text(encoding='utf-8')
     html = re.sub(r'<script\b[^>]*>[\s\S]*?</script>', '', html, flags=re.I)
-    return html.replace('</body>', '<script src="/pesquisa-mercado/global-ui.js"></script><script src="/pesquisa-mercado/history-ui.js"></script></body>')
+    return html.replace('</body>', '<script src="/pesquisa-mercado/core.js"></script><script src="/pesquisa-mercado/global-ui.js"></script><script src="/pesquisa-mercado/history-ui.js"></script></body>')
 
 @app.get('/fixture/meta')
 def meta():

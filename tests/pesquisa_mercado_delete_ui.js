@@ -7,7 +7,7 @@ const { chromium } = require('playwright');
 const root = path.resolve(__dirname, '..');
 const html = fs.readFileSync(path.join(root, 'pesquisa_mercado.html'), 'utf8')
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
-    .replace('</body>', '<script src="/pesquisa-mercado/global-ui.js"></script><script src="/pesquisa-mercado/history-ui.js"></script></body>');
+    .replace('</body>', '<script src="/pesquisa-mercado/core.js"></script><script src="/pesquisa-mercado/global-ui.js"></script><script src="/pesquisa-mercado/history-ui.js"></script></body>');
 async function main() {
     const category = {key:'MLB1', nome:'Ferramentas', url:'https://www.mercadolivre.com.br/c/ferramentas'};
     const original = {id:'delete-me', status:'completed', revision:1, scope_category:category, scopeCategory:category,

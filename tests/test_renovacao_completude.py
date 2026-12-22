@@ -221,6 +221,86 @@ def test_partial_page_is_completed_before_any_item_mutation(monkeypatch, offline
     assert set(state["mutations"]) == set(IDS)
 
 
+def _varredura_com_erro_400(monkeypatch, *, direto=False, mensagem="The item condition must be new"):
+    from backend.services import mercadolivre_legacy_promocoes as leitor
+
+    _patch_direct(monkeypatch, [IDS[0], IDS[2]] if direto else IDS[:1])
+    monkeypatch.setattr(helpers.ctx, "_ml_listar_ids_anuncios_ativos",
+                        lambda client, store, cfg, seller, **kw: (IDS[:6], cfg))
+    monkeypatch.setattr(helpers.ctx, "_ml_obter_promocoes_item", leitor._ml_obter_promocoes_item)
+    monkeypatch.setattr(leitor, "ML_ITEM_PROMOTIONS_CACHE", {}, raising=False)
+    monkeypatch.setattr(leitor, "_cache_set", lambda *args: None, raising=False)
+    gravados, consultados = [], set()
+
+    def request(client, store, cfg, method, url, **kwargs):
+        item = url.rsplit("/", 1)[-1]
+        if method != "GET":
+            gravados.append(item)
+            assert method == "POST" and kwargs["json"]["promotion_id"] == DESTINATION
+            return SimpleNamespace(status_code=201), cfg
+        consultados.add(item)
+        if item in IDS[2:6]:
+            return SimpleNamespace(status_code=400, json=lambda: {"error": "bad_request", "message": mensagem}), cfg
+        registros = [_entry(item, "started" if item == IDS[0] else "pending")]
+        if item in gravados:
+            registros.append(_entry(item, "pending", campaign_id=DESTINATION))
+        return SimpleNamespace(status_code=200, json=lambda: registros), cfg
+
+    monkeypatch.setattr(helpers.ctx, "_ml_api_request", request)
+    return gravados, consultados
+
+
+def test_varredura_400_usados_fora_da_origem_nao_bloqueiam_copia_nem_conferencia(monkeypatch):
+    gravados, consultados = _varredura_com_erro_400(monkeypatch)
+    for conferir in (False, True):
+        resultado, _ = operations._renovacao_copiar_mlbs_campanha(
+            TENANT, STORE, CFG, SOURCE, DESTINATION, expected_origem_count=2, somente_conferir=conferir)
+        assert consultados == set(IDS[:6])
+        assert sorted(gravados) == IDS[:2]
+        assert resultado["success"] is True and resultado["falhas_total"] == 0
+        assert resultado["incluidos"] == (0 if conferir else 2)
+        conferencia = resultado["conferencia"]
+        assert conferencia["estados_origem"] == {"started": 1, "pending": 1}
+        assert conferencia["confirmados"] == 2 and not conferencia["inconclusivos"]
+        consultados.clear()
+
+
+@pytest.mark.parametrize("cenario", [
+    pytest.param({"direto": True}, id="usado-indicado-como-participante"),
+    pytest.param({"mensagem": "Invalid request"}, id="falha-generica-na-varredura"),
+])
+def test_varredura_400_sem_prova_de_exclusao_bloqueia_antes_da_copia(monkeypatch, cenario):
+    gravados, consultados = _varredura_com_erro_400(monkeypatch, **cenario)
+    with pytest.raises(helpers.RenovacaoParticipacaoInconclusiva) as erro:
+        operations._renovacao_copiar_mlbs_campanha(
+            TENANT, STORE, CFG, SOURCE, DESTINATION, expected_origem_count=2)
+    assert set(IDS[:3]) <= consultados
+    assert IDS[2] in {falha["item_id"] for falha in erro.value.falhas}
+    assert not gravados
+
+
+def test_ausencia_na_origem_dispensa_destino_inconclusivo_e_preserva_extras(monkeypatch):
+    participante, fora, extra = IDS[:3]
+    _patch_direct(monkeypatch, IDS[:3], {
+        participante: _entry(participante), fora: _entry(fora, "candidate"), extra: _entry(extra, "candidate"),
+    })
+    leituras = []
+
+    def consultar(client, store, cfg, item, **kwargs):
+        leituras.append(item)
+        if item == fora:
+            return [_entry(item, "candidate"), _entry(item, "desconhecido", campaign_id=DESTINATION)], cfg
+        origem = [_entry(item)] if item == participante else []
+        return origem + [_entry(item, "pending", campaign_id=DESTINATION)], cfg
+
+    monkeypatch.setattr(helpers.ctx, "_ml_obter_promocoes_item", consultar)
+    resultado, _ = operations._renovacao_copiar_mlbs_campanha(
+        TENANT, STORE, CFG, SOURCE, DESTINATION, expected_origem_count=1)
+    assert resultado["success"] and resultado["falhas_total"] == 0
+    assert resultado["conferencia"]["extras_destino"] == [extra]
+    assert leituras.count(fora) == 1 and leituras.count(participante) == 2
+
+
 def test_candidates_do_not_make_a_partial_source_look_complete(monkeypatch):
     raw = {item: _entry(item, "started" if index < 61 else "candidate")
            for index, item in enumerate(IDS)}

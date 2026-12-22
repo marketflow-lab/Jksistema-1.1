@@ -60,6 +60,15 @@ class ListaPedidoPrecoSku(BaseModel):
     valor_unitario_usd: float = Field(strict=True, ge=0, allow_inf_nan=False)
 
 
+class ListaPedidoQuantidadeSku(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    sku: str = Field(min_length=1)
+    store_id: str
+    quantidade_anterior: int = Field(strict=True, ge=0, le=9_007_199_254_740_991)
+    quantidade: int = Field(strict=True, ge=0, le=9_007_199_254_740_991)
+
+
 class ListaPedidoUpdateRequest(BaseModel):
     nome_lista: str | None = None
     loja: str | None = None
@@ -67,6 +76,7 @@ class ListaPedidoUpdateRequest(BaseModel):
     status: str | None = None
     itens: list[dict] | None = None
     preco_sku: ListaPedidoPrecoSku | None = None
+    quantidade_sku: ListaPedidoQuantidadeSku | None = None
     numero_invoice: str | None = None
     fornecedor_id: str | None = None
     supplier: str | None = None

@@ -177,6 +177,81 @@ def test_preco_no_detalhe_grava_so_o_sku_da_lista_e_preserva_aprovacao(tmp_path,
     assert atual["itens"][1] == outro and outra["itens"] == lista["itens"]
 
 
+@pytest.fixture
+def cliente_quantidade(tmp_path, monkeypatch):
+    monkeypatch.setattr(service.common, "get_tenant_path", lambda tenant: str(tmp_path / tenant))
+    app = FastAPI()
+    app.include_router(create_medias_compras_router())
+    app.dependency_overrides[service.common.get_tenant_id] = lambda: "tenant-a"
+    with TestClient(app) as client:
+        yield client
+
+
+def test_quantidade_preserva_preco_aprovacao_e_cubagem_historica_por_unidade(cliente_quantidade):
+    alvo = {**_item("037", 4, 1.125), "Qtd": 4, "Valor total em dólar": 4.5, "valor_total_informado": True,
+            "M3": 0.12, "compra_aprovada": True, "compra_aprovada_em": "2026-11-04T10:00:00",
+            "analise_simulacao_importacao_sku": {"antiga": True}}
+    outro = _item("37", 4, 99)
+    lista = {"id": "a", "store_id": "loja-a", "status": "Recebido", "itens": [alvo, outro]}
+    outra = {**lista, "id": "b", "store_id": "loja-b"}
+    service.common._salvar_listas_pedidos("tenant-a", [lista, outra])
+    url = "/api/medias-compras/listas-pedidos/a"
+
+    def editar(anterior, nova):
+        pedido = {"sku": "037", "store_id": "loja-a", "quantidade_anterior": anterior, "quantidade": nova}
+        return cliente_quantidade.put(url, json={"quantidade_sku": pedido})
+
+    resposta = editar(4, 5)
+    assert resposta.status_code == 200, resposta.text
+    dados = resposta.json()
+    assert dados["success"] and dados["updated_at"]
+    assert dados["quantidade_sku"] == {
+        "sku": "037", "store_id": "loja-a", "quantidade": 5, "valor_unitario_usd": 1.125,
+        "total_usd": 5.63, "m3": pytest.approx(0.15),
+    }
+    assert editar(4, 8).status_code == 409
+    atual, intacta = service.common._carregar_listas_pedidos("tenant-a")
+    salvo = atual["itens"][0]
+    assert salvo["Quantidade"] == salvo["Qtd"] == 5 and salvo["Valor unidade"] == 1.125
+    assert salvo["Valor total"] == salvo["Valor total em dólar"] == 5.63
+    assert salvo["M3"] == pytest.approx(0.15)
+    assert salvo["compra_aprovada"] and salvo["compra_aprovada_em"] == alvo["compra_aprovada_em"]
+    assert "valor_total_informado" not in salvo and "analise_simulacao_importacao_sku" not in salvo
+    assert atual["itens"][1] == outro and intacta == outra
+
+    zerado = editar(5, 0).json()["quantidade_sku"]
+    assert zerado["quantidade"] == zerado["total_usd"] == zerado["m3"] == 0
+    restaurado = editar(0, 6).json()["quantidade_sku"]
+    assert restaurado["valor_unitario_usd"] == 1.125 and restaurado["total_usd"] == 6.75
+    assert restaurado["m3"] == pytest.approx(0.18)
+
+
+def test_quantidade_rejeita_valor_ou_destino_invalido_e_aceita_item_sem_cubagem(cliente_quantidade):
+    item = {"SKU": "001", "Quantidade": 2, "Valor total": 2.5}
+    lista = {"id": "a", "store_id": "loja-a", "itens": [item]}
+    duplicada = {**lista, "id": "b", "itens": [item, item]}
+    service.common._salvar_listas_pedidos("tenant-a", [lista, duplicada])
+    url = "/api/medias-compras/listas-pedidos/"
+    pedido = {"sku": "001", "store_id": "loja-a", "quantidade_anterior": 2, "quantidade": 3}
+
+    def editar(destino="a", **alteracoes):
+        return cliente_quantidade.put(url + destino, json={"quantidade_sku": {**pedido, **alteracoes}})
+
+    for valor in (-1, 1.5, "3", True, 2**53):
+        assert editar(quantidade=valor).status_code == 422
+    assert editar(quantidade_anterior=False).status_code == 422
+    assert cliente_quantidade.put(url + "a", json={"quantidade_sku": pedido, "itens": []}).status_code == 422
+    assert editar(sku="1").status_code == 404
+    assert editar(store_id="loja-b").status_code == 409
+    assert editar("b").status_code == 409
+    assert service.common._carregar_listas_pedidos("tenant-a") == [lista, duplicada]
+    resposta = editar()
+    assert resposta.status_code == 200, resposta.text
+    salvo = resposta.json()["quantidade_sku"]
+    assert salvo["m3"] is None
+    assert salvo["valor_unitario_usd"] == 1.25 and salvo["total_usd"] == 3.75
+
+
 def test_preco_persiste_enquanto_todas_as_vagas_de_calculo_estao_ocupadas(tmp_path, monkeypatch):
     common = service.common
     monkeypatch.setattr(common, "get_tenant_path", lambda tenant: str(tmp_path / tenant))

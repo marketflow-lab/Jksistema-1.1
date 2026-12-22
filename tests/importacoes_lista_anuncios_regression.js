@@ -38,7 +38,7 @@ function harness() {
         URL, AbortController, setTimeout: (callback, delay) => setTimeout(callback, delay === 1000 ? 0 : delay), clearTimeout,
         AUXILIAR_TIMEOUT_MS: 20000, ATUALIZACAO_LISTA_LIMITE_MS: 120000,
         controladoresAuxiliares: new Set(), estadosAnaliseMargensAutomaticas: new Map(),
-        cicloAnaliseMargensAutomaticas: 0,
+        cicloAnaliseMargensAutomaticas: 0, gravacaoItensLista: null,
         cacheMargensLista: {}, filaMargensLista: null, ultimosItensCarregados: [],
         agendarAtualizacaoMargensLista: () => {},
         calculosUnitariosLista: { '385-4': { revisao: 'a'.repeat(64), assinatura: 'b'.repeat(64), calculo: { custoUnitario: 36.15 } } },

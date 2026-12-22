@@ -338,10 +338,11 @@ def test_status_probe_never_creates_or_steers_another_worker(monkeypatch):
         whatsapp_bridge,
         "_run_conversation_agent",
         lambda *_args, **_kwargs: {
-            "action": "delegate", "reply_text": "Ainda estou consultando as fontes.",
+            "action": "delegate", "relation_to_active_job": "status", "reply_text": "Ainda estou consultando as fontes.",
             "job_prompt": "Crie outra tarefa", "job_title": "Outra", "thread_id": "thread-luna",
         },
     )
+    monkeypatch.setattr(whatsapp_bridge, "_submit_function_manager_job", lambda *_args, **_kwargs: pytest.fail("status must not enqueue a job"))
     monkeypatch.setattr(whatsapp_bridge, "_create_dual_worker_task", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("no worker")))
     monkeypatch.setattr(console_tasks, "steer", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("no steer")))
     monkeypatch.setattr(whatsapp_bridge, "_post_message_result", lambda _cfg, _mid, payload: sent.append(payload) or {"status": "sent"})
@@ -351,7 +352,7 @@ def test_status_probe_never_creates_or_steers_another_worker(monkeypatch):
         subject="subject-1", phone="5511999999999", request_text="?",
         media=None, transcription=None, phone_ai_behavior="",
     ) is True
-    assert sent[0]["response"] == "Ainda estou consultando as fontes."
+    assert sent[0]["response"] == "Sim. A consulta esta em andamento e ainda nao foi concluida."
 
 
 def test_worker_result_is_rewritten_by_luna_before_proactive_delivery(monkeypatch):
@@ -514,7 +515,7 @@ def test_waiting_tick_uses_deterministic_text_at_fifteen_seconds(monkeypatch):
     assert whatsapp_bridge._maybe_send_dual_conversation_tick(_config(), {}, "wamid-3", pending, task) is True
     assert proactive[0]["event_type"] == "task_conversation"
     assert proactive[0]["text"] == "Ainda estou consultando as fontes necessárias. Assim que concluir, envio o resultado aqui."
-    assert saved[0][1]["tick_index"] == 1
+    assert [item["tick_index"] for mid, item in saved if mid == "wamid-3"] == [1]
 
 
 def test_codex_conversation_lanes_are_distinct_and_legacy_identity_is_stable():

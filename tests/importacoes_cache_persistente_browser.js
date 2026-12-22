@@ -210,7 +210,7 @@ async function saved(page, key, predicate) {
         await detalhe.locator('#tbodyLista tr[data-sku="001"]').waitFor({ timeout: 10000 });
         await detalhe.waitForFunction(() => ultimaListaCarregada?.id === 'A');
         assert.strictEqual(state.calls.cost, 0, 'Restaurar cópia não repete custo antes do detalhe atualizado.');
-        assert.strictEqual(await detalhe.locator('tr[data-sku="001"] [data-col-key="quantidade"]').textContent(), '2');
+        assert.strictEqual(await detalhe.locator('tr[data-sku="001"] input.quantidade-sku').inputValue(), '2');
         sku = await context.newPage();
         await sku.goto(origin + '/importacoes_sku.html?lista_id=A&sku=001');
         await sku.waitForFunction(() => document.getElementById('vTituloPt').textContent === 'Cadastro confirmado'
@@ -242,7 +242,7 @@ async function saved(page, key, predicate) {
         state.pending = gate();
         await reabertura.goto(origin + '/importacoes_lista.html?lista_id=A');
         await reabertura.locator('#tbodyLista tr[data-sku="001"]').waitFor();
-        assert.strictEqual(await reabertura.locator('tr[data-sku="001"] [data-col-key="quantidade"]').textContent(), '9');
+        assert.strictEqual(await reabertura.locator('tr[data-sku="001"] input.quantidade-sku').inputValue(), '9');
         assert.strictEqual(await reabertura.evaluate(() => faturamentoVendas12m), 100,
             'A lista nova preserva o faturamento da loja mesmo com o custo ainda em consulta.');
         assert.strictEqual(await reabertura.evaluate(() => ultimaAnaliseCustoPosto), null,
@@ -325,7 +325,7 @@ async function saved(page, key, predicate) {
 
         state.complementsForbidden = true;
         await detalhe.evaluate(() => carregarDetalheLista());
-        await detalhe.waitForFunction(() => document.querySelector('tr[data-sku="001"] [data-col-key="quantidade"]').textContent === '9');
+        await detalhe.waitForFunction(() => document.querySelector('tr[data-sku="001"] input.quantidade-sku').value === '9');
         await detalhe.waitForFunction(() => controladoresAuxiliares.size === 0);
         assert.strictEqual(await detalhe.locator('#tbodyLista tr[data-sku]').count(), 1, '403 de complemento preserva a lista autorizada.');
         await detalhe.waitForFunction(() => document.getElementById('cacheListaStatus').textContent === 'Dados atualizados.');

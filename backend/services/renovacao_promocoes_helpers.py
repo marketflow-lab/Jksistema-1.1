@@ -109,6 +109,9 @@ def _renovacao_participante_campanha(
     return not identificador.upper().startswith("MLB") or identificador == item_id
 
 
+_ESTADOS_FORA_DA_CAMPANHA = {"candidate", "eligible", "finished", "ended", "inactive", "cancelled", "canceled"}
+
+
 def _renovacao_selecionar_participacao_exata(
     promocoes: list, campanha_id: str, item_id: str, seller_id=None,
 ) -> dict:
@@ -148,7 +151,7 @@ def _renovacao_selecionar_participacao_exata(
             return {"situacao": "inconclusivo", "erro": "Tipo de campanha conflitante"}
         # status_item indica o estado do anuncio e nao comprova participacao.
         status = _renovacao_status_participacao({"status": raw.get("status") or raw.get("state")})
-        if status in {"candidate", "eligible", "finished", "ended", "inactive", "cancelled", "canceled"}:
+        if status in _ESTADOS_FORA_DA_CAMPANHA:
             continue
         if status not in {"started", "active", "approved", "pending", "programmed", "programada", "scheduled", "ready_to_start"}:
             return {"situacao": "inconclusivo", "erro": "Estado de participacao nao confirmado"}
@@ -183,6 +186,10 @@ def _renovacao_espera_leitura(resposta, tentativa: int) -> float | None:
     return min(18.0, max(espera_minima, 1.8 ** tentativa) + random.uniform(0.2, 1.0))
 
 
+class _CondicaoItemInelegivel(Exception):
+    """O Mercado Livre exige produto novo para consultar promoções deste anúncio."""
+
+
 def _renovacao_get_participacoes(client_id, loja, cfg, method, url, **opcoes):
     if method != "GET":
         raise ValueError("A consulta de participacoes requer GET")
@@ -197,6 +204,11 @@ def _renovacao_get_participacoes(client_id, loja, cfg, method, url, **opcoes):
             if espera is None:
                 raise
         else:
+            if resposta.status_code == 400:
+                dados = _renovacao_json_response(resposta)
+                if (isinstance(dados, dict) and dados.get("error") == "bad_request"
+                        and str(dados.get("message") or "").strip().lower().rstrip(".") == "the item condition must be new"):
+                    raise _CondicaoItemInelegivel
             if resposta.status_code not in _PARTICIPACAO_HTTP_TRANSITORIO or tentativa == _PARTICIPACAO_TENTATIVAS:
                 return resposta, cfg
             espera = _renovacao_espera_leitura(resposta, tentativa)
@@ -212,6 +224,11 @@ def _renovacao_consultar_participacoes(client_id, loja, cfg, item_id, campanhas)
         promocoes, cfg = ctx._ml_obter_promocoes_item(
             client_id, loja, cfg, item_id, request_fn=_renovacao_get_participacoes, strict=True, force_refresh=True,
         )
+    except _CondicaoItemInelegivel:
+        # A condição não prova ausência se a própria campanha apontou participação.
+        return {campaign: {"situacao": "inconclusivo", "condicao_inelegivel": True,
+                           "erro": "O Mercado Livre exige que o produto seja novo (HTTP 400)."}
+                for campaign in campanhas}, cfg
     except Exception as exc:
         if isinstance(exc, requests.Timeout):
             erro = "Tempo esgotado ao consultar participacoes no Mercado Livre"
@@ -728,12 +745,21 @@ def _renovacao_listar_itens_campanha(
         else:
             expected_count = int(ativos) + int(programados)
     candidatos = []
+    possiveis_participantes = set()
     for status_item, status in (("active", ""), ("", "started"), ("", "pending"), ("", "")):
-        itens, _raw, cfg = ctx._ml_listar_itens_promocao_com_raw(
+        itens, registros, cfg = ctx._ml_listar_itens_promocao_com_raw(
             client_id, loja, cfg, campanha_id, promotion_type=promotion_type,
             usar_fallback_pesado=False, max_items=5000, buscar_detalhes=False,
             status_item_preferencial=status_item, status_promocao=status)
-        candidatos.extend(str(item.get("id")) for item in itens or [] if isinstance(item,dict) and item.get("id"))
+        for item in itens or []:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            item_id = str(item["id"])
+            candidatos.append(item_id)
+            registro = (registros or {}).get(item_id) or {}
+            estado = _renovacao_status_participacao({"status": registro.get("status") or registro.get("state")})
+            if estado not in _ESTADOS_FORA_DA_CAMPANHA:
+                possiveis_participantes.add(item_id)
     candidatos = list(dict.fromkeys(candidatos))
     campanhas = stats.get("campanhas_consulta") or [campanha_id]
     consultas, cfg = _renovacao_confirmar_lote(client_id, loja, cfg, candidatos, campanhas, stats,
@@ -749,6 +775,14 @@ def _renovacao_listar_itens_campanha(
             estatisticas=stats)
     itens = [{"id": item} for item in ids]
     inconclusivos = stats.get("inconclusivos", {})
+    # A varredura da loja também encontra produtos usados fora da campanha.
+    # Só retire esses extras depois de confirmar toda a origem por anúncio.
+    if expected_count is not None and len(ids) == expected_count:
+        for item in set(inconclusivos) - possiveis_participantes:
+            origem = consultas[item].get(campanha_id) or {}
+            if origem.get("condicao_inelegivel"):
+                inconclusivos.pop(item)
+                consultas.pop(item)
     if validar_quantidade and any(campanha_id in erros for erros in inconclusivos.values()):
         raise RenovacaoParticipacaoInconclusiva(inconclusivos, campanha_id)
     if validar_quantidade:

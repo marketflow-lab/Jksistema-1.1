@@ -32,7 +32,7 @@ from backend.schemas import (
     ListaPedidoUpdateRequest,
     MediasComprasSkusOcultosRequest,
 )
-from backend.schemas.medias_compras import ListaPedidoPrecoSku
+from backend.schemas.medias_compras import ListaPedidoPrecoSku, ListaPedidoQuantidadeSku
 from backend.services import medias_compras_common as medias_common
 from backend.services.importacoes_consultas_cache import CacheConsultas
 from backend.services.importacoes_financeiro import (
@@ -42,7 +42,10 @@ from backend.services.path_coordination import path_lock_for
 from backend.services.medias_compras_common import *
 from backend.services.medias_compras_excel import *
 from backend.services.medias_compras_fiscal import *
-from backend.services.medias_compras_fiscal import _ContextoCadastroLista, _pick_cadastro_link
+from backend.services.medias_compras_fiscal import (
+    _ContextoCadastroLista, _campo_cubagem_historica, _limpar_campos_cubagem,
+    _normalizar_coluna_cadastro_meta, _pick_cadastro_link,
+)
 from backend.services.runtime_bridge import bind_runtime_globals
 
 
@@ -1486,14 +1489,43 @@ def _proteger_itens_aprovados_lista(
     return novos
 
 
-def _editar_preco_sku(client_id: str, lista: dict, preco: ListaPedidoPrecoSku) -> dict:
-    loja = str(lista.get("store_id") or "").strip()
-    if not loja and preco.store_id:
-        loja = _resolver_escopo_loja_medias(client_id, lista.get("loja"), "").get("store_id") or ""
-    if loja != preco.store_id:
-        raise HTTPException(409, "A loja da lista mudou. Atualize o SKU antes de editar o preço.")
+def _recalcular_cubagem_quantidade(item: dict, anterior: int, historica: bool) -> float | None:
+    # O detalhe histórico prioriza o volume total salvo, mesmo após mudar a quantidade.
+    individual = None
+    if item.get("Cubagem status") != "pendente":
+        individual = _campo_cubagem_historica(item, individual=True)
+        if individual is None and historica and anterior > 0:
+            volume = _campo_cubagem_historica(item)
+            if volume is not None:
+                individual = volume / anterior
+    quantidade = item["Quantidade"]
+    total = 0.0 if quantidade == 0 else None
+    if individual is not None:
+        total = float(individual * quantidade)
+        if not math.isfinite(total) or float(individual) <= 0:
+            raise HTTPException(422, "Cubagem fora do intervalo permitido.")
+    _limpar_campos_cubagem(item)
+    item["M3 individual"] = float(individual) if individual is not None else ""
+    item["M3"] = item["m3"] = item[CBM_LISTA_PEDIDO_KEY] = total if total is not None else ""
+    return total
 
-    sku = preco.sku.upper()
+
+def _atualizar_aliases_item_sku(item: dict, campos: tuple[str, ...], numero: int | float) -> None:
+    aliases = {_normalizar_coluna_cadastro_meta(chave) for chave in campos}
+    item[campos[0]] = numero
+    for chave in item:
+        if _normalizar_coluna_cadastro_meta(chave) in aliases:
+            item[chave] = numero
+
+
+def _editar_item_sku(client_id: str, lista: dict, edicao: ListaPedidoPrecoSku | ListaPedidoQuantidadeSku) -> dict:
+    loja = str(lista.get("store_id") or "").strip()
+    if not loja and edicao.store_id:
+        loja = _resolver_escopo_loja_medias(client_id, lista.get("loja"), "").get("store_id") or ""
+    if loja != edicao.store_id:
+        raise HTTPException(409, "A loja da lista mudou. Atualize o SKU antes de editar.")
+
+    sku = edicao.sku.upper()
     itens = [item for item in lista.get("itens") or [] if isinstance(item, dict)
              and str(item.get("SKU") or item.get("sku") or "").strip().upper() == sku]
     if not itens:
@@ -1508,25 +1540,42 @@ def _editar_preco_sku(client_id: str, lista: dict, preco: ListaPedidoPrecoSku) -
     totais = ("Valor total", "Valor total em dólar", "Valor total em dolar", "Valor total em d?lar",
               "Sub-total(USD)", "Subtotal USD", "Sub total", "Subtotal")
     normalizado = _normalizar_item_lista_pedido(item)
-    anterior = _to_float(_primeiro_texto_item(item, unitarios), normalizado["Valor unidade"])
-    if anterior != preco.valor_anterior_usd:
-        raise HTTPException(409, "O preço deste SKU foi alterado. Atualize a página e confira o valor.")
+    valor = item.get("Valor unidade")
+    if not isinstance(valor, (int, float)):
+        valor = _to_float(_primeiro_texto_item(item, unitarios), normalizado["Valor unidade"])
     quantidade = normalizado["Quantidade"]
-    valor = preco.valor_unitario_usd
+    resultado = {"sku": sku, "store_id": loja}
+    if isinstance(edicao, ListaPedidoQuantidadeSku):
+        if quantidade != edicao.quantidade_anterior:
+            raise HTTPException(409, "A quantidade deste SKU foi alterada. Atualize a página e confira o valor.")
+        # Pedidos antigos podem ter apenas o subtotal, sem preço unitário explícito.
+        if quantidade and valor <= 0 and item.get("valor_unitario_informado") is not True:
+            subtotal = _to_float(_primeiro_texto_item(item, totais), normalizado["Valor total"])
+            if subtotal > 0:
+                valor = subtotal / quantidade
+        if not math.isfinite(valor) or valor < 0:
+            raise HTTPException(422, "Valor unitário em dólar fora do intervalo permitido.")
+        quantidade = edicao.quantidade
+        _atualizar_aliases_item_sku(item, ("Quantidade", "quantity", "Qtd", "Qtde", "Qty"), quantidade)
+        resultado["quantidade"] = quantidade
+        resultado["m3"] = _recalcular_cubagem_quantidade(
+            item, edicao.quantidade_anterior, _cubagem_lista_historica(lista),
+        )
+    else:
+        if valor != edicao.valor_anterior_usd:
+            raise HTTPException(409, "O preço deste SKU foi alterado. Atualize a página e confira o valor.")
+        valor = edicao.valor_unitario_usd
+        item["valor_unitario_informado"] = True
     try:
         total = float((Decimal(str(valor)) * quantidade).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
     except InvalidOperation as exc:
         raise HTTPException(422, "Valor em dólar fora do intervalo permitido.") from exc
-    for campos, numero in ((unitarios, valor), (totais, total)):
-        item[campos[0]] = numero
-        for chave in campos[1:]:
-            if chave in item:
-                item[chave] = numero
-    item["valor_unitario_informado"] = True
+    _atualizar_aliases_item_sku(item, unitarios, valor)
+    _atualizar_aliases_item_sku(item, totais, total)
     item.pop("valor_total_informado", None)
     item.pop("analise_simulacao_importacao_sku", None)
     lista["itens"] = [item if original is itens[0] else original for original in lista["itens"]]
-    return {"sku": sku, "store_id": loja, "valor_unitario_usd": valor, "total_usd": total}
+    return {**resultado, "valor_unitario_usd": valor, "total_usd": total}
 
 
 async def api_medias_compras_lista_pedido_editar(
@@ -1537,7 +1586,7 @@ async def api_medias_compras_lista_pedido_editar(
     from backend.services.blocking_workers import run_blocking, run_heavy
 
     # O rateio e a projeção do SKU podem ocupar as duas vagas de cálculo ao abrir o detalhe.
-    executar = run_blocking if req.preco_sku is not None else run_heavy
+    executar = run_blocking if req.preco_sku is not None or req.quantidade_sku is not None else run_heavy
     return await executar(_api_medias_compras_lista_pedido_editar_sync, lista_id=lista_id, req=req, client_id=client_id)
 
 
@@ -1561,11 +1610,13 @@ def _api_medias_compras_lista_pedido_editar_sync(
     )
     alterou = False
     alterou_loja = False
-    preco_salvo = None
-    if "preco_sku" in campos_informados:
-        if campos_informados != {"preco_sku"} or req.preco_sku is None:
-            raise HTTPException(422, "Envie apenas a edição de preço do SKU.")
-        preco_salvo = _editar_preco_sku(client_id, lista, req.preco_sku)
+    resultado_sku = None
+    for campo_sku, edicao in (("preco_sku", req.preco_sku), ("quantidade_sku", req.quantidade_sku)):
+        if campo_sku not in campos_informados:
+            continue
+        if campos_informados != {campo_sku} or edicao is None:
+            raise HTTPException(422, "Envie apenas uma edição de preço ou quantidade do SKU.")
+        resultado_sku = {campo_sku: _editar_item_sku(client_id, lista, edicao)}
         alterou = True
     if "fornecedor_id" in campos_informados:
         lista.update(_resolver_fornecedor_lista(client_id, req.fornecedor_id))
@@ -1652,14 +1703,14 @@ def _api_medias_compras_lista_pedido_editar_sync(
         )
 
     if alterou:
-        lista["updated_at"] = datetime.now().isoformat(timespec="microseconds" if preco_salvo else "seconds")
+        lista["updated_at"] = datetime.now().isoformat(timespec="microseconds" if resultado_sku else "seconds")
     listas[idx] = lista
     _salvar_listas_pedidos(client_id, listas)
     if alterou:
         _limpar_cache_lista_pedido(client_id, str(lista.get("id", "") or ""), manter_versao=lista.get("updated_at"))
 
-    if preco_salvo:
-        return {"success": True, "preco_sku": preco_salvo, "updated_at": lista["updated_at"]}
+    if resultado_sku:
+        return {"success": True, **resultado_sku, "updated_at": lista["updated_at"]}
 
     return {
         "success": True,

@@ -52,7 +52,7 @@ async function verificar(mode, status) {
             B: { revisao: 'rev', assinatura: 'sig', calculo: { custoUnitario: 10 } },
         },
         cacheMargensLista: mode === 'cache-read' ? {} : { A: record },
-        filaMargensLista: null, cicloAnaliseMargensAutomaticas: 0, estadosAnaliseMargensAutomaticas: new Map(),
+        filaMargensLista: null, gravacaoItensLista: null, cicloAnaliseMargensAutomaticas: 0, estadosAnaliseMargensAutomaticas: new Map(),
         contextoCarregamentoAtual: () => ({ geracao: 1 }), carregamentoVigente: () => true,
         chaveSkuCustoCadastro: value => value, obterConcorrenciaMargensLista: async () => 2,
         restaurarMargensCompartilhadasLista: async () => {}, priorizarPendentesMargens: () => {},

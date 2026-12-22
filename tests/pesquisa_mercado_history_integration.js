@@ -73,7 +73,8 @@ async function main(){
   assert.match(await bomba.innerText(),/200/);assert.match(await bomba.innerText(),/2 pesquisa/);
   const sensor=page.locator('#pm-consolidated-rows tr').filter({hasText:'Sensor de temperatura'});
   assert.doesNotMatch(await sensor.locator('td').first().innerText(),/\d/,'latest pending observation has no rank');
-  assert.match(await sensor.innerText(),/Avant Pro indisponiveis/);
+  assert.match(await sensor.innerText(),/Quantidade de vendas do Avant Pro indisponivel/);
+  assert.match(await sensor.innerText(),/Media mensal do Avant Pro indisponivel/);
   await bomba.locator('[data-origin-index]').click();
   await page.waitForFunction(()=>document.querySelectorAll('#pm-consolidated-origin-list [data-consult-job]').length===2);
   await page.locator(`#pm-consolidated-origin-list [data-consult-job="${meta.old}"]`).click();

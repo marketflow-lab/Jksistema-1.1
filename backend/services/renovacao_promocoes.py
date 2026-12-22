@@ -526,8 +526,6 @@ def _renovacao_montar_conferencia(consultas, campanha_origem_id, campanha_destin
         if origem.get("situacao") != "participante":
             if destino.get("situacao") == "participante":
                 extras.append(item_id)
-            elif destino.get("situacao") == "inconclusivo":
-                inconclusivos.append({"item_id": item_id, "erro": destino.get("erro") or "Destino inconclusivo"})
             continue
         raw_origem, raw_destino = origem.get("raw") or {}, destino.get("raw") or {}
         status = _renovacao_status_participacao(raw_origem)
@@ -592,8 +590,13 @@ def _renovacao_copiar_mlbs_campanha(
             stats["campanhas_consulta"], stats, progress_callback, 49, 58)
         consultas_iniciais = stats["consultas"]
     if not somente_conferir:
-        if stats.get("inconclusivos"):
-            raise RenovacaoParticipacaoInconclusiva(stats["inconclusivos"])
+        # A situação no destino só interfere na cópia de quem participa da origem.
+        fora_origem = {item: consulta for item, consulta in consultas_iniciais.items()
+                       if consulta.get(campanha_origem_id, {}).get("situacao") == "ausente"}
+        pendencias = {item: erros for item, erros in stats.get("inconclusivos", {}).items()
+                      if item not in fora_origem}
+        if pendencias:
+            raise RenovacaoParticipacaoInconclusiva(pendencias)
         _renovacao_exigir_coleta_completa(itens_ref, expected_origem_count, campanha_origem_id)
         if not item_ids:
             raise HTTPException(400, "Nao encontrei participantes confirmados na campanha de origem.")
@@ -636,11 +639,12 @@ def _renovacao_copiar_mlbs_campanha(
                     60+30*numero/max(1,len(item_ids)),
                     f"Sincronizando anuncios: {numero}/{len(item_ids)} processados.",
                     processados=numero, total=len(item_ids))
-        # Verificacao final independente das respostas de POST/PUT.
+        # Reconfere todos os participantes da origem, preservando os extras já vistos no destino.
         final_stats = {}
         consultas, cfg = _renovacao_confirmar_lote(client_id, loja, cfg,
-            list(consultas_iniciais), stats["campanhas_consulta"], final_stats,
+            item_ids, stats["campanhas_consulta"], final_stats,
             progress_callback, 91, 97)
+        consultas.update(fora_origem)
     else:
         consultas = consultas_iniciais
     conferencia = _renovacao_montar_conferencia(consultas, campanha_origem_id,

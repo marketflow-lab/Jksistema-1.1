@@ -242,6 +242,96 @@ async function waitUntil(predicate) {
   throw new Error('Condição sintética não atingida.');
 }
 
+async function testEdicaoQuantidadeNaLista(browser) {
+  const { context, page, state } = await environment(browser, { complete: true, needMargins: true, realCache: true });
+  const lista = state.lists.A;
+  const item = lista.itens[0];
+  Object.assign(item, { M3: 0.2, 'Cubagem status': 'historico', 'Valor total': 20 });
+  Object.assign(lista, { total_quantidade: 5, total_usd: 35 });
+  state.savedLists.A = lista;
+  const recibo = gate();
+  const reciboPreco = gate();
+  await page.route('http://jk.test/api/medias-compras/listas-pedidos/A', async route => {
+    if (route.request().method() !== 'PUT') return route.fallback();
+    const pedido = route.request().postDataJSON();
+    state.updates.push(pedido);
+    const quantidade = pedido.quantidade_sku?.quantidade;
+    if (quantidade === 8) return route.fulfill({ status: 409, json: { detail: 'Quantidade alterada em outra janela.' } });
+    if (quantidade === 9) return route.fulfill({ json: { success: true, lista } });
+    if (pedido.quantidade_sku) {
+      await recibo.promise;
+      item.Quantidade = quantidade;
+      item.M3 = quantidade / 10;
+      lista.total_quantidade = quantidade + 3;
+    } else {
+      await reciboPreco.promise;
+      item['Valor unidade'] = pedido.preco_sku.valor_unitario_usd;
+    }
+    item['Valor total'] = item.Quantidade * item['Valor unidade'];
+    lista.total_usd = item['Valor total'] + 15;
+    const salvo = { sku: '001', store_id: 'store-A', valor_unitario_usd: item['Valor unidade'], total_usd: item['Valor total'] };
+    return route.fulfill({ json: { success: true, ...(pedido.quantidade_sku
+      ? { quantidade_sku: { ...salvo, quantidade, m3: item.M3 } } : { preco_sku: salvo }) } });
+  });
+  const url = 'http://jk.test/importacoes_lista.html?lista_id=A';
+  await page.goto(url);
+  const linha = page.locator('tr[data-sku="001"]');
+  const qtd = linha.getByRole('spinbutton', { name: 'Quantidade do SKU 001' });
+  const totalQtd = page.locator('.totais-row [data-col-key="quantidade"]');
+  const preco = linha.locator('button[data-edit-preco-sku]');
+  await waitUntil(() => state.calls.cost === 1);
+  await qtd.fill('17');
+  state.prefs.resolve();
+  await page.waitForFunction(() => preferenciasColunasCarregadas);
+  assert(await qtd.evaluate(el => document.activeElement === el));
+  await qtd.press('Escape');
+  assert.strictEqual(await qtd.inputValue(), '2');
+  for (const invalido of ['', '-1', '1.5']) {
+    await qtd.fill(invalido);
+    await qtd.press('Enter');
+    assert(await qtd.evaluate(el => !el.validity.valid && document.activeElement === el));
+    await qtd.press('Escape');
+  }
+  assert.deepStrictEqual(state.updates, []);
+
+  const consultas = state.calls.polling;
+  await qtd.fill('5');
+  await preco.click();
+  const editorPreco = linha.locator('[data-col-key="valor_usd"] input');
+  await editorPreco.fill('12,50');
+  await editorPreco.press('Enter');
+  await waitUntil(() => state.updates.length > 0);
+  assert.deepStrictEqual(state.updates, [
+    { quantidade_sku: { sku: '001', store_id: 'store-A', quantidade_anterior: 2, quantidade: 5 } },
+  ]);
+  assert.strictEqual(await totalQtd.textContent(), '5', 'Somar apenas depois da confirmação do servidor.');
+  recibo.resolve();
+  await waitUntil(() => state.updates.length === 2);
+  assert.strictEqual(await totalQtd.textContent(), '8');
+  assert.strictEqual(await linha.locator('[data-col-key="m3"]').textContent(), '0,5000');
+  assert.strictEqual(await preco.textContent(), '$12.50', 'A confirmação da quantidade preserva o preço em gravação.');
+  assert.strictEqual(state.calls.polling, consultas);
+  reciboPreco.resolve();
+  await waitUntil(() => state.calls.cost > 1);
+  assert.strictEqual(await qtd.inputValue(), '5');
+  assert.strictEqual(await page.locator('#totalGeral').textContent(), 'Total geral: $77.50');
+  assert.match(await page.locator('#meta').textContent(), /Quantidade total: 8/);
+  for (const [valor, erro] of [['8', 'Quantidade alterada em outra janela.'], ['9', 'O servidor não confirmou']]) {
+    await qtd.fill(valor);
+    await qtd.press('Enter');
+    await page.locator('#erro').filter({ hasText: erro }).waitFor();
+    assert.strictEqual(await qtd.inputValue(), '5');
+    assert.strictEqual(await totalQtd.textContent(), '8');
+  }
+  await qtd.fill('0');
+  await qtd.press('Enter');
+  await totalQtd.filter({ hasText: /^3$/ }).waitFor();
+  assert.strictEqual(await page.locator('#totalGeral').textContent(), 'Total geral: $15.00');
+  assert.strictEqual(page.url(), url);
+  assert.deepStrictEqual(state.errors, []);
+  await context.close();
+}
+
 async function testEdicaoPrecoNaLista(browser) {
   const { context, page, state } = await environment(browser, { complete: true, needMargins: true, realCache: true });
   const lista = state.lists.A;
@@ -409,6 +499,8 @@ async function testEdicaoPrecosConsecutivos(browser) {
 (async () => {
   const browser = await chromium.launch({ headless: true });
   try {
+    await testEdicaoQuantidadeNaLista(browser);
+    console.log('Importação: editar quantidade, cancelar, gravar junto com preço, recalcular e reverter falhas: OK');
     await testEdicaoPrecoNaLista(browser);
     await testEdicaoPrecosConsecutivos(browser);
     console.log('Importação: preço em dólar na lista, cancelamento, confirmação, totais, custo e conflito: OK');
@@ -592,7 +684,7 @@ async function testEdicaoPrecosConsecutivos(browser) {
     await queued.page.goto('http://jk.test/importacoes_lista.html?lista_id=A');
     await queued.page.locator('#tbodyLista tr[data-sku="001"]').waitFor();
     await waitUntil(() => queued.state.calls.polling >= 3);
-    assert.strictEqual(await queued.page.locator('tr[data-sku="001"] [data-col-key="quantidade"]').textContent(), '2');
+    assert.strictEqual(await queued.page.locator('tr[data-sku="001"] input.quantidade-sku').inputValue(), '2');
     await queued.page.waitForFunction(() => /131,33/.test(document.querySelector('tr[data-sku="001"] [data-col-key="valor_unit_brl"]')?.textContent),
       undefined, { timeout: 5000 });
     assert.match(await queued.page.locator('#cacheListaStatus').textContent(), /Atualizando cálculos/);
@@ -604,7 +696,7 @@ async function testEdicaoPrecosConsecutivos(browser) {
     await queued.page.waitForFunction(() => ultimosItensCarregados[0]?.Quantidade === 4);
     await queued.page.waitForFunction(() => /^(Dados|Itens) atualizados/.test(document.getElementById('cacheListaStatus').textContent)
       && !/Atualizando/.test(document.getElementById('cacheListaStatus').textContent));
-    assert.strictEqual(await queued.page.locator('tr[data-sku="001"] [data-col-key="quantidade"]').textContent(), '4');
+    assert.strictEqual(await queued.page.locator('tr[data-sku="001"] input.quantidade-sku').inputValue(), '4');
     await queued.page.waitForFunction(() => /157,60/.test(document.querySelector('tr[data-sku="001"] [data-col-key="valor_unit_brl"]')?.textContent));
     assert.match(await queued.page.locator('tr[data-sku="001"] [data-col-key="valor_unit_brl"]').textContent(), /157,60/);
     assert.strictEqual(queued.state.calls.fiscal, 2, 'A versão pronta obtém a nova base após mudar quantidade e cotação');
@@ -618,9 +710,9 @@ async function testEdicaoPrecosConsecutivos(browser) {
       revisao.state.ready = true;
       revisao.state.prefs.resolve();
       await revisao.page.goto('http://jk.test/importacoes_lista.html?lista_id=A');
-      const quantidade = revisao.page.locator('tr[data-sku="001"] [data-col-key="quantidade"]');
+      const quantidade = revisao.page.locator('tr[data-sku="001"] input.quantidade-sku');
       await quantidade.waitFor();
-      assert.strictEqual(await quantidade.textContent(), '2');
+      assert.strictEqual(await quantidade.inputValue(), '2');
       await waitUntil(() => revisao.state.calls.polling === 1);
       const editor = revisao.page.locator('tr[data-sku="001"] .proporcao-sku-input');
       if (listaEditada === 'B') await editor.focus();
@@ -636,13 +728,13 @@ async function testEdicaoPrecosConsecutivos(browser) {
       revisao.state.detail.resolve();
       if (listaEditada === 'B') {
         await waitUntil(() => revisao.state.calls.polling === 2);
-        assert.strictEqual(await quantidade.textContent(), '2', 'A reconsulta aguarda a edição ativa');
+        assert.strictEqual(await quantidade.inputValue(), '2', 'A reconsulta aguarda a edição ativa');
         assert.strictEqual(await editor.evaluate(campo => campo === document.activeElement), true);
         await editor.blur();
       }
       const quantidadeAtual = listaEditada === 'A' ? 9 : 4;
       await revisao.page.waitForFunction(esperada => ultimosItensCarregados[0]?.Quantidade === esperada, quantidadeAtual);
-      assert.strictEqual(await quantidade.textContent(), String(quantidadeAtual));
+      assert.strictEqual(await quantidade.inputValue(), String(quantidadeAtual));
       assert.strictEqual(revisao.state.calls.polling, 2);
       assert.strictEqual(revisao.state.calls.saved, 1, 'A reconsulta preserva a cópia já visível');
       if (listaEditada === 'A') {
