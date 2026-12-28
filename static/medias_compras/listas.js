@@ -207,13 +207,13 @@
                 const podeExcluirCancelada = status === 'Pedido cancelado';
                 const emImportacoes = listaPedidoEstaEmImportacoes(status);
                 const tituloExcluir = emImportacoes
-                    ? 'Esta lista ja esta em Importacoes. Exclua pelo modulo Importacoes.'
+                    ? 'Excluir lista de Médias e Pedidos e Importações'
                     : (podeExcluirCancelada ? 'Excluir lista cancelada' : 'Excluir lista');
                 const avisoCancelada = podeExcluirCancelada
                     ? '<div class="lista-item-meta" style="color:#ffbdbd;">Aviso: lista cancelada. A exclusão é permanente.</div>'
                     : '';
                 const avisoImportacoes = emImportacoes
-                    ? '<div class="lista-item-meta" style="color:#ffd2a8;">Lista em Importacoes. Para excluir definitivamente, use o modulo Importacoes.</div>'
+                    ? '<div class="lista-item-meta" style="color:#ffd2a8;">A exclusão também remove a lista de Importações.</div>'
                     : '';
                 const div = document.createElement('div');
                 div.className = 'lista-item' + (ativo ? ' active' : '');
@@ -236,7 +236,7 @@
                                     '<path d="M21.44 11.05L12.25 20.24C10.3 22.19 7.13 22.19 5.18 20.24C3.23 18.29 3.23 15.12 5.18 13.17L14.37 3.98C15.67 2.68 17.78 2.68 19.08 3.98C20.38 5.28 20.38 7.39 19.08 8.69L9.89 17.88C9.24 18.53 8.18 18.53 7.53 17.88C6.88 17.23 6.88 16.17 7.53 15.52L15.66 7.39" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>' +
                                 '</svg>' +
                             '</button>' +
-                            '<button type="button" class="btn-lixeira" data-action="excluir" title="' + tituloExcluir + '" aria-label="' + tituloExcluir + '"' + (emImportacoes ? ' disabled' : '') + '>' +
+                            '<button type="button" class="btn-lixeira" data-action="excluir" title="' + tituloExcluir + '" aria-label="' + tituloExcluir + '"' + '>' +
                                 '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
                                     '<path d="M3 6H21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>' +
                                     '<path d="M8 6V4C8 2.9 8.9 2 10 2H14C15.1 2 16 2.9 16 4V6" stroke="currentColor" stroke-width="2"/>' +
@@ -274,10 +274,6 @@
                     btnExcluir.addEventListener('click', (ev) => {
                         ev.preventDefault();
                         ev.stopPropagation();
-                        if (emImportacoes) {
-                            setStatusListaPedido('Esta lista ja esta em Importacoes. Exclua definitivamente pelo modulo Importacoes.');
-                            return;
-                        }
                         excluirListaPedido(l.id, l.nome_lista || 'Sem nome', status);
                     });
                 }
@@ -385,27 +381,29 @@
 
         async function excluirListaPedido(listaId, nomeLista, statusLista) {
             if (!listaId) return;
-            if (listaPedidoEstaEmImportacoes(statusLista)) {
-                setStatusListaPedido('Esta lista ja esta em Importacoes. Exclua definitivamente pelo modulo Importacoes.');
-                return;
-            }
+            const emImportacoes = listaPedidoEstaEmImportacoes(statusLista);
             const cancelada = String(statusLista || '').trim() === 'Pedido cancelado';
-            const mensagem = cancelada
+            const mensagem = emImportacoes
+                ? `Excluir definitivamente a lista "${nomeLista}" de Médias e Pedidos e Importações?\n\nO Packing List vinculado também será apagado. Essa ação não pode ser desfeita.`
+                : cancelada
                 ? 'Aviso: esta lista cancelada será excluída permanentemente e não poderá ser recuperada.\n\nLista: "' + String(nomeLista || '') + '"\n\nDeseja continuar?'
                 : 'Tem certeza que deseja apagar a lista "' + String(nomeLista || '') + '"?\n\nEssa ação não pode ser desfeita.';
             const confirma = window.confirm(mensagem);
             if (!confirma) return;
             try {
                 setStatusListaPedido(cancelada ? 'Excluindo lista cancelada...' : 'Apagando lista...');
+                const headers = { ...obterAuthHeaders() };
+                if (emImportacoes) headers['x-jk-delete-origin'] = 'medias-compras';
                 const resp = await fetch('/api/medias-compras/listas-pedidos/' + encodeURIComponent(String(listaId)), {
                     method: 'DELETE',
-                    headers: { ...obterAuthHeaders() }
+                    headers
                 });
                 if (!resp.ok) {
                     const err = await resp.json().catch(() => ({}));
                     throw new Error(err.detail || 'Falha ao apagar lista.');
                 }
 
+                limparReferenciasListaExcluida(listaId);
                 listasPedidosResumo = listasPedidosResumo.filter(l => String(l.id) !== String(listaId));
                 if (listaPedidoAtual && String(listaPedidoAtual.id) === String(listaId)) {
                     listaPedidoAtual = null;

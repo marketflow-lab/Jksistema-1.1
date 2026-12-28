@@ -10,6 +10,8 @@
     <link rel="stylesheet" href="/medias_compras/atualizacao-arquivo.css?v=20261029-v1">
     <script src="/medias_compras/atualizacao-arquivo.js?v=20261029-v1"></script>
     <script src="/medias_compras/importacoes-custo-simulado.js?v=20261112-sem-cubagem-v1"></script>
+    <script src="/medias_compras/importacoes-cenario-ncm.js"></script>
+    <link rel="stylesheet" href="/simulador-importacao.css">
     <script src="/medias_compras/importacoes-preco-sku.js?v=1"></script>
     <script src="/medias_compras/importacoes-cache-custos.js?v=20261112-margens-v2"></script>
     <script src="/medias_compras/importacoes-cache-margens.js?v=20261112-v1"></script>
@@ -22,7 +24,7 @@
             color: #e5e5e5;
         }
         .container {
-            max-width: 1220px;
+            max-width: 1920px;
             margin: 0 auto;
             padding: 24px;
         }
@@ -339,14 +341,14 @@
             box-shadow: 0 0 0 2px rgba(103, 180, 255, 0.16);
         }
         .table-wrap {
+            container-type: inline-size;
             width: 100%;
             overflow: auto;
             border: 1px solid #2f3d56;
             border-radius: 10px;
         }
         table {
-            width: max-content;
-            min-width: 100%;
+            width: 100%;
             border-collapse: collapse;
             background: #121b2a;
             table-layout: auto;
@@ -373,6 +375,40 @@
             border-bottom: 1px solid #223149;
             vertical-align: middle;
             min-width: 12px;
+        }
+        /* O colgroup define as preferências. A tabela distribui o espaço disponível. */
+        @container (max-width: 1800px) {
+            .table-wrap :is(th, td) { padding-inline: 4px; font-size: .82rem; }
+            .table-wrap .th-content { padding-right: 4px; }
+            .table-wrap .th-resizer { right: -4px; }
+            .table-wrap .sku-cell { gap: 4px; }
+            .table-wrap .sku-link { overflow-wrap: anywhere; }
+            .table-wrap .competitor-margins, .table-wrap .own-margins {
+                min-width: 72px;
+                grid-template-columns: repeat(auto-fit, minmax(68px, 1fr));
+            }
+            .table-wrap .competitor-margins-empty { white-space: normal; }
+            .table-wrap .own-ads-list { min-width: 110px; }
+            .table-wrap .own-ad-row { grid-template-columns: 1fr; }
+            .table-wrap .own-ad-row small { grid-column: auto; }
+            .table-wrap .sku-actions button { padding-inline: 4px; white-space: normal; }
+            .table-wrap input.proporcao-sku-input, .table-wrap input.quantidade-sku { width: 54px; }
+        }
+        @container (max-width: 1350px) {
+            .table-wrap th.th-draggable { font-size: .72rem; letter-spacing: 0; }
+            .table-wrap th[data-col-key="valor_usd"] { min-width: 56px; }
+            .table-wrap th[data-col-key="custo_ncm"] { min-width: 65px; }
+            .table-wrap th[data-col-key="margens_loja"] { min-width: 78px; }
+        }
+        @media (max-width: 1350px) {
+            .container, .card { padding-inline: 6px; }
+        }
+        @container (max-width: 1210px) {
+            .table-wrap :is(th, td) { padding-inline: 2px; font-size: .76rem; }
+            .table-wrap .custo-ncm-item { padding-inline: 2px; white-space: normal; }
+            .table-wrap .own-ads-list { min-width: 86px; overflow-wrap: anywhere; }
+            .table-wrap .th-resizer { right: -2px; }
+            .table-wrap input.proporcao-sku-input, .table-wrap input.quantidade-sku { width: 46px; }
         }
         tbody tr:hover {
             background: #17263b;
@@ -427,6 +463,11 @@
             border-color: #287b55;
             color: #8ff0b7;
         }
+        .competitor-margin.medium, .own-margin.medium {
+            border-color: #a37c25;
+            color: #ffd166;
+        }
+        .competitor-margin.low, .own-margin.low,
         .competitor-margin.negative, .own-margin.negative {
             border-color: #8e4148;
             color: #ff9da5;
@@ -461,7 +502,16 @@
         .own-ad-row a { color: #9bd1ff; overflow-wrap: anywhere; }
         .own-ad-row small { color: #91a8c2; grid-column: 1 / -1; }
         .own-ad-row .positive { color: #8ff0b7; }
-        .own-ad-row .negative { color: #ff9da5; }
+        .own-ad-row .medium { color: #ffd166; }
+        .own-ad-row .low, .own-ad-row .negative { color: #ff9da5; }
+        @keyframes piscarMargemNegativa {
+            50% { opacity: 0.55; }
+        }
+        @media (prefers-reduced-motion: no-preference) {
+            .competitor-margin.negative, .own-margin.negative, .own-ad-row .negative {
+                animation: piscarMargemNegativa 1.4s ease-in-out infinite;
+            }
+        }
         [data-col-key][hidden] { display: none !important; }
         .seletor-colunas { margin: 12px 0; color: #cfe6ff; }
         .seletor-colunas summary {
@@ -832,6 +882,11 @@
         <div class="card">
             <div id="meta" class="meta"></div>
             <div id="resumoTopo" class="resumo-topo"></div>
+            <section id="resumoNcm" aria-label="Custo do pedido por NCM">
+                <button type="button" class="btn-add-sku" id="simularNcm">Simular por NCM</button>
+                <button type="button" class="btn-add-sku" id="ajustarNcm">Ajustar simulação</button>
+                <div id="situacaoNcm" role="status" aria-live="polite">Use os produtos desta lista para calcular o custo por unidade.</div>
+            </section>
             <details id="seletorColunas" class="seletor-colunas">
                 <summary>Colunas</summary>
                 <div id="opcoesColunas" class="opcoes-colunas" role="group" aria-label="Colunas visíveis"></div>
@@ -878,6 +933,14 @@
     <div id="skuContextMenu" class="sku-context-menu" role="menu" aria-hidden="true">
         <button id="skuContextEditarCadastro" type="button" role="menuitem">Editar SKU no Cadastro</button>
     </div>
+    <dialog id="painelNcm" aria-label="Simulação do pedido">
+        <div class="barra-painel-ncm">
+            <strong id="origemNcm"></strong>
+            <button type="button" id="restaurarNcm" class="btn-add-sku">Usar dados da lista</button>
+            <button type="button" id="fecharNcm" class="btn-add-sku">Voltar à lista</button>
+        </div>
+        <section id="lote"></section>
+    </dialog>
 
     <script>
         if (!verificarSessao()) {
@@ -1491,6 +1554,14 @@
                 && !!registro.revisao && analise.revisao_fontes_custo === registro.revisao;
         }
 
+        function classeMargem(margem) {
+            if (margem < 0) return 'negative';
+            const exibida = Number(margem.toFixed(2));
+            if (exibida < 10) return 'low';
+            if (exibida < 15) return 'medium';
+            return 'positive';
+        }
+
         function formatarMargensConcorrentes(item) {
             const sku = normalizarSkuComparacao(obterCampo(item || {}, ['SKU', 'Sku', 'sku'], ''));
             const compativel = analiseSimuladaListaCompativel(item);
@@ -1542,7 +1613,7 @@
                 const margem = Number(bruto);
                 if (!Number.isFinite(margem)) return;
                 disponiveis.push(
-                    '<span class="competitor-margin ' + (margem < 0 ? 'negative' : 'positive') + '">'
+                    '<span class="competitor-margin ' + classeMargem(margem) + '">'
                     + '<span>C' + numero + '</span><span>' + formatarPct(margem) + '</span>'
                     + '</span>'
                 );
@@ -1646,7 +1717,7 @@
                     'Tarifa ML: ' + formatarBRL(Number(dados.tarifa_ml)),
                     'Frete ML: ' + formatarBRL(Number(dados.frete_ml)),
                     'Líquido: ' + formatarBRL(Number(dados.valor_liquido))].filter(Boolean).join(' · ');
-                disponiveis.push('<span class="own-margin ' + (margem < 0 ? 'negative' : 'positive')
+                disponiveis.push('<span class="own-margin ' + classeMargem(margem)
                     + '" title="' + escaparHtml(titulo) + '"><span>A' + (indice + 1) + '</span><span>'
                     + formatarPct(margem) + '</span></span>');
             });
@@ -1692,7 +1763,7 @@
                     + link + '<span>' + (preco > 0 ? formatarBRL(preco) : 'Preço a confirmar') + '</span>'
                     + '<small>' + status + ' · SKU ' + escaparHtml(anuncio.sku || sku)
                     + (variacao ? ' · Variação ' + escaparHtml(variacao) : '')
-                    + ' · <span class="' + (margemConfere && Number.isFinite(margem) ? (margem < 0 ? 'negative' : 'positive') : '') + '">'
+                    + ' · <span class="' + (margemConfere && Number.isFinite(margem) ? classeMargem(margem) : '') + '">'
                     + (margemConfere && Number.isFinite(margem) ? 'Margem ' + formatarPct(margem) : 'Margem pendente')
                     + '</span></small></div>';
             }).join('') + '</div>';
@@ -2298,6 +2369,7 @@
                 }
                 bruto[listaId][campo] = String(valor || '').trim();
                 localStorage.setItem(LS_RESUMO_EDITAVEL_KEY, JSON.stringify(bruto));
+                window.JKListaNcm?.conferir();
                 if (campo === 'valor_por_m3') void atualizarCustosUnitariosVisiveis().then(() =>
                     analisarMargensConcorrentesAutomaticamente(listaId, ultimosItensCarregados)).catch(() => {});
             } catch (_e) {
@@ -2745,6 +2817,7 @@
         }
 
         function renderResumoTopo(lista, itens) {
+            window.JKListaNcm?.conferir();
             const el = document.getElementById('resumoTopo');
             if (!el) return;
             const idAtual = String(lista && lista.id || '');
@@ -2997,6 +3070,7 @@
             { key: 'quantidade', label: 'Quantidade', width: 110 },
             { key: 'm3', label: 'M³', width: 100 },
             { key: 'valor_usd', label: 'Valor em dólar', width: 145 },
+            { key: 'custo_ncm', label: 'Custo por NCM / un.', width: 165 },
             { key: 'frete_internacional', label: 'Frete Internacional', width: 170 },
             { key: 'proporcao', label: 'Proporção (%)', width: 112 },
             { key: 'valor_unit_brl', label: 'Valor Unitário R$', width: 155 },
@@ -3081,6 +3155,10 @@
 
         function adicionarColunasNovasNaOrdem(ordenadas, mapa) {
             mapa.forEach((coluna) => {
+                if (coluna.key === 'custo_ncm') {
+                    const anterior = ordenadas.findIndex(item => item.key === 'valor_usd');
+                    if (anterior >= 0) { ordenadas.splice(anterior + 1, 0, coluna); return; }
+                }
                 if (coluna.key === 'proporcao') {
                     const indiceValorUnitario = ordenadas.findIndex((item) => item.key === 'valor_unit_brl');
                     if (indiceValorUnitario >= 0) {
@@ -3272,23 +3350,6 @@
 
             const colEl = tCols.children[idx];
             if (colEl) colEl.style.width = `${largura}px`;
-
-            const th = tHead.querySelector(`tr th:nth-child(${idx + 1})`);
-            if (th) {
-                th.style.width = `${largura}px`;
-                th.style.minWidth = `${largura}px`;
-                th.style.maxWidth = `${largura}px`;
-            }
-
-            const linhas = document.querySelectorAll('#tbodyLista tr');
-            linhas.forEach((linha) => {
-                const td = linha.children[idx];
-                if (td) {
-                    td.style.width = `${largura}px`;
-                    td.style.minWidth = `${largura}px`;
-                    td.style.maxWidth = `${largura}px`;
-                }
-            });
         }
 
         function iniciarResizeColuna(event, idx, coluna) {
@@ -3328,9 +3389,6 @@
                 tCols.appendChild(colEl);
 
                 const th = document.createElement('th');
-                th.style.width = `${largura}px`;
-                th.style.minWidth = `${largura}px`;
-                th.style.maxWidth = `${largura}px`;
                 th.classList.add('th-draggable');
                 th.setAttribute('draggable', 'true');
                 th.dataset.colKey = coluna.key;
@@ -3730,6 +3788,7 @@
             }
             baseCustosLista = dados;
             fiscalCustoSkuLista = new Map(dados.itens.map(item => [chaveSkuCustoCadastro(item.SKU), item.fiscal || {}]));
+            window.JKListaNcm?.conferir();
             return true;
         }
 
@@ -3873,6 +3932,7 @@
         }
 
         function aplicarEdicaoItem(item, salvo, tr) {
+            window.JKListaNcm?.limpar('O pedido mudou. Simule novamente com os valores salvos.');
             if (salvo.quantidade !== undefined) {
                 item.Quantidade = salvo.quantidade;
                 for (const chave of ['Qtd', 'Qtde', 'Qty', 'quantity']) {
@@ -4136,6 +4196,7 @@
                         : '—',
                     valor_unit_brl: 'Carregando...',
                     ultimo_custo_cadastrado: textoUltimoCustoCadastrado(item),
+                    custo_ncm: '—',
                     valor_total_usd: formatarUSD(valorTotal),
                     anuncios_loja: formatarAnunciosLoja(item),
                     margens_loja: formatarMargensLoja(item),
@@ -4161,6 +4222,7 @@
                     proporcao: 'num-center',
                     valor_unit_brl: 'num',
                     ultimo_custo_cadastrado: 'num',
+                    custo_ncm: 'num',
                     valor_total_usd: 'num',
                     anuncios_loja: 'num-center',
                     margens_loja: 'num-center',
@@ -4283,6 +4345,7 @@
                 return '<td data-col-key="' + escaparHtml(col.key) + '"' + (klass ? ' class="' + klass + '"' : '') + '>' + conteudo + '</td>';
             }).join('');
             tbody.appendChild(trTotais);
+            window.JKListaNcm?.conferir(true);
 
             colunasTabela.forEach((coluna, idx) => aplicarLarguraColuna(idx, coluna, obterLarguraColuna(coluna)));
 
@@ -4550,6 +4613,7 @@
             }).catch(() => {});
         });
         function negarAcessoCacheLista(mensagem) {
+            window.JKListaNcm?.limpar();
             geracaoCarregamentoLista++;
             gravacaoItensLista = null;
             estadosAnaliseMargensAutomaticas.clear();
@@ -4615,6 +4679,8 @@
             });
         });
     </script>
+<script src="/simulador-importacao.js"></script>
+<script src="/medias_compras/importacoes-lista-ncm.js"></script>
 <script src="/ia-sidebar.js"></script>
 </body>
 </html>

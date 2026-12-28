@@ -2403,10 +2403,10 @@ def _api_medias_compras_lista_pedido_excluir_sync(
     lista = listas[idx]
     medias_common._exigir_lista_pedido_editavel(lista)
     origem_delete = str(request.headers.get("x-jk-delete-origin", "") or "").strip().lower()
-    if _lista_pedido_esta_em_importacoes(lista) and origem_delete != "importacoes":
+    if _lista_pedido_esta_em_importacoes(lista) and origem_delete not in {"importacoes", "medias-compras"}:
         raise HTTPException(
             status_code=409,
-            detail="Listas em Importacoes so podem ser excluidas pelo modulo Importacoes.",
+            detail="Confirme a exclusão da lista em Importações ou Médias e Pedidos.",
         )
 
     removida = listas.pop(idx)

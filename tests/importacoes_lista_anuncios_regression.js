@@ -17,7 +17,7 @@ const names = ['escaparHtml', 'normTxt', 'formatarPct', 'formatarBRL', 'obterCam
     'normalizarSkuComparacao', 'chaveSkuCustoCadastro', 'valorNumerico', 'extrairCodigoMlbMargensAutomaticas',
     'obterSkuItemMargensAutomaticas', 'analiseAnunciosLojaConfere', 'anunciosLojaAnaliseRecentes',
     'analiseSimuladaListaCompativel', 'analiseConfereFontesLista', 'obterMargemAnuncioLoja',
-    'formatarMargensLoja', 'formatarAnunciosLoja', 'montarPayloadMargensAutomaticas',
+    'classeMargem', 'formatarMargensLoja', 'formatarAnunciosLoja', 'montarPayloadMargensAutomaticas',
     'consultarAnaliseLista', 'carregarFontesMargensAutomaticas', 'carregarAnunciosMargensAutomaticas',
     'salvarMargensAutomaticasSku', 'obterConcorrenciaMargensLista', 'analisarMargensConcorrentesAutomaticamente',
     'opcoesCacheMargensLista', 'restaurarMargensCompartilhadasLista', 'priorizarPendentesMargens'];
@@ -148,6 +148,10 @@ async function run() {
     assert.match(rendered, /Margem 21,00%/);
     assert(!rendered.includes('88,00%'), 'Margem de outra variação não pode aparecer.');
     assert(!rendered.includes('99,00%'), 'Margem de outra loja não pode aparecer.');
+    for (const [valor, classe] of [[-0.01, 'negative'], [0, 'low'], [0.01, 'low'], [9.99, 'low'],
+        [10, 'medium'], [14.99, 'medium'], [14.999, 'positive'], [15, 'positive']]) {
+        assert.equal(context.classeMargem(valor), classe, String(valor));
+    }
     const propria = context.formatarMargensLoja(item);
     assert.equal((propria.match(/class="own-margin /g) || []).length, 5);
     assert.match(propria, /A8/);

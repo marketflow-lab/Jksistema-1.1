@@ -1073,6 +1073,11 @@ def _resumo_lista_pedido(lista: dict, m3_lookup: dict | None = None, *, client_i
         "nacionalizador": str(lista.get("nacionalizador") or "").strip(),
         "currency": str(lista.get("currency") or "USD").strip(),
         "incoterm": str(lista.get("incoterm") or "").strip(),
+        # Preserve o frete declarado separadamente do rateio calculado nos itens.
+        **{campo: lista[campo] for campo in (
+            "international_freight_usd", "freight_usd", "frete_internacional_usd",
+            "icms_pct", "aliquota_icms", "cambio_fiscal",
+        ) if isinstance(lista.get(campo), (str, int, float)) and not isinstance(lista[campo], bool)},
         "exchange_rate": _to_float(lista.get("exchange_rate") or lista.get("dolar_hoje") or lista.get("cotacao_dolar"), 0.0),
         "lead_time_days": int(_to_float(lista.get("lead_time_days"), 0.0)),
         "moq_default": _to_float(lista.get("moq_default"), 0.0),

@@ -6,6 +6,7 @@
     <title>Importações - JK Sistema</title>
     <script src="/auth.js?v=20261029-importacoes-cache-v2"></script>
     <script src="/cache-persistente.js?v=20261029-importacoes-v2"></script>
+    <script src="/medias_compras/listas-exclusao.js?v=1"></script>
     <script src="/medias_compras/fornecedores.js?v=20261002-fornecedor-listas-v1"></script>
     <script src="/medias_compras/cadastros-lista.js?v=20261005-duplo-clique-v1"></script>
     <script src="/medias_compras/data-pedido-lista.js?v=20261006-data-pedido-v2"></script>
@@ -3589,45 +3590,6 @@
                 el.textContent = msg || '';
                 el.toggleAttribute('data-apenas-pedidos', apenasPedidos);
             }
-        }
-
-        function removerChaveMapaLocal(storageKey, listaId) {
-            const id = String(listaId || '').trim();
-            if (!id || !storageKey) return;
-            try {
-                const mapa = JSON.parse(localStorage.getItem(storageKey) || '{}') || {};
-                if (Object.prototype.hasOwnProperty.call(mapa, id)) {
-                    delete mapa[id];
-                    localStorage.setItem(storageKey, JSON.stringify(mapa));
-                }
-            } catch (_e) {}
-        }
-
-        function limparReferenciasListaExcluida(listaId) {
-            const id = String(listaId || '').trim();
-            if (!id) return;
-
-            removerChaveMapaLocal('jk_lista_status_cancelado_override', id);
-            removerChaveMapaLocal('importacoes_lista_resumo_editavel', id);
-
-            try {
-                const embarques = carregarEmbarques();
-                const origem = Array.isArray(embarques) ? embarques : [];
-                let alterou = false;
-                const atualizados = origem.map((emb) => {
-                    const idsAntes = Array.isArray(emb.lista_ids) ? emb.lista_ids.map(String) : [];
-                    const idsDepois = idsAntes.filter((listaIdItem) => String(listaIdItem) !== id);
-                    if (idsDepois.length !== idsAntes.length) {
-                        alterou = true;
-                        return { ...emb, lista_ids: idsDepois, updated_at: new Date().toISOString() };
-                    }
-                    return emb;
-                }).filter((emb) => Array.isArray(emb.lista_ids) && emb.lista_ids.length > 0);
-
-                if (alterou || atualizados.length !== origem.length) {
-                    salvarEmbarquesStorage(atualizados);
-                }
-            } catch (_e) {}
         }
 
         async function excluirListaDefinitiva(listaId, nomeLista, btn) {

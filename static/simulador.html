@@ -965,6 +965,7 @@
         }
         .btn-export:hover { border-color: rgba(111,230,176,0.85) !important; }
     </style>
+    <link rel="stylesheet" href="/simulador-importacao.css">
 </head>
 <body>
 <div class="container">
@@ -980,7 +981,14 @@
         <a class="back-btn" href="/dashboard.html">Voltar</a>
     </div>
 
-    <div class="card">
+    <nav class="sim-modos" aria-label="Tipo de simulação">
+        <a id="modoRapido" href="#produto" aria-current="page">Produto individual</a>
+        <a id="modoImportacao" href="#importacao">Importação por NCM</a>
+    </nav>
+
+    <section id="lote" aria-label="Simulação de importação" hidden>
+    </section>
+    <div class="card" id="simuladorIndividual">
         <section class="section-card dados">
         <div class="secao-header">
             <span class="secao-titulo">Dados do Produto</span>
@@ -1624,7 +1632,6 @@
             if (ev.key === 'Enter') calcular();
         });
     });
-    inicializarEventosHistorico();
     inicializarReordenacaoDosCards();
     carregarCotacaoDolarDia();
 
@@ -1634,6 +1641,7 @@
     let _histCache = null;
     let _histSyncPromise = null;
     let _ignorarProximoRegistroHistorico = false;
+    inicializarEventosHistorico();
 
     function _obterChaveHistoricoLegado() {
         try {
@@ -2131,6 +2139,7 @@
         setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 500);
     }
 </script>
+<script src="/simulador-importacao.js"></script>
 <script src="/ia-sidebar.js"></script>
 </body>
 </html>

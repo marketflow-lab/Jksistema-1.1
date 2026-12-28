@@ -1,0 +1,156 @@
+#resumoNcm, .barra-painel-ncm {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 12px 0;
+}
+#resumoNcm { margin: 6px 0 12px; border-block: 1px solid #2a405b; }
+#situacaoNcm { flex: 1 1 320px; color: #c4ddf2; line-height: 1.55; font-size: .9rem; }
+#ajustarNcm, #restaurarNcm, #fecharNcm { background: #182d46; border-color: #376187; color: #d2eafe; }
+#origemNcm { flex: 1 1 180px; }
+#painelNcm {
+    --text: #eaf3ff;
+    --danger: #ff9e9e;
+    --green: #6fe6b0;
+    --orange: #ffcf9f;
+    width: min(1320px, 96vw);
+    max-width: 96vw;
+    max-height: 92vh;
+    box-sizing: border-box;
+    overflow: auto;
+    overscroll-behavior: contain;
+    padding: 0 clamp(12px, 2vw, 24px) 24px;
+    border: 1px solid #395c83;
+    border-radius: 16px;
+    color: var(--text);
+    background: #09182a;
+    scroll-padding-top: 74px;
+}
+#painelNcm::backdrop { background: #030b15cc; }
+#painelNcm * { box-sizing: border-box; }
+#painelNcm .barra-painel-ncm {
+    position: sticky;
+    top: 0;
+    background: #09182a;
+    z-index: 4;
+    justify-content: space-between;
+    margin-bottom: 12px;
+    color: #9bd3ff;
+    border-bottom: 1px solid #2a405b;
+}
+#painelNcm th { text-transform: none; letter-spacing: normal; }
+#painelNcm input[readonly] { color: #aad8ff; border-color: transparent; }
+.custo-ncm-item {
+    background: #14392e;
+    color: #8ef6c5;
+    font: inherit;
+    font-weight: 700;
+    border: 1px solid #2f7057;
+    border-radius: 6px;
+    padding: 6px 9px;
+    cursor: pointer;
+}
+.custo-ncm-item:hover { background: #20553e; }
+.sim-modos {
+    display: inline-flex;
+    gap: 4px;
+    padding: 4px;
+    margin-bottom: 18px;
+    background: #081423;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+}
+.sim-modos a, #lote button {
+    font: 600 .93rem 'Outfit', 'Segoe UI', sans-serif;
+    padding: 10px 14px;
+    border-radius: 8px;
+    color: #c1daef;
+    text-decoration: none;
+    cursor: pointer;
+}
+.sim-modos a[aria-current], #lote button.lote-primario {
+    background: #79caff;
+    color: #061c32;
+}
+body.sim-importacao .container { max-width: 1400px; }
+body.sim-importacao #simuladorIndividual, body.sim-importacao #btnHistorico,
+#lote[hidden], #lote [hidden], #lote:not(.com-st) .lote-st, #lote:not(.com-mva) .lote-mva { display: none; }
+#lote { --linha: #284362; font-variant-numeric: tabular-nums; }
+#lote fieldset { margin: 0; padding: 0; border: none; min-width: 0; }
+#lote :is(h2,h3,p) { margin: 0; }
+#lote h2 { font-size: 1.46rem; }
+#lote h3, #lote summary { font-size: 1.06rem; color: #ceebff; font-weight: 600; }
+#lote summary { cursor: pointer; }
+#lote p { color: #b1c8df; font-size: .91rem; line-height: 1.5; margin-top: 7px; }
+#lote details, .lote-bloco, #loteResultado {
+    padding: 17px 19px;
+    margin-top: 14px;
+    border-radius: 13px;
+    border: 1px solid var(--linha);
+    background: rgba(11, 26, 45, .95);
+}
+#loteResultado { scroll-margin-top: 22px; outline: none; }
+#lote .lote-barra { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+#lote .lote-barra > :first-child { margin-right: auto; }
+#lote .lote-acoes { margin-top: 16px; }
+#loteStatus { flex: 1 1 260px; color: #bdddf9; }
+#loteStatus.erro { color: var(--danger); }
+#lote button { background: #112b48; border: 1px solid #38628b; }
+#lote button:hover, .sim-modos a:hover { filter: brightness(1.18); }
+#lote button:disabled { opacity: .55; cursor: wait; }
+#lote :focus-visible, .sim-modos a:focus-visible { outline: 2px solid #7bd2ff; outline-offset: 2px; }
+.lote-campos, #loteTotais, .lote-memoria {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(178px, 100%), 1fr));
+    gap: 12px;
+    margin: 14px 0;
+}
+#lote label, #loteTotais > div, .lote-memoria > div {
+    font-size: .85rem;
+    font-weight: 500;
+    color: #bed4ec;
+    display: grid;
+    gap: 6px;
+    align-content: end;
+    min-width: 0;
+}
+#lote input, #lote select {
+    min-width: 0;
+    width: 100%;
+    font: inherit;
+    font-size: .97rem;
+    color: var(--text);
+    border: 1px solid #345576;
+    background: #081726;
+    border-radius: 7px;
+    padding: 9px;
+    height: 40px;
+}
+#lote #loteBusca { max-width: 215px; }
+#lote .lote-rolagem { margin-top: 13px; overflow: auto; max-height: 52vh; border-radius: 8px; }
+#lote table { border-collapse: separate; border-spacing: 0; width: 100%; font-size: .92rem; white-space: nowrap; }
+#lote th, #lote td { text-align: right; border-bottom: 1px solid var(--linha); padding: 9px; }
+#lote th { position: sticky; top: 0; z-index: 2; background: #19314c; font-weight: 600; }
+#lote :is(th,td):first-child { text-align: left; }
+#lote td input { min-width: 87px; text-align: right; }
+#lote #loteItens td:nth-child(-n+2) input { min-width: 122px; text-align: left; }
+#lote td button { padding: 7px 10px; }
+#lote td.lote-nota { text-align: left; white-space: normal; min-width: 200px; color: #b3d2ef; }
+#lote td.lote-detalhe { white-space: normal; padding: 16px; background: #102740; }
+#lote #loteTotais > div { padding: 12px 14px; border-radius: 8px; background: #142f4d; }
+#loteTotais strong { font-size: 1.18rem; color: var(--text); }
+#loteTotais > div:first-child { background: #0e4039; }
+#loteTotais > div:first-child strong, #lote .lote-preco { color: var(--green); font-weight: 700; }
+#lote ul { padding: 12px 14px 12px 31px; border-radius: 10px; background: #302519; font-size: .91rem; }
+#lote li + li { margin-top: 4px; }
+#lote ul, #lote .lote-aviso { color: var(--orange); }
+#lote .lote-vazio { text-align: center; padding: 22px; }
+@media(max-width: 640px) {
+    #lote .lote-campos, #loteTotais, .lote-memoria { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    #lote details, #lote .lote-bloco, #loteResultado { padding: 12px; }
+    #lote .lote-barra > :first-child { flex-basis: 100%; }
+    #lote button, .sim-modos a { padding: 9px; font-size: .86rem; }
+    #loteTotais strong { font-size: 1rem; overflow-wrap: anywhere; }
+    #lote td:first-child:not([colspan]) { position: sticky; left: 0; background: #102238; z-index: 1; }
+}

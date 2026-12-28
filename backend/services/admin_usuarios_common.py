@@ -82,6 +82,10 @@ def _permissao_exigida_por_rota(path: str, method: str = "GET") -> Optional[Any]
         return "cadastro"
     if rota.startswith("/api/impostos/"):
         return "impostos"
+    if rota in {"/api/simulador/importacao/calcular", "/api/simulador/importacao/tarifas"}:
+        return ("simulador", "importacoes")
+    if rota.startswith("/api/simulador/importacao/"):
+        return "simulador"
     if rota.startswith("/api/configuracoes"):
         return "configuracoes"
     if rota.startswith("/api/importacoes"):

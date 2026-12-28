@@ -39,6 +39,7 @@ router = APIRouter(tags=["impostos"])
 
 
 def create_impostos_router() -> APIRouter:
+    from backend.routers.simulador_importacao import router as importacao
     from backend.services import impostos
 
     impostos_router = APIRouter(tags=["impostos"])
@@ -52,4 +53,5 @@ def create_impostos_router() -> APIRouter:
             name=spec.endpoint_name,
         )
 
+    impostos_router.include_router(importacao)
     return impostos_router

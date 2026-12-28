@@ -26,6 +26,30 @@ def store(tmp_path, monkeypatch):
     return location, rows
 
 
+@pytest.mark.parametrize("origin", ["medias-compras", "importacoes"])
+def test_delete_imported_list_requires_recognized_origin(store, monkeypatch, origin):
+    from types import SimpleNamespace
+    from backend.services import medias_compras_packing as packing
+
+    rows = common._carregar_listas_pedidos("tenant-a")
+    rows[0]["status"] = "Analisando orçamento"
+    common._salvar_listas_pedidos("tenant-a", rows)
+    removed = []
+    monkeypatch.setattr(packing, "limpar_documento_packing_lista",
+                        lambda tenant, row: removed.append((tenant, row["id"])))
+    monkeypatch.setattr(service, "_limpar_cache_lista_pedido", lambda *_args: None)
+    request = SimpleNamespace(headers={})
+    with pytest.raises(HTTPException) as error:
+        service._api_medias_compras_lista_pedido_excluir_sync("a", request, client_id="tenant-a")
+    assert error.value.status_code == 409
+    assert not removed
+
+    request.headers["x-jk-delete-origin"] = origin
+    service._api_medias_compras_lista_pedido_excluir_sync("a", request, client_id="tenant-a")
+    assert removed == [("tenant-a", "a")]
+    assert [row["id"] for row in common._carregar_listas_pedidos("tenant-a")] == ["b"]
+
+
 def test_concurrent_changes_to_different_lists_are_merged(store):
     first = common._carregar_listas_pedidos("tenant-a")
     second = common._carregar_listas_pedidos("tenant-a")
